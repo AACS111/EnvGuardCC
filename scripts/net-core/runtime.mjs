@@ -30,7 +30,9 @@ import { assertClaudeSupportedExit, claudeRegionSupport } from "../../src/detect
 import { isHostingExit } from "../../src/detection/exit-quality.mjs";
 import { disableSystemIpv6, restoreSystemIpv6 } from "./system-ipv6.mjs";
 import { CLAUDE_GUARD_DOMAINS, discoverClaudeTargets, mergeClaudeGuardTargets } from "./claude-guard.mjs";
+import { DEFAULT_PROTECTED_SITES, normalizeProtectedSites, protectedSitesSnapshot, resolveProtectedDomains, resolveProtectedGuardDomains } from "./protected-sites.mjs";
 import { checkHostHealth, hostInstallDecision } from "./host-protocol.mjs";
+import { createPhysicalDirectSampler } from "./physical-direct.mjs";
 
 const DEFAULT_API_PORT = 39090;
 /**
@@ -76,17 +78,47 @@ export async function loadLocalNetworkConfig(stateDir, env = process.env) {
   }
 }
 
+export function protectedSitesPath(stateDir) {
+  return path.join(stateDir, "net-core-protected-sites.json");
+}
+
+export async function loadProtectedSites(stateDir) {
+  const file = protectedSitesPath(stateDir);
+  try {
+    const raw = JSON.parse(await readFile(file, "utf8"));
+    return normalizeProtectedSites(raw);
+  } catch (error) {
+    if (error.code === "ENOENT") return normalizeProtectedSites(DEFAULT_PROTECTED_SITES);
+    throw new Error(`读取受保护网站配置失败（${file}）：${error.message}`, { cause: error });
+  }
+}
+
+export async function saveProtectedSites(stateDir, config) {
+  const normalized = normalizeProtectedSites(config);
+  const file = protectedSitesPath(stateDir);
+  const temporary = `${file}.${process.pid}.tmp`;
+  await mkdir(path.dirname(file), { recursive: true });
+  try {
+    await writeFile(temporary, `${JSON.stringify({ ...normalized, updatedAt: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 });
+    await rename(temporary, file);
+  } catch (error) {
+    await rm(temporary, { force: true });
+    throw error;
+  }
+  return normalized;
+}
+
 /**
  * 保存前试算：走与启动完全相同的生成 + 不变量校验路径。
  * 因此界面永远写不出「内核拒绝启动」的配置，错误也在保存时给出具体原因。
  */
-export function validateNetworkConfig(config, { proxies = null } = {}) {
+export function validateNetworkConfig(config, { proxies = null, domains = undefined } = {}) {
   if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("配置必须是 JSON 对象。");
   const unknown = Object.keys(config).filter((key) => !NETWORK_FIELDS.includes(key));
   if (unknown.length) throw new Error(`不支持的字段：${unknown.join("、")}。`);
   const nodes = Array.isArray(proxies) && proxies.length ? proxies : [VALIDATION_NODE];
-  const built = buildKernelConfig({ proxies: nodes, selected: nodes[0].name, egressMode: "rule", localNetwork: config });
-  assertKernelConfig(built, { egressMode: "rule", strictRoute: config.strictRoute ?? true });
+  const built = buildKernelConfig({ proxies: nodes, selected: nodes[0].name, egressMode: "rule", localNetwork: config, ...(domains ? { domains } : {}) });
+  assertKernelConfig(built, { egressMode: "rule", strictRoute: config.strictRoute ?? true, ...(domains ? { domains } : {}) });
   return built;
 }
 
@@ -117,8 +149,8 @@ export function listNetworkInterfaces(networkInterfaces = () => os.networkInterf
 }
 
 /** 把用户输入翻译成真实产物：界面展示「实际生效了什么」，而不是复述输入。 */
-export function describeNetworkConfig(config, { proxies = null } = {}) {
-  const built = validateNetworkConfig(config, { proxies });
+export function describeNetworkConfig(config, { proxies = null, domains = undefined } = {}) {
+  const built = validateNetworkConfig(config, { proxies, domains });
   const target = config.directInterface ? LOCAL_DIRECT_PROXY : "DIRECT";
   const addresses = Array.isArray(config.routeExcludeAddresses) ? config.routeExcludeAddresses : [];
   // 落在默认私网段里的地址只是冗余，不是错误：界面标注、不拦保存。
@@ -173,9 +205,9 @@ function fingerprintNetwork(config) {
 }
 
 /** 由同一个生成器比较默认值、IP/CIDR 标准化之后的实际配置。 */
-function sameNetworkBehavior(left, right) {
+function sameNetworkBehavior(left, right, { domains = undefined } = {}) {
   return fingerprintNetwork(left) === fingerprintNetwork(right)
-    || JSON.stringify(validateNetworkConfig(left)) === JSON.stringify(validateNetworkConfig(right));
+    || JSON.stringify(validateNetworkConfig(left, { domains })) === JSON.stringify(validateNetworkConfig(right, { domains }));
 }
 
 export function kernelBinaryName(platform = process.platform) {
@@ -472,6 +504,7 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
   let claudeGuardFallback = false;
   let claudeCleanupPending = false;
   const pendingClaudeConnections = new Set();
+  const physicalDirect = createPhysicalDirectSampler();
   // 最近一次验证通过的节点：出口异常时先回切到它，而不是直接升级成地区锁。
   let lastVerifiedNode = null;
   let lastVerifiedExit = null;
@@ -488,8 +521,29 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
     proxyPort: mixedPort,
     tunCaptured: tunEnabled && lastTunnelCaptured === true && Boolean(lastHealthAt) && Date.now() - Date.parse(lastHealthAt) < 15000,
   });
+  let protectedSites = normalizeProtectedSites(DEFAULT_PROTECTED_SITES);
+  try {
+    protectedSites = await loadProtectedSites(stateDir);
+  } catch (error) {
+    logger(`[net-core] ${error.message}，回退为默认受保护网站（仅 Claude）。`);
+  }
+  const protectedDomains = () => resolveProtectedDomains(protectedSites);
+  const protectedGuardDomains = () => resolveProtectedGuardDomains(protectedSites);
+  // 记录每个受保护域名进入保护的时间，保护开启或新增站点之前已存在的旧长连接不计入路由审计。
+  let domainProtectedSince = new Map();
+  function syncProtectedSince(domains = protectedDomains(), { reset = false, at = Date.now() } = {}) {
+    const next = new Map();
+    for (const raw of domains) {
+      const domain = String(raw ?? "").trim().toLowerCase().replace(/\.$/, "");
+      if (!domain) continue;
+      next.set(domain, reset || !domainProtectedSince.has(domain) ? at : domainProtectedSince.get(domain));
+    }
+    domainProtectedSince = next;
+  }
+  syncProtectedSince(protectedDomains(), { reset: true });
   const connectionLog = await createConnectionLog({ stateDir, logger,
-    requestExit: info => verifiedRequestExit(info, currentExitEvidence()),
+    getDomains: protectedDomains,
+    requestExit: info => verifiedRequestExit(info, currentExitEvidence(), Date.now(), { domains: protectedDomains() }),
     connectionExit: (record, at) => verifiedConnectionExit(record, currentExitEvidence(), at),
     // 合并写盘：连接结束很频繁，全量快照 30 秒写一次，减少磁盘写放大与 rename 占用。
     storageDelayMs: 30000,
@@ -702,7 +756,11 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
       }
       await assertCurrentRoute();
       if (env.CHECKCC_CLAUDE_FAILCLOSED !== '0' && !windowsClaudeGuardReady()) throw new Error('常驻直连阻断未确认，Claude 保持阻断。');
-      if (claudeGuardBlocked) await setClaudeGuard(false);
+      const wasBlocked = claudeGuardBlocked;
+      if (wasBlocked) {
+        await setClaudeGuard(false);
+        syncProtectedSince(protectedDomains(), { reset: true });
+      }
       exitEvidence.supported = Math.max(exitEvidence.supported, 1);
       // 隧道与固定出口均已确认，清除 hosts 阻断：浏览器/客户端按内核 DNS 解析并走代理。
       await syncClaudeHosts(false).catch(error => logger(`[net-core] 清除浏览器直连阻断失败：${error.message}`));
@@ -1115,6 +1173,7 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
       resolve: (list) => resolveNodeHosts(list, { dnsServers: Array.isArray(nodes.proxyServerDns) ? nodes.proxyServerDns : [] }),
     }).catch(() => ({}));
     nodeHostsCache = nodeHosts;
+    const domains = protectedDomains();
     const config = buildKernelConfig({
       proxies: nodes.proxies,
       hosts: nodeHosts,
@@ -1123,6 +1182,7 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
       secret: controllerSecret,
       mixedPort,
       exitProbeHost,
+      domains,
       egressMode,
       localNetwork,
       // Windows 系统 hosts 拦截浏览器直连，代理内核使用自己的域名映射和 DNS。
@@ -1135,17 +1195,17 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
         // 订阅域名直连：机场按来源 IP 放行，走节点会被 403。放在 MATCH 之前即可生效。
         ...directHosts.map((host) => `DOMAIN-SUFFIX,${host},DIRECT`),
       ],
-      // 配置里 Claude 域名走守卫组；只有严格模式（或守卫组不可用的兜底）才把 REJECT 写进规则。
+      // 配置里受保护域名走守卫组；只有严格模式（或守卫组不可用的兜底）才把 REJECT 写进规则。
       blockClaude: forceBlockClaude || (strictEnabled && claudeBlocked()),
       guardInitiallyBlocked: windowsFixedClaude,
       ipv6: shouldProtectIpv6(),
     });
     // 生成即校验：配置一旦不再满足置顶/select/故障转移的不变量，就在这里拒绝启动，
     // 而不是让内核带着“兜底单节点”跑起来、等节点掉线才暴露成境外全断。
-    assertKernelConfig(config, { egressMode, strictRoute: localNetwork.strictRoute ?? true, blockClaude: forceBlockClaude || (strictEnabled && claudeBlocked()) });
+    assertKernelConfig(config, { domains, egressMode, strictRoute: localNetwork.strictRoute ?? true, blockClaude: forceBlockClaude || (strictEnabled && claudeBlocked()) });
     // 开发者默认不接管系统路由；显式设置 CHECKCC_NET_CORE_TUN=1 才启用。
     config.tun.enable = tunEnabled;
-    const effective = strictEnabled ? strictKernelConfig(config, { blockClaude: claudeBlocked() }) : config;
+    const effective = strictEnabled ? strictKernelConfig(config, { blockClaude: claudeBlocked(), domains }) : config;
     await mkdir(homeDir, { recursive: true });
     await writeFile(configPath, serializeKernelConfig(effective), { mode: 0o600 });
   }
@@ -1251,11 +1311,12 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
   // hosts 不能常驻：它优先级高于内核 DNS，隧道接管后仍挂阻断段会把域名钉到 0.0.0.0，
   // 浏览器/客户端直接报 ERR_ADDRESS_INVALID。保护验证并放行 Claude 时清除。
   let claudeHostsBlocked = null;
-  async function syncClaudeHosts(blocked) {
-    if (!failClosedEnabled() || claudeHostsBlocked === blocked) return;
+  async function syncClaudeHosts(blocked, { force = false } = {}) {
+    if (!failClosedEnabled() || (!force && claudeHostsBlocked === blocked)) return;
     if (blocked && hostsSuppressed) return;
     claudeHostsBlocked = null;
-    const { claudeGuard } = await hostAction('claude-guard', { op: 'hosts', blocked }, null, GUARD_ACTION_TIMEOUT_MS);
+    const domains = protectedGuardDomains();
+    const { claudeGuard } = await hostAction('claude-guard', { op: 'hosts', blocked, domains }, null, GUARD_ACTION_TIMEOUT_MS);
     if (claudeGuard?.blocked !== blocked) throw new Error('特权宿主未确认 hosts 阻断状态。');
     claudeHostsBlocked = blocked;
   }
@@ -1274,7 +1335,7 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
     try {
       await requireGuardHost();
       const discovered = await recoveryStep('保护目标识别', () => discoverTargets({ platform, env }));
-      failClosedTargets = await mergeClaudeGuardTargets({ ...discovered, domains: CLAUDE_GUARD_DOMAINS }, { stateDir });
+      failClosedTargets = await mergeClaudeGuardTargets({ ...discovered, domains: protectedGuardDomains() }, { stateDir });
       failClosed.desired = 'protected';
       const { claudeGuard } = await recoveryStep('建立常驻直连阻断', () => hostAction('claude-guard', { op: 'protect', ...failClosedTargets }, null, GUARD_ACTION_TIMEOUT_MS));
       failClosed = { ...claudeGuard, supported: true, desired: 'protected' };
@@ -1504,6 +1565,8 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
     }
     core = createCore({ binary, homeDir, configPath, apiPort, secret: controllerSecret, verifyTunnel: () => !verifyInBackground && tunEnabled && !strictEnabled && env.CHECKCC_NET_CORE_VERIFY_TUN !== "0", manageProcess: !hostMode, spawn, fetchImpl, lookup, logger });
     await core.start();
+    const kernelStartedAt = Date.now();
+    if (!windowsFixedClaude) syncProtectedSince(protectedDomains(), { reset: true, at: kernelStartedAt });
     appliedNetwork = localNetwork;
     networkVerificationPending = verifyInBackground;
     if (windowsFixedClaude) { claudeGuardBlocked = true; claudeGuardFallback = false; }
@@ -1929,8 +1992,10 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
       selected: nodes?.selected ?? null,
       publicDns: appliedPublicDns,
       source: nodes?.source ?? null, mode: egressMode,
-      // 网络异常时默认只阻断 Claude（claude）；只有 all 才封全部非节点流量。
+      // 网络异常时默认只阻断受保护网站（claude）；只有 all 才封全部非节点流量。
       networkFailurePolicy,
+      // 受保护网站/服务（Claude 内置，另可选 ChatGPT/OpenAI、Gemini/谷歌全家桶与自定义网站）。
+      protectedSites: protectedSitesSnapshot(protectedSites),
       // 供应商列表：界面只用来展示名称/节点数/更新时间，节点快照留在本地文件。
       sources: publicSources(nodes.sources, nodes.activeId),
       activeId: nodes.activeId ?? null,
@@ -1981,7 +2046,25 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
     if (lastError) return { ...base, state: "error", reason: lastError };
     try {
       const status = await core.status();
-      const evidence = routingEvidence(status.connections, { group: DEFAULT_GROUP });
+      const rawEvidence = routingEvidence(status.connections, { group: DEFAULT_GROUP, domains: protectedDomains(), protectedSince: domainProtectedSince });
+      const nodeEntryIps = new Set();
+      for (const node of nodes?.proxies ?? []) {
+        if (typeof node?.server === "string" && /^\d+\.\d+\.\d+\.\d+$/.test(node.server.trim())) nodeEntryIps.add(node.server.trim());
+      }
+      for (const ips of Object.values(nodeHostsCache ?? {})) {
+        if (Array.isArray(ips)) for (const ip of ips) if (typeof ip === "string" && ip) nodeEntryIps.add(ip);
+      }
+      const bypassDirect = tunEnabled && egressMode === "rule" && !strictEnabled
+        ? physicalDirect.read({ excludeRemoteIps: nodeEntryIps })
+        : null;
+      const evidence = Number.isSafeInteger(bypassDirect) && bypassDirect >= 0
+        ? {
+          ...rawEvidence,
+          bypassDirect,
+          traffic: rawEvidence.traffic ? { ...rawEvidence.traffic, direct: rawEvidence.traffic.direct + bypassDirect } : rawEvidence.traffic,
+          paths: rawEvidence.paths ? { ...rawEvidence.paths, direct: rawEvidence.paths.direct + bypassDirect } : rawEvidence.paths,
+        }
+        : rawEvidence;
       const group = status.proxies?.proxies?.[DEFAULT_GROUP];
       const autoGroup = status.proxies?.proxies?.[DEFAULT_AUTO_GROUP];
       // tunEnabled 只是「配置里开了」；tunCaptured 才是「网卡真的接管了流量」。两者必须分开显示，
@@ -2352,6 +2435,7 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
         await writeConfig();
         // 热加载而非重启：切换 TUN 不该把节点选择、连接状态全部重置。
         await core.reloadFromFile();
+        const tunnelReloadedAt = Date.now();
         if (!core.state().running) throw new Error("内核在切换 TUN 后退出。");
         if (next) {
           // 热加载不会因为 TUN 建不起来就失败：mihomo 只打一条 error 继续跑。
@@ -2367,6 +2451,7 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
         if (!next) await restoreIpv6Guard();
         if (!next && windowsFixedClaude && !windowsClaudeRequested) await syncClaudeHosts(true).catch(error => logger(`[net-core] 关闭保护后阻断浏览器直连失败：${error.message}`));
         if (next && windowsFixedClaude) await verifyWindowsClaude();
+        else if (next) syncProtectedSince(protectedDomains(), { reset: true, at: tunnelReloadedAt });
         logger(`[net-core] TUN ${next ? "已接管" : "已退出"}（内核保持运行）。`);
         if (next) startIpv6Probe();
       } catch (error) {
@@ -2579,9 +2664,10 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
       signal.throwIfAborted();
       if (!Array.isArray(payload) && !Array.isArray(payload?.connections) && payload?.connections !== null) throw new Error('无效连接快照。');
       const current = new Set();
+      const domains = protectedDomains();
       for (const connection of listConnections(payload)) {
         const metadata = connection?.metadata ?? {};
-        if (!isClaudeHost(metadata.host ?? metadata.destinationIP ?? "")) continue;
+        if (!isClaudeHost(metadata.host ?? metadata.destinationIP ?? "", { domains })) continue;
         if (connection.id) current.add(connection.id);
       }
       // 新快照中已消失的旧连接不再重试；未成功删除的 ID 保留到下一轮。
@@ -2840,7 +2926,8 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
       logger('[net-core] 系统阻断保留，等待明确开启环境防护并验证隧道与出口。');
       return report();
     } else {
-      await applyClaudeGuard(false);
+      const released = await applyClaudeGuard(false);
+      if (released) syncProtectedSince(protectedDomains(), { reset: true });
     }
     logger(deferRelease ? "[net-core] 保护启动交接：内核规则已放行，系统阻断保留至隧道验证通过。" : "[net-core] 未保护阻断已解除");
     return report();
@@ -2904,11 +2991,12 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
     try { config = await loadLocalNetworkConfig(stateDir, env); }
     catch (error) { return { ...base, problem: error.message }; }
     try {
+      const domains = protectedDomains();
       return {
         ...base,
         config,
-        effective: describeNetworkConfig(config, { proxies: nodes?.state === "ready" ? nodes.proxies : null }),
-        pendingRestart: networkRecovery !== null || (appliedNetwork !== null && !sameNetworkBehavior(appliedNetwork, config)),
+        effective: describeNetworkConfig(config, { proxies: nodes?.state === "ready" ? nodes.proxies : null, domains }),
+        pendingRestart: networkRecovery !== null || (appliedNetwork !== null && !sameNetworkBehavior(appliedNetwork, config, { domains })),
       };
     } catch (error) {
       // 字段本身不合法（例如手改了坏 IP）：照样把原文件回给界面，并说明启动会失败。
@@ -2919,13 +3007,14 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
   /** 保存用户网络声明；restart=true 时重建配置并重启内核，让改动立即生效。 */
   async function saveNetwork(config, { restart = false } = {}) {
     if (strictEnabled) throw new Error("严格模式不允许修改内网或路由例外。");
-    validateNetworkConfig(config, { proxies: nodes?.state === "ready" ? nodes.proxies : null });
+    const domains = protectedDomains();
+    validateNetworkConfig(config, { proxies: nodes?.state === "ready" ? nodes.proxies : null, domains });
     const previous = appliedNetwork;
     if (restart && (!core?.state().running || previous === null || networkRecovery !== null)) throw new Error("内核尚未就绪；请等内核启动或恢复后再应用配置。");
     const fingerprint = fingerprintNetwork(config);
     const saved = await loadLocalNetworkConfig(stateDir, env).catch(() => null);
     const changedOnDisk = saved === null || fingerprintNetwork(saved) !== fingerprint;
-    const requiresRestart = restart && !sameNetworkBehavior(previous, config);
+    const requiresRestart = restart && !sameNetworkBehavior(previous, config, { domains });
     try {
       // 先确认候选配置启动，再原子提交。失败时磁盘上原有的声明可以直接保留。
       if (requiresRestart) {
@@ -2957,17 +3046,80 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
   async function verifyDomain(config, name) {
     const domain = String(name ?? "").trim().toLowerCase();
     if (!/^[a-z0-9.-]{1,253}$/.test(domain) || domain.startsWith(".") || domain.endsWith(".")) throw new Error("请填写有效的域名（不含 http:// 或端口）。");
-    validateNetworkConfig(config, { proxies: nodes?.state === "ready" ? nodes.proxies : null });
+    const domains = protectedDomains();
+    validateNetworkConfig(config, { proxies: nodes?.state === "ready" ? nodes.proxies : null, domains });
     if (!core?.state().running || appliedNetwork === null || networkRecovery !== null) throw new Error("内核尚未就绪，无法测试解析；请等内核启动或恢复后再试。");
     const saved = await loadLocalNetworkConfig(stateDir, env).catch(() => null);
     const fingerprint = fingerprintNetwork(config);
-    const restarted = !sameNetworkBehavior(appliedNetwork, config);
+    const restarted = !sameNetworkBehavior(appliedNetwork, config, { domains });
     if (restarted || saved === null || fingerprintNetwork(saved) !== fingerprint) {
       await saveNetwork(config, { restart: true });
     }
     const started = Date.now();
     const answer = await core.request(`/dns/query?name=${encodeURIComponent(domain)}&type=A`);
     return summarizeDnsAnswer(answer, { name: domain, restarted, elapsedMs: Date.now() - started });
+  }
+
+  /** 读取与更新受保护网站/服务（Claude + ChatGPT/OpenAI + Gemini/谷歌全家桶 + 自定义网站）。 */
+  function getProtectedSites() {
+    return protectedSitesSnapshot(protectedSites);
+  }
+
+  async function setProtectedSites(nextConfig) {
+    const normalized = normalizeProtectedSites(nextConfig);
+    const nextDomains = resolveProtectedDomains(normalized);
+    const currentLocalNetwork = appliedNetwork ?? networkRecovery ?? await loadLocalNetworkConfig(stateDir, env).catch(() => ({}));
+    // 先试算：如果和内网直连域名冲突或配置不合法，立即拒绝且不写盘。
+    validateNetworkConfig(currentLocalNetwork, {
+      proxies: nodes?.state === "ready" ? nodes.proxies : null,
+      domains: nextDomains,
+    });
+    const previous = protectedSites;
+    const previousSince = new Map(domainProtectedSince);
+    const same = JSON.stringify(previous) === JSON.stringify(normalized);
+    if (same) return { ...protectedSitesSnapshot(protectedSites), reloaded: false };
+    const file = protectedSitesPath(stateDir);
+    const original = await readFile(file, "utf8").catch((error) => { if (error.code === "ENOENT") return null; throw error; });
+    let reloaded = false;
+    try {
+      protectedSites = normalized;
+      let effectiveAt = Date.now();
+      if (core?.state().running && nodes?.state === "ready") {
+        await writeConfig();
+        await core.reloadFromFile({ force: false });
+        effectiveAt = Date.now();
+        reloaded = true;
+        if (claudeBlocked()) {
+          await closeClaudeConnections().catch((error) => logger(`[net-core] 更新受保护网站后清理连接失败：${error.message}`));
+        }
+      }
+      // 新增受保护域名从热加载完成时刻起计入路由审计，保留已有域名的原生效时间。
+      syncProtectedSince(nextDomains, { reset: false, at: effectiveAt });
+      await saveProtectedSites(stateDir, normalized);
+      if (failClosedTargets) {
+        failClosedTargets = { ...failClosedTargets, domains: protectedGuardDomains() };
+      }
+      if (claudeHostsBlocked === true) {
+        await syncClaudeHosts(true, { force: true }).catch((error) => logger(`[net-core] 更新受保护网站后同步 hosts 失败：${error.message}`));
+      }
+      logger(`[net-core] 受保护网站已更新：预设 ${normalized.presets.join(", ")}，自定义 ${normalized.customDomains.length} 个（共 ${nextDomains.length} 条规则）。`);
+      return { ...protectedSitesSnapshot(protectedSites), reloaded };
+    } catch (error) {
+      protectedSites = previous;
+      domainProtectedSince = previousSince;
+      try {
+        if (original === null) await rm(file, { force: true });
+        else await writeFile(file, original, { mode: 0o600 });
+        if (reloaded && core?.state().running && nodes?.state === "ready") {
+          await writeConfig();
+          await core.reloadFromFile({ force: false });
+        }
+      } catch (rollback) {
+        lastError = `${error.message}；受保护网站回滚失败：${rollback.message}`;
+        throw new Error(lastError, { cause: error });
+      }
+      throw error;
+    }
   }
 
   if (disabledReason()) await claudeProxy?.restore();
@@ -3006,7 +3158,9 @@ export async function createKernelRuntime({ stateDir, initialTunnel, env = proce
       })();
     },
     report, connectionState, localProxy, verifyConnection: serialize(verifyConnection, false), select: serialize(select), delay, setMode: serialize(setMode), network,
-    saveNetwork: serialize(saveNetwork), verifyDomain: serialize(verifyDomain), importNodes: serialize((...args) => nodeTransaction(() => importNodes(...args))),
+    saveNetwork: serialize(saveNetwork), verifyDomain: serialize(verifyDomain),
+    protectedSites: getProtectedSites, setProtectedSites: serialize(setProtectedSites),
+    importNodes: serialize((...args) => nodeTransaction(() => importNodes(...args))),
     refresh: serialize((...args) => nodeTransaction(() => refresh(...args))), sources,
     activateSource: serialize((...args) => nodeTransaction(() => activateSource(...args))),
     deleteSource: serialize((...args) => nodeTransaction(() => deleteSource(...args))),

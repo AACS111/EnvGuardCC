@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { BlockList, isIP } from 'node:net';
 import { CHINA_CIDRS } from './net-core/china-routes.mjs';
 import { publicDnsForCountry, ANYCAST_DOH } from './net-core/public-dns.mjs';
-import { buildKernelConfig, buildProbeConfig, strictKernelConfig, assertStrictKernelConfig, assertKernelConfig, serializeKernelConfig, CLAUDE_DOMAINS, CN_DIRECT_DOMAINS, DEFAULT_GROUP, DEFAULT_AUTO_GROUP, CLAUDE_GUARD_GROUP } from './net-core/config.mjs';
+import { buildKernelConfig, buildProbeConfig, strictKernelConfig, assertStrictKernelConfig, assertKernelConfig, serializeKernelConfig, CLAUDE_DOMAINS, CN_DIRECT_DOMAINS, CN_BYPASS_CIDRS, DEFAULT_GROUP, DEFAULT_AUTO_GROUP, CLAUDE_GUARD_GROUP } from './net-core/config.mjs';
 
 const proxies = [
   { name: 'node-a', type: 'ss', server: '203.0.113.10', port: 443, cipher: 'aes-128-gcm', password: 'test' },
@@ -94,7 +94,21 @@ test('默认分流只使用通用局域网和国内规则，STUN 拦截适用于
     directDomains.map(domain => `DOMAIN-SUFFIX,${domain},DIRECT`));
   assert.ok(!config.rules.some(rule => rule.startsWith('PROCESS-NAME,')));
   assert.ok(config.rules.includes('AND,((NETWORK,udp),(DST-PORT,3478)),REJECT'));
-  assert.deepEqual(config.dns['fake-ip-filter'], [...localDomains.map(domain => `+.${domain}`), '+.msftconnecttest.com', '+.msftncsi.com']);
+  assert.deepEqual(config.dns['fake-ip-filter'], [
+    ...localDomains.map(domain => `+.${domain}`),
+    '+.msftconnecttest.com',
+    '+.msftncsi.com',
+    ...CN_DIRECT_DOMAINS.map(domain => `+.${domain}`),
+  ]);
+  for (const wechatDomain of ['weixin.qq.com', 'servicewechat.com', 'qlogo.cn', 'weixinbridge.com', 'tencentcs.com']) {
+    assert.ok(config.dns['fake-ip-filter'].includes(`+.${wechatDomain}`), wechatDomain);
+    assert.deepEqual(config.dns['nameserver-policy'][`+.${wechatDomain}`], config.dns['direct-nameserver']);
+  }
+  // 规则模式通过聚合后的中国大段在 TUN 路由层直接旁路物理网卡，不经过代理网关内核。
+  assert.ok(CN_BYPASS_CIDRS.length > 0 && CN_BYPASS_CIDRS.length <= 600);
+  for (const cidr of CN_BYPASS_CIDRS) {
+    assert.ok(config.tun['route-exclude-address'].includes(cidr), cidr);
+  }
   assert.equal(config.dns['nameserver-policy']['+.oray.com'], undefined);
   assert.deepEqual(config.dns['nameserver-policy']['+.cn'], config.dns['direct-nameserver']);
   const rules = new Set(config.rules);
@@ -107,10 +121,13 @@ test('默认分流只使用通用局域网和国内规则，STUN 拦截适用于
     assert.ok(!other.rules.includes('DOMAIN-SUFFIX,cn,DIRECT'));
     assert.ok(!other.rules.includes(`IP-CIDR,${CHINA_CIDRS.find(cidr => !cidr.includes(':'))},DIRECT`));
     assert.equal(other.dns['nameserver-policy']['+.cn'], undefined);
+    assert.ok(!other.dns['fake-ip-filter'].includes('+.weixin.qq.com'));
+    assert.ok(!other.tun['route-exclude-address'].includes(CN_BYPASS_CIDRS[0]));
   }
   const strict = strictKernelConfig(build({ secret: 'x'.repeat(40) }));
   assert.deepEqual(strict.dns['nameserver-policy'], {});
   assert.deepEqual(strict.dns['fake-ip-filter'], []);
+  assert.deepEqual(strict.tun['route-exclude-address'], []);
 });
 
 test('离线中国网段与上游快照一致，且全部可解析', () => {
@@ -174,6 +191,9 @@ test('任何一条不变量被破坏都必须拒绝启动', () => {
     ['兜底组去掉健康检查', (config) => { delete config['proxy-groups'].find((group) => group.name === DEFAULT_AUTO_GROUP).url; }],
     ['最后一条不是 MATCH', (config) => { config.rules[config.rules.length - 1] = 'DOMAIN-SUFFIX,example.com,DIRECT'; }],
     ['重复规则', (config) => { config.rules.splice(config.rules.length - 1, 0, config.rules[10]); }],
+    ['Claude 域名混入 fake-ip-filter', (config) => { config.dns['fake-ip-filter'].push('+.claude.ai'); }],
+    ['Claude DNS 泄露至直连解析器', (config) => { config.dns['nameserver-policy']['+.claude.ai'] = ['223.5.5.5#DIRECT']; }],
+    ['路由旁路覆盖 Fake-IP 段', (config) => { config.tun['route-exclude-address'].push('198.18.0.0/16'); }],
   ];
   for (const [name, mutate] of mutations) {
     const config = build();

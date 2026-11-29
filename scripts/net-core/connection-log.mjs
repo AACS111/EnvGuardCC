@@ -34,7 +34,7 @@ function hostOnly(value) {
 }
 
 /** 白名单重新构造，绝不复制 metadata、URL、正文或进程字段。 */
-export function connectionRecord(value, at = Date.now(), saved = false) {
+export function connectionRecord(value, at = Date.now(), saved = false, { domains } = {}) {
   if (!value || typeof value.id !== 'string' || !/^[\w-]{1,128}$/.test(value.id)) return null;
   const metadata = saved ? value : value.metadata ?? {};
   const host = hostOnly(saved ? value.host : metadata.host || metadata.sniffHost);
@@ -52,7 +52,7 @@ export function connectionRecord(value, at = Date.now(), saved = false) {
     upload: bytes(value.upload), download: bytes(value.download),
     startedAt: start && Date.parse(start) <= at ? start : new Date(at).toISOString(),
     endedAt: saved ? timestamp(value.endedAt) : null,
-    isClaude: value.kind === 'request' || isClaudeHost(host), route, viaExit: route === 'unknown' ? null : route === 'proxied',
+    isClaude: value.kind === 'request' || isClaudeHost(host, domains ? { domains } : undefined), route, viaExit: route === 'unknown' ? null : route === 'proxied',
     ...(exitIp || value.kind === 'request' ? { exitIp } : {}),
     ...(value.kind === 'request' ? {
       method: /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/.test(value.method) ? value.method : 'OTHER',
@@ -64,11 +64,15 @@ export function connectionRecord(value, at = Date.now(), saved = false) {
   };
 }
 
-export async function createConnectionLog({ stateDir, readConnections, requestExit = () => null, connectionExit = () => null, now = Date.now, logger = () => {},
+export async function createConnectionLog({ stateDir, readConnections, requestExit = () => null, connectionExit = () => null, getDomains = null, now = Date.now, logger = () => {},
   scheduler = { every: setInterval, clear: clearInterval }, intervalMs = 1000,
   retentionMs = CONNECTION_RETENTION_MS, maxEntries = CONNECTION_MAX_ENTRIES, maxBytes = CONNECTION_MAX_BYTES,
   storageDelayMs = 0,
 } = {}) {
+  const domainOptions = () => {
+    const list = typeof getDomains === 'function' ? getDomains() : null;
+    return Array.isArray(list) && list.length ? { domains: list } : undefined;
+  };
   const file = path.join(stateDir, 'net-core-connections.json');
   const settingsFile = path.join(stateDir, 'net-core-connection-settings.json');
   const requestStatsFile = path.join(stateDir, 'net-core-request-counts.json');
@@ -236,7 +240,7 @@ export async function createConnectionLog({ stateDir, readConnections, requestEx
     const data = JSON.parse(await readFile(file, 'utf8'));
     const unique = new Map();
     for (const item of Array.isArray(data.records) ? data.records : []) {
-      const record = connectionRecord(item, now(), true);
+      const record = connectionRecord(item, now(), true, domainOptions());
       if (record?.endedAt && Date.parse(record.endedAt) >= Date.parse(record.startedAt) && Date.parse(record.endedAt) <= now() + 5000) unique.set(record.id, record);
     }
     ended = [...unique.values()];
@@ -271,8 +275,9 @@ export async function createConnectionLog({ stateDir, readConnections, requestEx
     const historical = new Map(ended.map(record => [record.id, record]));
     const resumed = new Set();
     let changed = false;
+    const currentDomains = domainOptions();
     for (const item of listConnections(payload)) {
-      const record = connectionRecord(item, at);
+      const record = connectionRecord(item, at, false, currentDomains);
       if (!record || (scope === 'claude' && !record.isClaude)) continue;
       seen.add(record.id);
       const current = active.get(record.id);

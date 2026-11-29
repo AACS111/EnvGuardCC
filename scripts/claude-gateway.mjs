@@ -205,7 +205,7 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
           response.writeHead(204); return response.end();
         }
         if (request.headers["x-checkcc-client"] !== "gateway-ui") return sendJson(response, 403, { error: "缺少诊断客户端标识。" });
-        if (!["/__checkcc/status", "/__checkcc/updates", "/__checkcc/diagnostics", "/__checkcc/cloak", "/__checkcc/simulation", "/__checkcc/message-probe", "/__checkcc/browser-probe", "/__checkcc/net-core", "/__checkcc/net-core/host", "/__checkcc/net-core/import", "/__checkcc/net-core/sources", "/__checkcc/net-core/refresh", "/__checkcc/net-core/delay", "/__checkcc/net-core/exits", "/__checkcc/net-core/mode", "/__checkcc/net-core/network-failure", "/__checkcc/net-core/network", "/__checkcc/net-core/verify-domain", "/__checkcc/net-core/local-proxies", "/__checkcc/net-core/connections"].includes(pathname)) return sendJson(response, 404, { error: "未知诊断接口。" });
+        if (!["/__checkcc/status", "/__checkcc/updates", "/__checkcc/diagnostics", "/__checkcc/cloak", "/__checkcc/simulation", "/__checkcc/message-probe", "/__checkcc/browser-probe", "/__checkcc/net-core", "/__checkcc/net-core/host", "/__checkcc/net-core/import", "/__checkcc/net-core/sources", "/__checkcc/net-core/refresh", "/__checkcc/net-core/delay", "/__checkcc/net-core/exits", "/__checkcc/net-core/mode", "/__checkcc/net-core/network-failure", "/__checkcc/net-core/network", "/__checkcc/net-core/protected-sites", "/__checkcc/net-core/verify-domain", "/__checkcc/net-core/local-proxies", "/__checkcc/net-core/connections"].includes(pathname)) return sendJson(response, 404, { error: "未知诊断接口。" });
         if (pathname === "/__checkcc/updates") {
           if (request.method !== "GET") return sendJson(response, 405, { error: "更新检查仅允许 GET。" });
           const force = new URL(rawPath, "http://127.0.0.1").searchParams.get("force") === "1";
@@ -361,6 +361,24 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
           try {
             const verified = await netCore.verifyDomain(value.config, value.name);
             return sendJson(response, 200, { ...await netCore.network(), ...verified, ok: true, ...await kernelPayload() });
+          } catch (error) { return sendJson(response, 400, { ok: false, reason: error.message, ...await kernelPayload() }); }
+        }
+        // 受保护网站/服务（Claude 内置 + ChatGPT/OpenAI + Gemini/谷歌全家桶 + 自定义网站）。
+        if (pathname === "/__checkcc/net-core/protected-sites") {
+          if (!netCore || typeof netCore.protectedSites !== "function") return sendJson(response, 200, { ok: false, reason: "本次启动未接入网络内核。" });
+          if (request.method === "GET") return sendJson(response, 200, { ok: true, protectedSites: netCore.protectedSites() });
+          if (request.method !== "POST") return sendJson(response, 405, { error: "受保护网站配置仅允许 GET/POST。" });
+          let sitesBody = "";
+          for await (const chunk of request) {
+            sitesBody += chunk;
+            if (Buffer.byteLength(sitesBody) > 64 * 1024) return sendJson(response, 413, { error: "请求体过大。" });
+          }
+          let value;
+          try { value = JSON.parse(sitesBody || "{}"); }
+          catch { return sendJson(response, 400, { error: "无效的 JSON。" }); }
+          try {
+            const result = await netCore.setProtectedSites({ presets: value?.presets, customDomains: value?.customDomains });
+            return sendJson(response, 200, { ok: true, protectedSites: result, reloaded: result.reloaded === true, ...await kernelPayload() });
           } catch (error) { return sendJson(response, 400, { ok: false, reason: error.message, ...await kernelPayload() }); }
         }
         // 用户网络声明（内网域名 / 豁免 IP / DNS / 网卡）：保存前试算，写盘后可选重启。

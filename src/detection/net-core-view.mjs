@@ -213,11 +213,12 @@ export function netCoreView(report, { locale = "zh", exitHistory = null } = {}) 
       detail: report.reason || t("网络恢复后会自动复检，不需要手动重启。", "Verification resumes automatically when the network returns; no manual restart is needed."),
     };
   } else if (routing?.state === "violation" || Number(routing?.direct ?? 0) > 0) {
+    const count = Math.max(Number(routing?.direct ?? 0), Array.isArray(routing?.violations) ? routing.violations.length : 0);
     tone = "danger";
     conclusion = {
       tone: "danger",
       title: t("存在未走专用出口的连接", "Connections bypassed the dedicated exit"),
-      detail: t(`${Number(routing?.direct ?? 0)} 条连接没有走专用出口，见下方明细。`, `${Number(routing?.direct ?? 0)} connection(s) bypassed the dedicated exit; see the details below.`),
+      detail: t(`${count} 条连接没有走专用出口，见下方明细。`, `${count} connection(s) bypassed the dedicated exit; see the details below.`),
     };
   } else if (routing?.state === "verified") {
     // 未启用 TUN、或配置了却没接管，都不能算通过。

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# 一键安装 VLESS-Reality(TCP) + Hysteria2(UDP/QUIC)。
+# 一键安装 Hysteria2(UDP/QUIC) + VLESS-Reality(TCP)。
 # 适用: Debian 11+/Ubuntu 22.04+ (KVM)，每次运行随机生成全部凭据。
 # 用法:
 #   sudo bash install-node.sh
-#   sudo bash install-node.sh -p 8443                         # 同时自定义 TCP/UDP 端口（适合禁 443 的家宽/ISP 机）
+#   sudo bash install-node.sh -p 443                          # 改回 443 端口（默认 8443，避开常见 TCP 443 封锁）
 #   sudo bash install-node.sh --tcp-port 8443 --udp-port 9443 # 分别自定义 TCP 与 UDP 端口
 #   sudo bash install-node.sh -p 8443 --sub-port 18080        # 自定义 HTTP 订阅下载端口
 #   sudo bash install-node.sh -p 8443 --no-sub                # 不启用 nginx 订阅链接，仅生成本地 YAML
@@ -14,8 +14,8 @@ set -euo pipefail
 export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH}"
 
 SNI="${SNI:-www.nvidia.com}"
-TCP_PORT="${TCP_PORT:-443}"
-UDP_PORT="${UDP_PORT:-443}"
+TCP_PORT="${TCP_PORT:-8443}"
+UDP_PORT="${UDP_PORT:-8443}"
 SUB_PORT="${SUB_PORT:-18080}"
 ENABLE_SUB="${ENABLE_SUB:-1}"
 SERVER_IP="${SERVER_IP:-}"
@@ -30,7 +30,7 @@ usage(){
 用法: sudo bash install-node.sh [选项]
 
 选项:
-  -p, --port <端口>          同时设置 Reality(TCP) 与 Hysteria2(UDP) 端口（默认 443）
+  -p, --port <端口>          同时设置 Hysteria2(UDP) 与 Reality(TCP) 端口（默认 8443）
       --tcp-port <端口>      单独指定 Reality(TCP) 端口（覆盖 -p）
       --udp-port <端口>      单独指定 Hysteria2(UDP) 端口（覆盖 -p）
       --sub-port <端口>      nginx 订阅链接端口（默认 18080，方便直接导入订阅）
@@ -41,8 +41,8 @@ usage(){
   -h, --help                 显示此帮助信息
 
 示例:
-  sudo bash install-node.sh                             # 默认 443/tcp + 443/udp + 18080 订阅链接
-  sudo bash install-node.sh -p 8443                     # 自定义同端口（适合禁 443 的家宽/ISP 机）
+  sudo bash install-node.sh                             # 默认 8443/udp + 8443/tcp + 18080 订阅链接
+  sudo bash install-node.sh -p 443                      # 使用 443 端口（确认线路/机房未拦截 TCP 443 时可用）
   sudo bash install-node.sh --tcp-port 8443 --udp-port 9443 --sub-port 20880
   sudo bash install-node.sh -p 8443 --no-sub            # 仅生成本地 YAML，不开 HTTP 端口
 
@@ -375,7 +375,12 @@ if [ -z "$SERVER_IP" ]; then
 fi
 [ -n "$SERVER_IP" ] || die "无法获取服务器公网 IP，可手动指定：sudo bash install-node.sh --ip 你的IP"
 
-info "写入 Xray 配置（Reality ${TCP_PORT}/tcp，SNI=${SNI}）"
+XRAY_DOMAIN_STRATEGY="AsIs"
+if ! ip -6 route show default 2>/dev/null | grep -q .; then
+  XRAY_DOMAIN_STRATEGY="UseIPv4"
+fi
+
+info "写入 Xray 配置（Reality ${TCP_PORT}/tcp，SNI=${SNI}，出站策略=${XRAY_DOMAIN_STRATEGY}）"
 mkdir -p /usr/local/etc/xray
 if [ -f /usr/local/etc/xray/config.json ]; then cp /usr/local/etc/xray/config.json "/usr/local/etc/xray/config.json.bak.$(date +%s)"; fi
 cat > /usr/local/etc/xray/config.json <<EOF
@@ -404,7 +409,11 @@ cat > /usr/local/etc/xray/config.json <<EOF
     },
     "sniffing": { "enabled": false }
   }],
-  "outbounds": [{ "protocol": "freedom", "tag": "direct" }]
+  "outbounds": [{
+    "protocol": "freedom",
+    "tag": "direct",
+    "settings": { "domainStrategy": "${XRAY_DOMAIN_STRATEGY}" }
+  }]
 }
 EOF
 chmod 644 /usr/local/etc/xray/config.json
@@ -493,6 +502,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" && pwd)"
 CLIENT_FILE=$(mktemp "${SCRIPT_DIR}/node-XXXXXXXX.yaml")
 cat > "${CLIENT_FILE}" <<EOF
 proxies:
+  - name: UDP-Hysteria2
+    type: hysteria2
+    server: ${SERVER_IP}
+    port: ${UDP_PORT}
+    password: "${HY2_PASS}"
+    sni: ${SNI}
+    skip-cert-verify: true
+    udp: true
+    up: "20 Mbps"
+    down: "50 Mbps"
   - name: TCP-Reality
     type: vless
     server: ${SERVER_IP}
@@ -506,23 +525,13 @@ proxies:
     client-fingerprint: chrome
     reality-opts:
       public-key: ${PUB}
-      short-id: ${SHORT_ID}
-  - name: UDP-Hysteria2
-    type: hysteria2
-    server: ${SERVER_IP}
-    port: ${UDP_PORT}
-    password: "${HY2_PASS}"
-    sni: ${SNI}
-    skip-cert-verify: true
-    udp: true
-    up: "20 Mbps"
-    down: "50 Mbps"
+      short-id: "${SHORT_ID}"
 proxy-groups:
   - name: Overseas
     type: select
     proxies:
-      - TCP-Reality
       - UDP-Hysteria2
+      - TCP-Reality
 rules:
   - DOMAIN-SUFFIX,cn,DIRECT
   - GEOIP,CN,DIRECT
@@ -588,21 +597,23 @@ echo
 info "安装完成"
 echo "  服务器    : ${SERVER_IP}"
 echo "  Xray 版本 : v${XRAY_VER}"
+echo "  Hysteria2 : ${UDP_PORT}/udp（默认首选）"
 echo "  Reality   : ${TCP_PORT}/tcp  SNI=${SNI}"
-echo "  Hysteria2 : ${UDP_PORT}/udp"
 echo "  客户端配置: ${CLIENT_FILE}"
 if [ -n "$SUB_URL" ]; then
   echo "  订阅链接  : ${SUB_URL}"
 fi
 echo
 if [ -n "$SUB_URL" ]; then
-  warn "云厂商安全组也要放行 ${TCP_PORT}/tcp、${UDP_PORT}/udp 与 ${SUB_PORT}/tcp（订阅端口）"
+  warn "云厂商安全组也要放行 ${UDP_PORT}/udp、${TCP_PORT}/tcp 与 ${SUB_PORT}/tcp（订阅端口）"
   warn "可直接把上面的订阅链接粘贴到 EnvGuardCC / FlClash 订阅导入框"
   warn "订阅链接含节点凭据，请妥善保管；导入后如需关闭 HTTP 端口可执行：rm -f /etc/nginx/conf.d/node-sub.conf && systemctl reload nginx"
 else
-  warn "云厂商安全组也要放行 ${TCP_PORT}/tcp 与 ${UDP_PORT}/udp"
+  warn "云厂商安全组也要放行 ${UDP_PORT}/udp 与 ${TCP_PORT}/tcp"
   warn "把 ${CLIENT_FILE} 的内容导入 FlClash / EnvGuardCC 即可"
 fi
 if [ "$TCP_PORT" = "443" ] || [ "$UDP_PORT" = "443" ]; then
-  warn "若当前机房/家宽 ISP 封禁 443 端口，可换非标端口重跑：sudo bash install-node.sh -p 8443"
+  warn "若 443 端口在当前线路/机房直连超时，可换非标端口重跑：sudo bash install-node.sh -p 8443"
+else
+  warn "若个别 TCP 端口在当前线路超时，可换其他高位端口重跑：sudo bash install-node.sh --tcp-port 20443 --udp-port ${UDP_PORT}"
 fi

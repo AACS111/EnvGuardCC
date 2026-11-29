@@ -2,10 +2,32 @@ import { readFileSync } from 'node:fs';
 import { transportRequest } from './gateway-diagnostics.mjs';
 
 const defaultRepository = 'AACS111/EnvGuardCC';
+const defaultUpdateEndpoint = 'https://updates.zhengfp.cn:8448/envguardcc/latest';
+
+function runtimeManifest() {
+  try { return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')); }
+  catch { return null; }
+}
 
 function runtimeVersion() {
-  try { return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version; }
-  catch { return null; }
+  return runtimeManifest()?.version ?? null;
+}
+
+function runtimeEndpoint() {
+  const configured = runtimeManifest()?.envguardcc?.updateEndpoint;
+  return typeof configured === 'string' && configured.trim() ? configured.trim() : null;
+}
+
+function normalizeEndpoint(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || ['off', 'none', 'disabled', 'false'].includes(trimmed.toLowerCase())) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (!['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.hash) return false;
+    return parsed;
+  } catch { return false; }
 }
 
 function versionParts(value) {
@@ -35,11 +57,10 @@ export function compareVersions(left, right) {
   return 0;
 }
 
-function fetchLatestRelease(repository) {
+function fetchJson(url, headers, timeoutMs = 10000) {
   return new Promise((resolve, reject) => {
-    const request = transportRequest(new URL(`https://api.github.com/repos/${repository}/releases/latest`), {
-      method: 'GET', signal: AbortSignal.timeout(10000),
-      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'EnvGuardCC-Update-Check', 'X-GitHub-Api-Version': '2022-11-28' },
+    const request = transportRequest(url, {
+      method: 'GET', signal: AbortSignal.timeout(timeoutMs), headers,
     }, response => {
       if (response.statusCode === 404) { response.resume(); resolve(null); return; }
       if (response.statusCode !== 200) {
@@ -66,15 +87,41 @@ function fetchLatestRelease(repository) {
   });
 }
 
+function fetchLatestRelease(repository) {
+  return fetchJson(new URL(`https://api.github.com/repos/${repository}/releases/latest`), {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'EnvGuardCC-Update-Check',
+    'X-GitHub-Api-Version': '2022-11-28',
+  });
+}
+
+function fetchRelayRelease(endpointUrl, { installedVersion, platform, arch }) {
+  const url = new URL(endpointUrl.toString());
+  if (installedVersion) url.searchParams.set('v', installedVersion);
+  if (platform) url.searchParams.set('platform', platform);
+  if (arch) url.searchParams.set('arch', arch);
+  const uaVersion = installedVersion || 'unknown';
+  return fetchJson(url, {
+    Accept: 'application/json',
+    'User-Agent': `EnvGuardCC-Update-Check/${uaVersion} (${platform}; ${arch})`,
+  }, 6000);
+}
+
 export function createUpdateChecker({
   currentVersion,
   repository = process.env.CHECKCC_UPDATE_REPOSITORY || defaultRepository,
+  endpoint = process.env.CHECKCC_UPDATE_ENDPOINT !== undefined
+    ? process.env.CHECKCC_UPDATE_ENDPOINT
+    : (runtimeEndpoint() ?? defaultUpdateEndpoint),
   platform = process.platform, arch = process.arch,
-  loadRelease = fetchLatestRelease, now = Date.now,
+  loadRelease = fetchLatestRelease,
+  loadRelayRelease = fetchRelayRelease,
+  now = Date.now,
   cacheMs = 30 * 60 * 1000, retryMs = 60 * 1000,
 } = {}) {
   let cached = null, inFlight = null;
   const validRepository = typeof repository === 'string' && /^[\w.-]+\/[\w.-]+$/.test(repository) && !repository.split('/').some(part => /^\.+$/.test(part));
+  const normalizedEndpoint = normalizeEndpoint(endpoint);
   const releasesUrl = validRepository ? `https://github.com/${repository}/releases` : null;
   const inspect = (release, installedVersion) => {
     if (release === null) return { status: 'no-release' };
@@ -112,7 +159,16 @@ export function createUpdateChecker({
         let result;
         try {
           if (!validRepository || !versionParts(installedVersion)) throw new Error('configuration');
-          result = inspect(await loadRelease(repository), installedVersion);
+          if (normalizedEndpoint) {
+            try {
+              result = inspect(await loadRelayRelease(normalizedEndpoint, { repository, installedVersion, platform, arch }), installedVersion);
+            } catch {
+              // Relay errors or invalid payloads transparently fall back to GitHub Releases.
+              result = inspect(await loadRelease(repository), installedVersion);
+            }
+          } else {
+            result = inspect(await loadRelease(repository), installedVersion);
+          }
         } catch (error) {
           result = { status: 'error', error: ['rate-limit', 'invalid-release', 'configuration'].includes(error.message) ? error.message : 'network' };
         }

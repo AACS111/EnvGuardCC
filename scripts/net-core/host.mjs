@@ -251,7 +251,7 @@ export function createKernelHost({ token, binary, stateDir, apiPort = 39090, hos
         const result = await serialize(async () => {
           if (value.op === 'arm') return claudeGuard.arm({ token: value.token, packages: value.packages, programs: value.programs, addresses: value.addresses, domains: value.domains });
           if (value.op === 'protect') return claudeGuard.protect({ token: value.token, packages: value.packages, programs: value.programs, domains: value.domains });
-          if (value.op === 'hosts') return { blocked: await claudeGuard.setHostsBlocked(value.blocked === true) };
+          if (value.op === 'hosts') return { blocked: await claudeGuard.setHostsBlocked(value.blocked === true, Array.isArray(value.domains) ? value.domains : null) };
           if (value.op === 'release') return claudeGuard.release({ keepDirect: value.keepDirect === true });
           if (value.op === 'status') return claudeGuard.status();
           if (value.op === 'enable-firewall') return claudeGuard.enableFirewall(value.confirmed);

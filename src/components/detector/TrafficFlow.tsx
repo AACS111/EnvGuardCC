@@ -95,12 +95,14 @@ export function TrafficFlow({ report, protectionEnabled = false, locale, onDetai
     : text('经代理的连接，包含 Claude；具体节点与代理链可在传输记录中查看。', 'Proxied connections, including Claude; view transfer details for the actual node and chain.');
   const directHint = report?.mode === 'global'
     ? text('全局模式仍允许内网豁免；模式切换前已建立的连接也可能继续直连。', 'Global mode retains local bypasses; connections established before switching may also remain direct.')
-    : text('内核观察到的直连连接，不代表全部国内流量。', 'Direct connections observed by the kernel; these do not represent all domestic traffic.');
+    : report?.mode === 'rule'
+      ? text('国内直连优先绕过网关直接走物理网卡，不受节点波动影响。', 'Domestic direct traffic bypasses the gateway via the physical NIC, unaffected by node fluctuations.')
+      : text('内核观察到的直连连接，不代表全部国内流量。', 'Direct connections observed by the kernel; these do not represent all domestic traffic.');
   const nodes: { id: string; icon: WorkspaceIconName; label: string; short: string; observed?: boolean }[] = [
     { id: 'origin', icon: 'monitor', label: text('本机', 'This device'), short: text('本机', 'Device') },
     { id: 'direct', icon: 'home', label: `${directHint} ${countLabel(samples.direct)}`, short: `${text('直连', 'Direct')} · ${countLabel(samples.direct)}`, observed: direct },
-    { id: 'gateway', icon: 'router', label: text('代理网关 · 点击查看已拦截连接', 'Proxy gateway · select to view blocked connections'), short: text('代理网关', 'Gateway') },
-    { id: 'proxy', icon: 'globe', label: `${proxyHint} ${countLabel(samples.proxied)}`, short: `${text('代理出口', 'Proxy exit')} · ${countLabel(samples.proxied)}`, observed: proxied },
+    { id: 'gateway', icon: 'router', label: text('网关 · 点击查看已拦截连接', 'Gateway · select to view blocked connections'), short: text('网关', 'Gateway') },
+    { id: 'proxy', icon: 'globe', label: `${proxyHint} ${countLabel(samples.proxied)}`, short: `${text('出口', 'Exit')} · ${countLabel(samples.proxied)}`, observed: proxied },
   ];
   const observed = { direct, gateway: proxied, proxy: proxied };
   const routeFor = (record: ConnectionRecord): 'direct' | 'proxy' | null => record.route === 'direct' ? 'direct' : record.route === 'proxied' ? 'proxy' : null;
@@ -122,7 +124,7 @@ export function TrafficFlow({ report, protectionEnabled = false, locale, onDetai
     return `translate(${at(0)} ${at(1)})`;
   };
   const ambient = motion && kernelLive;
-  return <div className="workspace-flow" data-tone={violation ? 'danger' : proxied || direct ? 'ok' : 'muted'} role="group" aria-label={text('网络路径：代理出口与直连；代理出口包含 Claude；仅覆盖内核当前连接采样', 'Routing: proxy exit and direct; proxy includes Claude; current kernel connection samples only')}>
+  return <div className="workspace-flow" data-tone={violation ? 'danger' : proxied || direct ? 'ok' : 'muted'} role="group" aria-label={text('网络路径：出口与直连；出口包含 Claude；仅覆盖内核当前连接采样', 'Routing: exit and direct; exit includes Claude; current kernel connection samples only')}>
     <div className="workspace-flow__diagram">
     <svg className="workspace-flow__lines" viewBox="0 0 500 208" preserveAspectRatio="none" role="group" aria-label={text('活动连接，点击查看传输详情', 'Active connections; select to view transfer details')}>
       {(['direct', 'gateway', 'proxy'] as const).map(id => <g key={id} className={`workspace-flow__path workspace-flow__path--${id}`} data-verified={observed[id]}>
@@ -142,7 +144,7 @@ export function TrafficFlow({ report, protectionEnabled = false, locale, onDetai
         const route = routeFor(record);
         const name = record.host || record.ip || text('未知主机', 'Unknown host');
         const label = name.length > 24 ? name.slice(0, 21) + '…' : name;
-        const info = `${record.isClaude ? 'Claude · ' : ''}${name} · ${record.route === 'proxied' ? text('代理出口', 'Proxy exit') : record.route === 'direct' ? text('直连', 'Direct') : record.route === 'blocked' ? text('已拦截', 'Blocked') : text('路径未知', 'Unknown route')}`;
+        const info = `${record.isClaude ? 'Claude · ' : ''}${name} · ${record.route === 'proxied' ? text('出口', 'Exit') : record.route === 'direct' ? text('直连', 'Direct') : record.route === 'blocked' ? text('已拦截', 'Blocked') : text('路径未知', 'Unknown route')}`;
         const open = () => onConnection ? onConnection(record) : onDetails();
         const frozen = revealed?.id === record.id;
         return <g key={record.id} className={`workspace-flow__connection workspace-flow__connection--${route ?? 'unknown'}`} data-claude={record.isClaude === true} data-revealed={frozen} role="button" tabIndex={0} aria-label={`${record.isClaude ? 'Claude · ' : ''}${name} · ${text('查看连接详情', 'View connection details')}`} onPointerEnter={event => reveal(record.id, event.currentTarget)} onPointerLeave={event => release(record.id, event.currentTarget)} onFocus={event => reveal(record.id, event.currentTarget)} onBlur={event => release(record.id, event.currentTarget)} onClick={open} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); } }} transform={frozen ? revealed.transform : motion && route ? undefined : stationaryPoint(route, i)}>

@@ -67,20 +67,66 @@ export function ingressSummary(proxies, { hosts = {} } = {}) {
   return { total: Array.isArray(proxies) ? proxies.length : 0, entries: groups.length, shared: groups.length === 1 && groups[0].count > 1, groups };
 }
 
-// 国内域名优先直连；未收录域名再按离线中国 IP 数据判断，均不需要首次下载 Geo 库。
+// 国内域名优先直连，并在 rule 模式下跳过 Fake-IP 以配合系统路由旁路直出物理网卡；
+// 未收录域名再按离线中国 IP 数据判断，均不需要首次下载 Geo 库。
 export const CN_DIRECT_DOMAINS = [
-  "cn", "gov.cn", "edu.cn", "baidu.com", "bdimg.com", "bdstatic.com", "qq.com", "qpic.cn", "gtimg.cn", "tencent.com",
-  "weixin.qq.com", "wechat.com", "alicdn.com", "aliyun.com", "alipay.com", "taobao.com", "tmall.com", "alibaba.com",
-  "jd.com", "360buyimg.com", "pinduoduo.com", "yangkeduo.com", "meituan.com", "dianping.com", "ele.me", "ctrip.com",
-  "ly.com", "12306.cn", "bilibili.com", "hdslb.com", "iqiyi.com", "youku.com", "douyin.com", "kuaishou.com",
-  "weibo.com", "sina.com.cn", "sinaimg.cn", "zhihu.com", "zhimg.com", "douban.com", "xueqiu.com", "sohu.com",
-  "163.com", "126.net", "netease.com", "xiaomi.com", "mi.com", "huawei.com", "oppo.com", "vivo.com",
-  "bytedance.com", "toutiao.com", "csdn.net", "cnblogs.com", "gitee.com", "oschina.net", "jianshu.com",
-  "ithome.com", "cnbeta.com", "zol.com.cn", "pconline.com.cn", "eastmoney.com", "10jqka.com.cn", "hexun.com",
-  "qcloud.com", "myqcloud.com", "aliyuncs.com", "jdcloud.com", "volces.com", "bytecdn.cn",
+  "cn", "gov.cn", "edu.cn",
+  // 微信 / 视频号 / 腾讯生态
+  "qq.com", "qpic.cn", "qlogo.cn", "gtimg.cn", "gtimg.com", "idqqimg.com", "ugdtimg.com",
+  "tencent.com", "tencent-cloud.net", "tencent-cloud.com", "tencentcs.com", "tencentcloudapi.com",
+  "weixin.qq.com", "wechat.com", "weixin.com", "servicewechat.com", "weixinbridge.com", "wechatpay.cn", "tenpay.com",
+  "weiyun.com", "qqmail.com", "myapp.com", "qcloud.com", "myqcloud.com", "cdntips.net", "cdntips.com",
+  "dnspod.cn", "dnspod.net", "dnsv1.com",
+  // 百度
+  "baidu.com", "bdimg.com", "bdstatic.com", "baidupcs.com", "bcebos.com",
+  // 阿里 / 淘宝 / 钉钉 / 高德
+  "alicdn.com", "aliyun.com", "aliyuncs.com", "alipay.com", "alipayobjects.com",
+  "taobao.com", "tmall.com", "alibaba.com", "dingtalk.com", "amap.com", "autonavi.com", "ucweb.com", "mmstat.com",
+  // 京东 / 拼多多 / 美团 / 携程
+  "jd.com", "360buyimg.com", "jdcloud.com", "pinduoduo.com", "yangkeduo.com",
+  "meituan.com", "meituan.net", "dianping.com", "dpfile.com", "ele.me", "ctrip.com", "ly.com", "12306.cn",
+  // 音视频 / 社交 / 资讯
+  "bilibili.com", "hdslb.com", "bilivideo.com", "bilivideo.cn", "biliapi.net",
+  "iqiyi.com", "qiyipic.com", "youku.com",
+  "douyin.com", "douyinpic.com", "douyinvod.com", "douyincdn.com", "ixigua.com",
+  "kuaishou.com", "kwimgs.com", "yximgs.com",
+  "xiaohongshu.com", "xhscdn.com",
+  "weibo.com", "weibocdn.com", "sina.com.cn", "sinaimg.cn",
+  "zhihu.com", "zhimg.com", "douban.com", "doubanio.com", "xueqiu.com", "sohu.com",
+  // 网易 / 终端厂商 / 办公 / 字节
+  "163.com", "126.net", "netease.com",
+  "xiaomi.com", "mi.com", "miui.com", "huawei.com", "hicloud.com", "dbankcdn.com", "oppo.com", "vivo.com",
+  "bytedance.com", "toutiao.com", "bytecdn.cn", "bytedns.net", "bytedns1.com", "byteimg.com", "bytetos.com",
+  "feishu.cn", "larkoffice.com", "volces.com", "volccdn.com",
+  "wps.cn", "wpscdn.cn", "kdocs.cn",
+  // 开发者 / 财经
+  "csdn.net", "cnblogs.com", "gitee.com", "oschina.net", "jianshu.com",
+  "ithome.com", "cnbeta.com", "zol.com.cn", "pconline.com.cn",
+  "eastmoney.com", "10jqka.com.cn", "hexun.com",
 ];
 
-const PUBLIC_DIRECT_DNS = ["223.5.5.5#DIRECT", "1.1.1.1#DIRECT"];
+// 国内直连 DNS 全部使用国内公共解析器，避免海外 anycast 把腾讯/微信等域名解析到海外边缘节点。
+const PUBLIC_DIRECT_DNS = ["223.5.5.5#DIRECT", "119.29.29.29#DIRECT"];
+
+// 规则模式下用于 TUN 系统路由旁路的国内 IPv4 大段（CHINA_CIDRS 的精确子集）。
+// 只选前 600 个最大运营商/云网段（prefix <= 16，覆盖 90.7% 中国大陆 IPv4），
+// 既避免 Windows 路由表写入近万条碎片路由卡顿，又让绝大部分国内直连流量物理绕过代理网关内核；
+// 剩余碎片段仍由内核内完整 CHINA_CIDRS 规则兜底直连。
+export const CN_BYPASS_CIDR_LIMIT = 600;
+function buildCnBypassCidrs(cidrs, limit = CN_BYPASS_CIDR_LIMIT) {
+  const candidates = [];
+  for (const cidr of cidrs) {
+    if (cidr.includes(":")) continue;
+    const [ip, rawPrefix] = cidr.split("/");
+    const prefix = Number(rawPrefix);
+    if (!Number.isInteger(prefix) || prefix < 8 || prefix > 16) continue;
+    if (inIpv4Range(ip, DEFAULT_FAKE_IP_RANGE)) continue;
+    candidates.push({ cidr, prefix });
+  }
+  candidates.sort((a, b) => a.prefix - b.prefix);
+  return candidates.slice(0, limit).map((item) => item.cidr);
+}
+export const CN_BYPASS_CIDRS = buildCnBypassCidrs(CHINA_CIDRS);
 
 // 私网保留原网卡/VPN 路由，避免 TUN 劫持公司 DNS 与内网服务。
 const PRIVATE_CIDRS = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"];
@@ -194,12 +240,14 @@ export function buildKernelConfig({
   const pinned = normalizeDomains(domains);
   if (!pinned.length) throw new Error("Claude 域名列表为空，置顶路由没有意义。");
   const isPinnedDomain = host => pinned.some(domain => host === domain || host.endsWith(`.${domain}`));
+  const overlapsPinned = host => pinned.some(domain => host === domain || host.endsWith(`.${domain}`) || domain.endsWith(`.${host}`));
+  const cnDirectDomains = egressMode === "rule" ? CN_DIRECT_DOMAINS.filter(domain => !overlapsPinned(domain)) : [];
   if (!localNetwork || typeof localNetwork !== "object" || Array.isArray(localNetwork)) throw new Error("localNetwork 必须是对象。");
   const { directDomains = [], dnsServers = ["system"], directInterface = "", dnsInterface = directInterface, strictRoute = true, routeExcludeAddresses = [] } = localNetwork;
   if (typeof directInterface !== "string" || (directInterface && !directInterface.trim())) throw new Error("directInterface 必须是有效网卡名称字符串。");
   if (typeof dnsInterface !== "string" || (dnsInterface && !dnsInterface.trim())) throw new Error("dnsInterface 必须是有效网卡名称字符串。");
   const customExcludedRoutes = normalizeRouteExclusions(routeExcludeAddresses);
-  const excludedRoutes = [...new Set([...PRIVATE_CIDRS, ...customExcludedRoutes])];
+  const excludedRoutes = [...new Set([...PRIVATE_CIDRS, ...(egressMode === "rule" ? CN_BYPASS_CIDRS : []), ...customExcludedRoutes])];
   if (typeof strictRoute !== "boolean") throw new Error("strictRoute 必须是布尔值。");
   if (!Array.isArray(directDomains) || directDomains.some((domain) => typeof domain !== "string" || !domain.trim())) throw new Error("directDomains 必须是非空域名字符串组成的数组。");
   if (!Array.isArray(dnsServers) || !dnsServers.length || dnsServers.some((server) => typeof server !== "string" || !server.trim())) throw new Error("dnsServers 必须是非空 DNS 地址字符串组成的数组。");
@@ -341,16 +389,21 @@ export function buildKernelConfig({
       ipv6,
       "enhanced-mode": "fake-ip",
       "fake-ip-range": DEFAULT_FAKE_IP_RANGE,
-      "fake-ip-filter": [...internalDomains.map((domain) => `+.${domain}`), "+.msftconnecttest.com", "+.msftncsi.com"],
-      "default-nameserver": ["223.5.5.5", "1.1.1.1"],
-      "proxy-server-nameserver": (Array.isArray(proxyServerDns) && proxyServerDns.length ? proxyServerDns : ["223.5.5.5", "1.1.1.1"]).map((item) => item.trim()),
+      "fake-ip-filter": [
+        ...internalDomains.map((domain) => `+.${domain}`),
+        "+.msftconnecttest.com",
+        "+.msftncsi.com",
+        ...cnDirectDomains.map((domain) => `+.${domain}`),
+      ],
+      "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+      "proxy-server-nameserver": (Array.isArray(proxyServerDns) && proxyServerDns.length ? proxyServerDns : ["223.5.5.5", "119.29.29.29"]).map((item) => item.trim()),
       // 公共解析固定走 Claude 出口，不混入异地区 anycast 兜底。
       nameserver: [...new Set(publicDns)].map(server => `${server.split('#')[0]}#${groupName}`),
       // respect-rules 会让 DNS 查询也走节点，而解析「代理服务器域名 / DoH 引导域名」又必须先有 DNS ——
       // 不把这两类域名钉死在直连解析上就会互相等待（实测：全部节点超时、/dns/query 超时）。
       "nameserver-policy": Object.fromEntries([
         // 国内域名使用公网直连 DNS；更具体的节点、内网与 Claude 策略优先。
-        ...(egressMode === "rule" ? CN_DIRECT_DOMAINS.filter(domain => !isPinnedDomain(domain)).map(domain => [`+.${domain}`, [...publicDirectDns]]) : []),
+        ...cnDirectDomains.map(domain => [`+.${domain}`, [...publicDirectDns]]),
         ...internalDomains.map((domain) => [`+.${domain}`, [...localDnsServers]]),
         ...[...nodeServerHosts].filter(host => !isPinnedDomain(host)).map(host => [`+.${host}`, [nodeDomainResolver]]),
         ...[...dohHosts].filter(host => !isPinnedDomain(host)).map(host => [`+.${host}`, [`${directBootstrapServer}#DIRECT`]]),
@@ -439,7 +492,7 @@ export function buildProbeConfig({ proxies, names, basePort = 39381, mixedPort =
 }
 
 /** 严格会话不接受分流/直连例外，全部出站固定到同一节点。 */
-export function strictKernelConfig(config, { blockClaude = false } = {}) {
+export function strictKernelConfig(config, { blockClaude = false, domains = CLAUDE_DOMAINS } = {}) {
   const candidate = structuredClone(config);
   if (typeof candidate.secret !== "string" || candidate.secret.length < 32) throw new Error("严格模式需要有效的控制器及本机代理认证。");
   candidate.authentication = [`egcc:${candidate.secret}`];
@@ -449,10 +502,11 @@ export function strictKernelConfig(config, { blockClaude = false } = {}) {
   if (!group?.proxies?.length) throw new Error("严格模式缺少固定出口。");
   group.proxies = [group.proxies[0]];
   candidate["proxy-groups"] = [group];
+  const pinned = normalizeDomains(domains);
   candidate.rules = [
-    ...(blockClaude ? CLAUDE_DOMAINS.map(domain => `DOMAIN-SUFFIX,${domain},REJECT`) : []),
-    ...CLAUDE_DOMAINS.map(domain => `AND,((NETWORK,udp),(DST-PORT,443),(DOMAIN-SUFFIX,${domain})),REJECT`),
-    ...CLAUDE_DOMAINS.map(domain => `DOMAIN-SUFFIX,${domain},${DEFAULT_GROUP}`),
+    ...(blockClaude ? pinned.map(domain => `DOMAIN-SUFFIX,${domain},REJECT`) : []),
+    ...pinned.map(domain => `AND,((NETWORK,udp),(DST-PORT,443),(DOMAIN-SUFFIX,${domain})),REJECT`),
+    ...pinned.map(domain => `DOMAIN-SUFFIX,${domain},${DEFAULT_GROUP}`),
     ...STUN_PORTS.map(port => `AND,((NETWORK,udp),(DST-PORT,${port})),REJECT`),
     `MATCH,${DEFAULT_GROUP}`,
   ];
@@ -499,6 +553,27 @@ export function assertKernelConfig(config, { groupName = DEFAULT_GROUP, guardGro
   if (typeof strictRoute !== "boolean" || config.tun?.["strict-route"] !== strictRoute) throw new Error("strict-route 必须与用户声明的策略一致；默认要求开启。");
   if (config.dns?.["enhanced-mode"] !== "fake-ip") throw new Error("DNS 必须使用 fake-ip，避免明文解析泄漏。");
   if (config.dns?.["respect-rules"] !== true) throw new Error("DNS 必须 respect-rules，解析本身也要走隧道。");
+  const pinnedDomains = normalizeDomains(domains);
+  const fakeIpFilters = Array.isArray(config.dns?.["fake-ip-filter"]) ? config.dns["fake-ip-filter"] : [];
+  for (const rawPattern of fakeIpFilters) {
+    const pattern = String(rawPattern ?? "").trim().toLowerCase();
+    const suffix = pattern.startsWith("+.") || pattern.startsWith("*.") ? pattern.slice(2) : pattern;
+    if (!suffix) continue;
+    if (pinnedDomains.some(domain => domain === suffix || domain.endsWith(`.${suffix}`) || suffix.endsWith(`.${domain}`))) {
+      throw new Error(`fake-ip-filter 不得放行受保护域名（${rawPattern}），否则会绕过隧道与 Fake-IP。`);
+    }
+  }
+  const policy = config.dns?.["nameserver-policy"];
+  for (const domain of pinnedDomains) {
+    const servers = policy?.[`+.${domain}`];
+    if (!Array.isArray(servers) || !servers.length || servers.some(server => !String(server).endsWith(`#${groupName}`))) {
+      throw new Error(`受保护域名 ${domain} 的 DNS 策略必须全部绑定到固定出口组 ${groupName}，禁止泄露至直连 DNS。`);
+    }
+  }
+  const fakeIpBase = DEFAULT_FAKE_IP_RANGE.split("/")[0];
+  for (const cidr of Array.isArray(config.tun?.["route-exclude-address"]) ? config.tun["route-exclude-address"] : []) {
+    if (inIpv4Range(fakeIpBase, cidr)) throw new Error(`route-exclude-address 不得覆盖 Fake-IP 网段（${cidr}）。`);
+  }
 
   const groups = config["proxy-groups"] ?? [];
   const group = groups.find((item) => item?.name === groupName);
@@ -519,7 +594,6 @@ export function assertKernelConfig(config, { groupName = DEFAULT_GROUP, guardGro
 
   const rules = config.rules ?? [];
   if (!rules.length) throw new Error("规则列表为空。");
-  const pinnedDomains = normalizeDomains(domains);
   const pinned = pinnedDomains.map((domain) => `DOMAIN-SUFFIX,${domain},${ruleTarget}`);
   for (const domain of pinnedDomains) {
     const rule = `DOMAIN-SUFFIX,${domain},${ruleTarget}`;

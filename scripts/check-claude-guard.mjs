@@ -582,3 +582,53 @@ test("隧道接管前单独阻断 hosts，接管后恢复原文并删除备份",
   assert.equal(await fs.readFile(hostsFile, "utf8"), original);
   await assert.rejects(fs.readFile(`${hostsFile}.envguardcc-backup`, "utf8"), /ENOENT/);
 });
+
+test("hosts 采用原地覆盖写（不替换文件条目），且只读属性下也能阻断与恢复", async t => {
+  const stateDir = await mkdtemp(path.join(tmpdir(), "checkcc-hosts-readonly-"));
+  const fs = await import("node:fs/promises");
+  t.after(async () => {
+    await fs.chmod(path.join(stateDir, "hosts"), 0o666).catch(() => {});
+    await fs.rm(stateDir, { recursive: true, force: true });
+  });
+  const hostsFile = path.join(stateDir, "hosts");
+  const original = "127.0.0.1 localhost\r\n";
+  await fs.writeFile(hostsFile, original);
+  const beforeStat = await fs.stat(hostsFile);
+  await fs.chmod(hostsFile, 0o444);
+  const exec = async () => ({ stdout: JSON.stringify({ count: 0, directCount: 1 }) });
+  const guard = createClaudeGuard({ platform: "win32", stateDir, exec, hostsPath: hostsFile });
+  await guard.protect({ token, programs: ["C:/Claude.exe"], domains: ["claude.ai"] });
+  assert.equal(await guard.setHostsBlocked(true), true, "只读 hosts 应自动清只读并完成写入");
+  const blockedStat = await fs.stat(hostsFile);
+  assert.equal(blockedStat.ino, beforeStat.ino, "原地覆盖不应替换原文件条目");
+  assert.ok(hostsBlocked(await fs.readFile(hostsFile, "utf8")));
+  await fs.chmod(hostsFile, 0o444);
+  assert.equal(await guard.setHostsBlocked(false), false, "退出恢复遇到只读 hosts 也应成功清除");
+  assert.equal(await fs.readFile(hostsFile, "utf8"), original);
+  assert.equal((await fs.stat(hostsFile)).ino, beforeStat.ino, "恢复原文时同样应保持原文件条目");
+});
+
+test("hosts 写入失败不破坏常驻防火墙状态，后续写入成功后清除旧错误", async () => {
+  let content = "127.0.0.1 localhost\r\n";
+  let shouldFail = true;
+  const exec = async () => ({ stdout: JSON.stringify({ count: 0, directCount: 1 }) });
+  const guard = createClaudeGuard({
+    platform: "win32",
+    hostsPath: "mock-hosts",
+    exec,
+    readText: async () => content,
+    writeText: async (_file, next) => {
+      if (shouldFail) throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+      content = next;
+    },
+  });
+  await guard.protect({ token, programs: ["C:/Claude.exe"], domains: ["claude.ai"] });
+  await assert.rejects(guard.setHostsBlocked(true), /EPERM/);
+  assert.equal(guard.snapshot().directProtected, true, "hosts 写入失败不应抹掉常驻防火墙状态");
+  assert.equal(guard.snapshot().hostsBlocked, null);
+  assert.match(guard.snapshot().error ?? "", /EPERM/);
+  shouldFail = false;
+  assert.equal(await guard.setHostsBlocked(true), true);
+  assert.equal(guard.snapshot().hostsBlocked, true);
+  assert.equal(guard.snapshot().error, null, "hosts 写入恢复后应清除残留错误");
+});

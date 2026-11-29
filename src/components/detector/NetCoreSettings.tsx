@@ -4,6 +4,7 @@ import type { LocaleCode } from '@/i18n/messages';
 import type { NetCoreNetworkState, NetCoreReport } from '@/detection/gateway-check';
 import { netCoreView } from '@/detection/net-core-view.mjs';
 import { ConnectionLogSettings } from './ConnectionLogSettings';
+import { ProtectedSitesSettings } from './ProtectedSitesSettings';
 import { exemptSummary } from './NetworkExemptDialog';
 
 export type NetCoreSettingsProps = {
@@ -12,11 +13,12 @@ export type NetCoreSettingsProps = {
   onStart: () => void; onStop?: () => void; onRestart: () => void;
   onTunnelChange?: (enabled: boolean) => void; onStrictChange?: (enabled: boolean) => void;
   onNetworkFailureChange?: (policy: "claude" | "all") => void;
+  onProtectedSitesUpdated?: (netCore: NetCoreReport | null) => void;
   onManageSources: () => void; onAddSource?: () => void; onOpenNetworkConfig: () => void; onAuthorizeHost?: () => void;
 };
 const clock = (value: string | null) => value ? new Date(value).toLocaleTimeString([], { hour12: false }) : '—';
 
-export function NetCoreSettings({ locale, report, busy, error, tunnelLocked, networkState, onStart, onStop, onRestart, onTunnelChange, onStrictChange, onNetworkFailureChange, onManageSources, onAddSource, onOpenNetworkConfig, onAuthorizeHost, advanced = false }: NetCoreSettingsProps & { advanced?: boolean }) {
+export function NetCoreSettings({ locale, report, busy, error, tunnelLocked, networkState, onStart, onStop, onRestart, onTunnelChange, onStrictChange, onNetworkFailureChange, onProtectedSitesUpdated, onManageSources, onAddSource, onOpenNetworkConfig, onAuthorizeHost, advanced = false }: NetCoreSettingsProps & { advanced?: boolean }) {
   const zh = locale.startsWith('zh');
   const text = (cn: string, en: string) => zh ? cn : en;
   const view = netCoreView(report, { locale });
@@ -46,6 +48,7 @@ export function NetCoreSettings({ locale, report, busy, error, tunnelLocked, net
     <section className="workspace-settings-group">
       <div className="workspace-settings-group__heading"><div><h3>{text('节点与配置来源', 'Nodes and configuration sources')}</h3><p>{activeSource ? text(`当前配置：${activeSource.name}`, `Current configuration: ${activeSource.name}`) : text('添加自己的订阅、配置文件、节点或本机代理。', 'Add your own subscription, configuration, nodes or local proxy.')}</p></div><div className="netcore-block__actions"><button type="button" className="repair-button" disabled={busy} aria-haspopup="dialog" onClick={onManageSources}>{text('管理配置', 'Manage configuration')}</button><button type="button" className="repair-button repair-button--primary" disabled={busy} aria-haspopup="dialog" onClick={onAddSource ?? onManageSources}>{text('添加配置', 'Add configuration')}</button></div></div>
     </section>
+    <ProtectedSitesSettings locale={locale} initial={report?.protectedSites ?? null} busy={busy} onUpdated={onProtectedSitesUpdated} />
     <section className="workspace-settings-group" aria-label={text("内网直连", "Local network direct")}>
       <div className="netcore-block__head">
         <h3>{text("内网直连（VPN / 公司网络）", "Local network direct (VPN / corporate)")}</h3>

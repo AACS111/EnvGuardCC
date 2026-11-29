@@ -12,10 +12,10 @@
 // macOS 走严格模式的 PF anchor（firewall.mjs），本模块返回 supported=false，不冒充已实现。
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, readFile, rename, rm, writeFile, access } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, writeFile, access } from "node:fs/promises";
 import path from "node:path";
 import { homedir } from "node:os";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { windowsSystemExecutable } from "../windows-timezone.mjs";
 import { windowsClaudeTargets } from '../windows-claude-targets.mjs';
 import { FIREWALL_RULE_CHECK } from './firewall-rule-check.mjs';
@@ -369,30 +369,60 @@ export function defaultHostsPath(env = process.env, platform = process.platform)
 export function createClaudeGuard({ platform = process.platform, stateDir, exec = run, logger = () => {}, hostsPath = defaultHostsPath(), readText = readFile, writeText = writeFile } = {}) {
   const supported = platform === "win32";
   const file = stateDir ? path.join(stateDir, "claude-guard.json") : null;
-  // 只有默认文件系统读写时才启用「临时文件 + rename」与原文备份；
+  // 只有默认文件系统读写时才启用只读属性处理、短暂锁重试与原文备份；
   // 测试注入的 readText/writeText 没有真实文件边界，沿用原路径。
   const filesystemBacked = writeText === writeFile && readText === readFile;
   const hostsBackupPath = hostsPath ? `${hostsPath}.envguardcc-backup` : null;
+  const fallbackBackupPath = stateDir ? path.join(stateDir, "hosts.envguardcc-backup") : null;
+  const retryableWriteError = (error) => error?.code === "EPERM" || error?.code === "EACCES" || error?.code === "EBUSY";
+  // Windows 的 System32\drivers\etc\hosts 不适合「写临时文件 + rename 替换」：
+  // 即使以 SYSTEM 运行，Dnscache/Defender/安全软件持有不带 FILE_SHARE_DELETE 的句柄、
+  // 或目标文件带只读属性时，MoveFileExW 替换都会报 EPERM，还会覆盖原文件 NTFS ACL。
+  // 改为原地覆盖写（修改前已有原文备份），遇只读属性先清只读再重试，遇短暂占用做短退避重试。
   const writeHosts = async (content) => {
     if (!filesystemBacked) { await writeText(hostsPath, content, "utf8"); return; }
-    const temporary = `${hostsPath}.${randomBytes(4).toString("hex")}.tmp`;
-    try {
-      await writeFile(temporary, content, "utf8");
-      await rename(temporary, hostsPath);
-    } catch (error) {
-      await rm(temporary, { force: true }).catch(() => {});
-      throw error;
+    const delays = [0, 50, 150, 300];
+    let lastError;
+    for (let attempt = 0; attempt < delays.length; attempt += 1) {
+      if (delays[attempt] > 0) await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+      try {
+        await writeFile(hostsPath, content, "utf8");
+        return;
+      } catch (error) {
+        lastError = error;
+        if (!retryableWriteError(error)) throw error;
+        if (error.code === "EPERM" || error.code === "EACCES") {
+          await chmod(hostsPath, 0o666).catch(() => {});
+        }
+      }
     }
+    throw lastError;
   };
   // 首次布防前保存用户原文：撤离时恢复自定义条目，而不是把它们连同标记段一起丢掉。
   const backupHosts = async (original) => {
     if (!filesystemBacked || !hostsBackupPath) return;
     const exists = await access(hostsBackupPath).then(() => true, () => false);
-    if (!exists) await writeFile(hostsBackupPath, original, "utf8");
+    if (exists) return;
+    try {
+      await writeFile(hostsBackupPath, original, "utf8");
+    } catch (error) {
+      if (!fallbackBackupPath || !retryableWriteError(error)) throw error;
+      const fallbackExists = await access(fallbackBackupPath).then(() => true, () => false);
+      if (!fallbackExists) {
+        await mkdir(path.dirname(fallbackBackupPath), { recursive: true });
+        await writeFile(fallbackBackupPath, original, "utf8");
+      }
+    }
   };
   const readHostsBackup = async () => {
     if (!filesystemBacked || !hostsBackupPath) return null;
-    return readFile(hostsBackupPath, "utf8").catch(error => error.code === "ENOENT" ? null : Promise.reject(error));
+    const primary = await readFile(hostsBackupPath, "utf8").catch(error => error.code === "ENOENT" ? null : Promise.reject(error));
+    if (primary !== null || !fallbackBackupPath) return primary;
+    return readFile(fallbackBackupPath, "utf8").catch(error => error.code === "ENOENT" ? null : Promise.reject(error));
+  };
+  const removeHostsBackup = async () => {
+    if (hostsBackupPath) await rm(hostsBackupPath, { force: true }).catch(() => {});
+    if (fallbackBackupPath) await rm(fallbackBackupPath, { force: true }).catch(() => {});
   };
   let state = { token: null, desired: "released", selectors: null, at: null };
   let cached = { supported, armed: null, directProtected: null, desired: 'released', count: 0, hostsBlocked: null, error: null };
@@ -458,7 +488,7 @@ export function createClaudeGuard({ platform = process.platform, stateDir, exec 
     const backup = await readHostsBackup();
     const next = stripHostsBlock(backup ?? current);
     await writeHosts(next);
-    if (hostsBackupPath) await rm(hostsBackupPath, { force: true }).catch(() => {});
+    await removeHostsBackup();
     if (hostsBlocked(await readText(hostsPath, "utf8"))) throw new Error("hosts 段未清除。");
     return true;
   }
@@ -552,18 +582,25 @@ export function createClaudeGuard({ platform = process.platform, stateDir, exec 
   }
 
   /** 隧道未接管时的浏览器直连兜底；接管后必须清掉，否则域名无法解析。 */
-  async function setHostsBlocked(blocked) {
+  async function setHostsBlocked(blocked, overrideDomains = null) {
     if (!supported || !hostsPath) return false;
     // 返回值语义固定为「当前是否处于 hosts 阻断」，不表示本次是否发生过清理。
+    if (Array.isArray(overrideDomains) && overrideDomains.length && state.selectors) {
+      await save({ selectors: { ...state.selectors, domains: [...overrideDomains] } });
+    }
     if (blocked) {
-      const domains = state.selectors?.domains?.length ? state.selectors.domains : CLAUDE_GUARD_DOMAINS;
+      const domains = (Array.isArray(overrideDomains) && overrideDomains.length ? overrideDomains : null)
+        ?? (state.selectors?.domains?.length ? state.selectors.domains : CLAUDE_GUARD_DOMAINS);
       const ok = await armHosts(domains, state.token ?? 'default');
-      cached = { ...cached, desired: state.desired, hostsBlocked: ok };
+      cached = { ...cached, desired: state.desired, hostsBlocked: ok, ...(cached.directProtected !== null ? { error: null } : {}) };
       return ok;
     }
-    if (!hostsBlocked(await readText(hostsPath, 'utf8').catch(() => ''))) return false;
+    if (!hostsBlocked(await readText(hostsPath, 'utf8').catch(() => ''))) {
+      cached = { ...cached, desired: state.desired, hostsBlocked: false, ...(cached.directProtected !== null ? { error: null } : {}) };
+      return false;
+    }
     const cleared = await releaseHosts();
-    cached = { ...cached, desired: state.desired, hostsBlocked: false, hostsCleared: cleared };
+    cached = { ...cached, desired: state.desired, hostsBlocked: false, hostsCleared: cleared, ...(cached.directProtected !== null ? { error: null } : {}) };
     return false;
   }
 
@@ -631,8 +668,12 @@ export function createClaudeGuard({ platform = process.platform, stateDir, exec 
     try { return await action(...args); }
     catch (error) { cached = { ...cached, desired: state.desired, armed: null, directProtected: null, error: error.message }; throw error; }
   };
+  const trackedHosts = action => async (...args) => {
+    try { return await action(...args); }
+    catch (error) { cached = { ...cached, desired: state.desired, hostsBlocked: null, error: error.message }; throw error; }
+  };
   // 宿主串行执行变更；慢速 PowerShell 运行期间 /health 仍可立即读取缓存。
-  return { supported, arm: tracked(arm), protect: tracked(protect), release: tracked(release), setHostsBlocked: tracked(setHostsBlocked), status, snapshot, reconcile: tracked(reconcile), load,
+  return { supported, arm: tracked(arm), protect: tracked(protect), release: tracked(release), setHostsBlocked: trackedHosts(setHostsBlocked), status, snapshot, reconcile: tracked(reconcile), load,
     enableFirewall: async confirmed => {
       if (!supported) throw new Error('仅 Windows 支持此操作。');
       if (await expect(enableFirewallScript(confirmed)) !== 3) throw new Error('Windows 防火墙开启后核验失败。');

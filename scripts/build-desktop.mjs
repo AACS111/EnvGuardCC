@@ -77,7 +77,22 @@ for (const directory of ['scripts', 'desktop', 'public', 'src/detection', 'src/i
 }
 await cp(path.join(root, 'LICENSE'), path.join(stage, 'LICENSE'));
 await cp(path.join(root, 'third_party/mihomo'), path.join(stage, 'third_party/mihomo'), { recursive: true });
-await writeFile(path.join(stage, 'package.json'), JSON.stringify({ name: 'envguardcc-backend', version: manifest.version, type: 'module', license: 'MIT' }));
+const updateEndpoint = process.env.CHECKCC_UPDATE_ENDPOINT?.trim();
+if (updateEndpoint) {
+  let parsed;
+  try { parsed = new URL(updateEndpoint); } catch { throw new Error('无效的 CHECKCC_UPDATE_ENDPOINT 地址。'); }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.hash) {
+    throw new Error('打包注入的 CHECKCC_UPDATE_ENDPOINT 必须是无凭证的 HTTPS 地址。');
+  }
+}
+const stagePackage = {
+  name: 'envguardcc-backend',
+  version: manifest.version,
+  type: 'module',
+  license: 'MIT',
+  ...(updateEndpoint ? { envguardcc: { updateEndpoint } } : {}),
+};
+await writeFile(path.join(stage, 'package.json'), JSON.stringify(stagePackage));
 await mkdir(path.join(stage, 'runtime'), { recursive: true });
 
 async function download(url, destination) {
@@ -141,10 +156,11 @@ if (path.dirname(pendingRoot) !== output) throw new Error('无效的产物目录
 await removeDirectory(pendingRoot);
 await mkdir(pendingRoot, { recursive: true });
 let application;
+const cargoTarget = process.env.CARGO_TARGET_DIR ? path.resolve(process.env.CARGO_TARGET_DIR) : path.join(root, 'src-tauri/target');
 if (isMac) {
   await run(process.execPath, [tauriCli(), 'bundle', '--bundles', 'app', '--no-sign']);
   application = path.join(pendingRoot, 'EnvGuardCC.app');
-  await cp(path.join(root, 'src-tauri/target/release/bundle/macos/EnvGuardCC.app'), application, { recursive: true, verbatimSymlinks: true });
+  await cp(path.join(cargoTarget, 'release/bundle/macos/EnvGuardCC.app'), application, { recursive: true, verbatimSymlinks: true });
   // Sign enclosing code without --deep: the timezone daemon pins the bridge's exact cdhash.
   await run('codesign', ['--force', '--sign', '-', path.join(application, 'Contents/Resources/backend/runtime/node')]);
   await run('codesign', ['--force', '--sign', '-', application]);
@@ -154,7 +170,7 @@ if (isMac) {
 } else {
   application = path.join(pendingRoot, 'EnvGuardCC-win32-x64');
   await mkdir(application);
-  await cp(path.join(root, 'src-tauri/target/release/envguardcc.exe'), path.join(application, 'EnvGuardCC.exe'));
+  await cp(path.join(cargoTarget, 'release/envguardcc.exe'), path.join(application, 'EnvGuardCC.exe'));
   await cp(stage, path.join(application, 'backend'), { recursive: true });
 }
 const pendingArchive = archive.replace(/\.zip$/, '.pending.zip');

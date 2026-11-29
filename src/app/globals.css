@@ -213,3 +213,24 @@ a {
 .repair-options:disabled .repair-option { cursor: not-allowed; color: var(--repair-muted); }
 .repair-options:disabled .repair-option--selected { background: transparent; outline-color: var(--repair-border); }
 .repair-options:disabled input { accent-color: var(--repair-muted); }
+
+.claude-reset-dialog { width: min(740px, calc(100vw - 32px)); }
+.claude-reset-dialog__body { display: grid; gap: 12px; }
+.claude-reset-dialog__status { margin: 0; color: var(--repair-muted); font-size: 14px; }
+.claude-reset-dialog__alert { margin: 0; padding: 10px 12px; border: 1px solid var(--repair-danger); border-radius: 10px; background: var(--repair-danger-surface); color: var(--repair-danger); font-size: 13px; line-height: 1.5; }
+.claude-reset-dialog__groups { display: grid; gap: 12px; }
+.claude-reset-group { padding: 14px; border: 1px solid var(--repair-border); border-radius: 12px; background: var(--repair-surface); transition: border-color .15s ease; }
+.claude-reset-group--checked { border-color: var(--repair-accent); }
+.claude-reset-group__header { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.claude-reset-group__header input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--repair-accent); cursor: pointer; flex: 0 0 auto; }
+.claude-reset-group__heading { display: flex; flex: 1; align-items: baseline; justify-content: space-between; gap: 8px; }
+.claude-reset-group__heading strong { font-size: 15px; color: var(--repair-text); }
+.claude-reset-group__count { font-size: 12px; color: var(--repair-muted); }
+.claude-reset-group__desc { margin: 6px 0 0 27px; font-size: 13px; line-height: 1.5; color: var(--repair-muted); }
+.claude-reset-group__running { margin: 6px 0 0 27px; font-size: 12px; font-weight: 600; color: var(--repair-danger); }
+.claude-reset-group__empty { margin: 8px 0 0 27px; font-size: 12px; color: var(--repair-muted); }
+.claude-reset-group__list { margin: 10px 0 0 27px; padding: 8px 10px; max-height: 160px; overflow-y: auto; list-style: none; border: 1px solid var(--repair-border); border-radius: 8px; background: color-mix(in srgb, var(--repair-surface) 60%, transparent); display: grid; gap: 6px; }
+.claude-reset-group__list li { display: grid; gap: 2px; font-size: 12px; line-height: 1.45; }
+.claude-reset-group__list code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: var(--repair-text); overflow-wrap: anywhere; word-break: break-all; }
+.claude-reset-group__tag { font-weight: 600; color: var(--repair-text); }
+.claude-reset-dialog__actions { display: flex; gap: 8px; margin-left: auto; }

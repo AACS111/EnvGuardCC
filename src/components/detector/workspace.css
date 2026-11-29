@@ -903,3 +903,18 @@
 .vps-setup .vps-export-notice[role="alert"] { color: var(--repair-danger); }
 .vps-disclaimer { margin: 12px 0 0; padding-top: 12px; border-top: 1px solid var(--repair-border); color: var(--repair-muted); font-size: var(--workspace-label); line-height: 1.6; }
 @media (max-width: 980px) { .vps-grid { grid-template-columns: 1fr; } }
+
+/* 受保护网站与服务设置 */
+.protected-sites { display: grid; gap: 14px; }
+.protected-sites__presets { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.protected-sites__preset { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 10px 12px; border: 1px solid var(--repair-border); border-radius: 8px; background: var(--workspace-sidebar-surface); }
+.protected-sites__preset-info { display: grid; gap: 3px; min-width: 0; }
+.protected-sites__preset-info strong { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--repair-text); }
+.protected-sites__preset-info span { font-size: 12px; color: var(--repair-muted); line-height: 1.5; }
+.protected-sites__badge { padding: 1px 6px; border: 1px solid var(--repair-border); border-radius: 999px; background: var(--repair-surface); color: var(--repair-muted); font-size: 11px; font-weight: 500; }
+.protected-sites__custom { display: grid; gap: 8px; padding-top: 12px; border-top: 1px solid var(--repair-border); }
+.protected-sites__custom h4 { margin: 0; font-size: 13px; font-weight: 600; }
+.protected-sites__custom-list { margin-top: 4px; }
+.protected-sites__domains ul { display: flex; flex-wrap: wrap; gap: 6px; }
+.protected-sites__domains li { display: inline-flex; }
+.protected-sites__domains code { padding: 2px 7px; border-radius: 6px; background: var(--workspace-sidebar-surface); }

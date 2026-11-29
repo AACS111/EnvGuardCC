@@ -9,8 +9,8 @@ function verifiedExitIp(evidence, now) {
 }
 
 /** 请求使用已核验固定出口时记下归属。 */
-export function verifiedRequestExit(info, evidence, now = Date.now()) {
-  if (!isClaudeHost(info?.host)) return null;
+export function verifiedRequestExit(info, evidence, now = Date.now(), { domains } = {}) {
+  if (!isClaudeHost(info?.host, domains ? { domains } : undefined)) return null;
   const ip = verifiedExitIp(evidence, now);
   if (!ip) return null;
   if (info.transport?.mode === 'direct') return evidence.tunCaptured ? ip : null;

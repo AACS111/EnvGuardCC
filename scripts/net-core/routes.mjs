@@ -49,6 +49,58 @@ export function listConnections(payload) {
   return Array.isArray(list) ? list.filter((item) => item && typeof item === "object") : [];
 }
 
+const MIN_VALID_TIMESTAMP_MS = Date.UTC(2000, 0, 1);
+
+function parseTimestampMs(value) {
+  if (typeof value === "number") return Number.isFinite(value) && value >= MIN_VALID_TIMESTAMP_MS ? value : null;
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) && parsed >= MIN_VALID_TIMESTAMP_MS ? parsed : null;
+  }
+  return null;
+}
+
+/** 归一化 protectedSince：支持全局时间戳、Map<domain, ts> 或普通对象 { [domain]: ts }。 */
+function normalizeProtectedSince(protectedSince) {
+  if (protectedSince == null) return null;
+  const globalSince = parseTimestampMs(protectedSince);
+  if (globalSince !== null) return globalSince;
+  if (protectedSince instanceof Map) return protectedSince;
+  if (typeof protectedSince === "object") {
+    const map = new Map();
+    for (const [domain, raw] of Object.entries(protectedSince)) {
+      const key = normalizeHost(domain);
+      const ms = parseTimestampMs(raw);
+      if (key && ms !== null) map.set(key, ms);
+    }
+    return map;
+  }
+  return null;
+}
+
+/** 计算某个受保护主机最早进入保护的时间戳（ms）；未提供时返回 null。 */
+function protectedSinceForHost(host, { domains = CLAUDE_DOMAINS, since = null } = {}) {
+  if (since == null) return null;
+  if (typeof since === "number") return since;
+  let earliest = null;
+  for (const domain of domains) {
+    if (!matchesDomain(host, domain)) continue;
+    const ms = parseTimestampMs(since.get(normalizeHost(domain)));
+    if (ms === null) continue;
+    if (earliest === null || ms < earliest) earliest = ms;
+  }
+  return earliest;
+}
+
+/** 仅在连接带有有效创建时间且明确早于保护生效时间时，判定为保护前遗留连接。 */
+function isPreProtectionConnection(connection, host, { domains = CLAUDE_DOMAINS, since = null } = {}) {
+  const sinceMs = protectedSinceForHost(host, { domains, since });
+  if (sinceMs === null) return false;
+  const startMs = parseTimestampMs(connection?.start ?? connection?.startedAt);
+  if (startMs === null) return false;
+  return startMs < sinceMs;
+}
+
 /**
  * 计算 Claude 路由证据。
  * state:
@@ -56,9 +108,18 @@ export function listConnections(payload) {
  *   violation —— 存在直连的 Claude 连接
  *   unknown   —— 没有观察到 Claude 连接（不能当成通过）
  */
-export function routingEvidence(payload, { group = DEFAULT_GROUP, domains = CLAUDE_DOMAINS, sampledAt = new Date().toISOString() } = {}) {
+export function routingEvidence(payload, { group = DEFAULT_GROUP, domains = CLAUDE_DOMAINS, protectedSince = null, sampledAt = new Date().toISOString() } = {}) {
   const connections = listConnections(payload);
-  const claude = connections.filter((connection) => isClaudeHost(hostOf(connection), { domains }));
+  const since = normalizeProtectedSince(protectedSince);
+  const claude = [];
+  const audited = new Set();
+  for (const connection of connections) {
+    const host = hostOf(connection);
+    if (!isClaudeHost(host, { domains })) continue;
+    if (isPreProtectionConnection(connection, host, { domains, since })) continue;
+    claude.push(connection);
+    audited.add(connection);
+  }
 
   const violations = [];
   const pinnedHosts = new Set();
@@ -72,7 +133,7 @@ export function routingEvidence(payload, { group = DEFAULT_GROUP, domains = CLAU
   for (const connection of connections) {
     const route = connectionRoute(connection);
     paths[route]++;
-    if (isClaudeHost(hostOf(connection), { domains })) continue;
+    if (audited.has(connection)) continue;
     traffic[route]++;
   }
 
@@ -122,9 +183,10 @@ export function routingSummary(evidence, { locale = "zh" } = {}) {
   }
   if (evidence.state === "violation") {
     const hosts = evidence.violations.map((item) => item.host).filter(Boolean).slice(0, 3).join(", ");
+    const total = Math.max(Number(evidence.direct ?? 0), evidence.violations.length);
     return zh
-      ? `存在未走 Claude 专用出口的连接：${hosts || "未知主机"}（直连 ${evidence.direct} 条）。`
-      : `Connections bypassed the Claude-only exit: ${hosts || "unknown host"} (${evidence.direct} direct).`;
+      ? `存在未走 Claude 专用出口的连接：${hosts || "未知主机"}（共 ${total} 条，直连 ${evidence.direct} 条）。`
+      : `Connections bypassed the Claude-only exit: ${hosts || "unknown host"} (${total} total, ${evidence.direct} direct).`;
   }
   // 组名（如 CLAUDE-PIN）是内核内部标识，不给用户看；结论里只说"专用出口"。
   return zh

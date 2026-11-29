@@ -206,7 +206,7 @@ async fn desktop_call(
     }
     if !matches!(
         operation.as_str(),
-        "getSettings" | "updateSettings" | "resetClaude"
+        "getSettings" | "updateSettings" | "previewResetClaude" | "resetClaude"
     ) {
         return Err("不支持的桌面操作。".into());
     }
@@ -341,7 +341,7 @@ fn native(
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
                 .join("\n");
-            Ok(json!(app.dialog().message(format!("完全清理本地 Claude 与受管浏览器数据？\n\n将清除下列位置的登录状态、Cookie（含 Stripe 支付痕迹）、缓存、设置、MCP 配置及本地会话数据。云端聊天和账号记录、日常个人浏览器及 Claude Code 数据不受影响。\n\n数据将移至系统废纸篓/回收站，未清空前仍可恢复。不会修改设备标识或保证解除账号关联。\n\n{detail}"))
+            Ok(json!(app.dialog().message(format!("完全清理本机全部 Claude 相关数据？\n\n将清除下列位置的登录状态、Cookie（含 Stripe 支付痕迹）、本地存储、缓存、设置、MCP 配置、Claude Code 凭据与会话数据：\n• Claude 桌面客户端与 EnvGuardCC 受管浏览器\n• Claude Code 本地目录（~/.claude、~/.claude.json 等）与系统凭据\n• 本机常规浏览器中的 Claude / Anthropic / Stripe 站点数据（保留书签、密码与历史记录）\n\n文件与目录将移至系统废纸篓/回收站，未清空前仍可恢复；浏览器站点 Cookie 与系统凭据将被直接删除。不会修改设备硬件标识。\n\n{detail}"))
                 .title("Claude 完全清理").kind(MessageDialogKind::Warning)
                 .buttons(MessageDialogButtons::OkCancelCustom("完全清理".into(), "取消".into())).blocking_show()))
         }
@@ -366,7 +366,8 @@ fn bridge(ports: &Value) -> String {
         if (!window.envGuardDesktop) Object.defineProperty(window, 'envGuardDesktop', {{ value: Object.freeze({{
           getSettings: () => call('getSettings'),
           updateSettings: patch => call('updateSettings', patch),
-          resetClaude: () => call('resetClaude'),
+          previewResetClaude: () => call('previewResetClaude'),
+          resetClaude: options => call('resetClaude', options),
           exportNodeSetupScript: () => call('exportNodeSetupScript')
         }}), writable: false, configurable: false }});
         window.dispatchEvent(new Event('envguardcc:desktop-ready'));

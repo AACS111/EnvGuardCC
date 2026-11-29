@@ -41,6 +41,8 @@ export type NetCoreRouting = {
   traffic?: { proxied: number; direct: number; blocked: number; unknown: number };
   /** 路径图按真实路由合并所有连接（含 Claude）。 */
   paths?: { proxied: number; direct: number; blocked: number; unknown: number };
+  /** 规则模式下通过系统路由旁路、直接经物理网卡出站且未进入代理网关的直连连接数。 */
+  bypassDirect?: number;
   violations: Array<{ host: string; chains: string[]; rule?: string | null; rulePayload?: string | null }>;
   pinnedHosts?: string[]; groups?: string[];
 };
@@ -112,7 +114,25 @@ export type NetCoreReport = {
   mode?: "rule" | "global" | "direct";
   /** 网络异常时的处置：claude=只阻断 Claude（默认）；all=严格断流，封全部非节点流量。 */
   networkFailurePolicy?: "claude" | "all";
+  /** 受保护网站/服务：Claude 内置，另支持 ChatGPT/OpenAI、Gemini/谷歌全家桶与自定义网站。 */
+  protectedSites?: ProtectedSitesState | null;
   elevation?: { elevated: boolean; platform: string; instruction: string };
+};
+
+export type ProtectedSitePreset = {
+  id: string;
+  locked: boolean;
+  name: { zh: string; en: string };
+  description: { zh: string; en: string };
+  domains: string[];
+};
+
+export type ProtectedSitesState = {
+  presets: string[];
+  customDomains: string[];
+  domains: string[];
+  guardDomains?: string[];
+  availablePresets: ProtectedSitePreset[];
 };
 
 export type ConnectionRecord = {
@@ -726,6 +746,29 @@ export async function verifyNetCoreDomain(config: NetCoreNetworkConfig, name: st
   const value = await response.json().catch(() => null);
   if (!response.ok || value?.ok === false) {
     return { ...(value ?? {}), ok: false, reason: value?.reason ?? value?.error ?? `HTTP ${response.status}` } as NetCoreDomainCheck & NetCoreNetworkState & { reason?: string };
+  }
+  return value;
+}
+
+export async function readProtectedSites(): Promise<{ ok: boolean; protectedSites: ProtectedSitesState | null; reason?: string }> {
+  const response = await fetch(`${gatewayUrl}/__checkcc/net-core/protected-sites`, {
+    headers: { "X-CheckCC-Client": "gateway-ui" }, cache: "no-store", signal: AbortSignal.timeout(10000),
+  });
+  const value = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(value?.error ?? value?.reason ?? `HTTP ${response.status}`);
+  return { ok: value?.ok !== false, protectedSites: (value?.protectedSites ?? null) as ProtectedSitesState | null, reason: value?.reason };
+}
+
+export async function saveProtectedSites(config: { presets: string[]; customDomains: string[] }): Promise<{ ok: boolean; protectedSites?: ProtectedSitesState | null; reloaded?: boolean; reason?: string; netCore?: NetCoreReport | null }> {
+  const response = await fetch(`${gatewayUrl}/__checkcc/net-core/protected-sites`, {
+    method: "POST",
+    headers: { "X-CheckCC-Client": "gateway-ui", "Content-Type": "application/json" },
+    body: JSON.stringify(config),
+    cache: "no-store", signal: AbortSignal.timeout(60000),
+  });
+  const value = await response.json().catch(() => null);
+  if (!response.ok || value?.ok === false) {
+    return { ...(value ?? {}), ok: false, reason: value?.reason ?? value?.error ?? `HTTP ${response.status}`, netCore: value?.netCore ?? null };
   }
   return value;
 }

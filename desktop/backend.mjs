@@ -43,7 +43,7 @@ if (devURL && new URL(devURL).origin !== origin) throw new Error('开发页面�
 if (!process.env.CHECKCC_DESKTOP_USER_DATA) throw new Error('缺少桌面用户数据目录。');
 process.env.CHECKCC_STATE_DIR ||= path.join(process.env.CHECKCC_DESKTOP_USER_DATA, 'state');
 process.env.CHECKCC_NODE_EXECUTABLE = process.execPath;
-let helper, gateway, site, settings, powerTimer, stopping, kernel, servicesReady, resetPending = false;
+let helper, gateway, site, settings, powerTimer, stopping, kernel, servicesReady, resetPending = false, lastResetPreview = null;
 let queue = Promise.resolve(), shutdownRequested = false, exiting = false;
 let finishStartup;
 const startupFinished = new Promise(resolve => { finishStartup = resolve; });
@@ -61,7 +61,10 @@ const store = createDesktopSettings({ userData: process.env.CHECKCC_DESKTOP_USER
   getLoginItemSettings: () => login,
   setLoginItemSettings: async ({ openAtLogin }) => { login = await native('set_login', { enabled: openAtLogin }); },
 } });
-const reset = createClaudeReset({ trash: target => native('trash', { path: target }) });
+const reset = createClaudeReset({
+  stateDir: process.env.CHECKCC_STATE_DIR || '',
+  trash: target => native('trash', { path: target }),
+});
 const headers = { Origin: origin, 'X-CheckCC-Client': 'repair-ui' };
 async function report() {
   const response = await fetch(helper.url + '/protection', { headers, signal: AbortSignal.timeout(5000) });
@@ -113,19 +116,79 @@ async function dispatch(method, params) {
     if (!devURL) login = await native('get_login');
     settings = await store.update(params); return settings;
   }
+  if (method === 'previewResetClaude') {
+    if (resetPending) return { error: '正在执行完全清理，请稍后重试。' };
+    try {
+      const plan = await reset.preview();
+      const previewToken = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      lastResetPreview = { token: previewToken, plan };
+      return {
+        previewToken,
+        categories: plan.categories,
+        hasTargets: plan.hasTargets,
+        platform: plan.platform,
+      };
+    } catch (error) {
+      return { error: error.message };
+    }
+  }
   if (method !== 'resetClaude') throw new Error('不支持的桌面操作。');
-  if (resetPending) return { error: '正在恢复初始化，请稍后重试。' };
+  if (resetPending) return { error: '正在执行完全清理，请稍后重试。' };
   resetPending = true;
   try {
-    const protection = await report();
-    if (protection.enabled || protection.phase !== 'idle') throw new Error('请先关闭保护并完成配置恢复，再重置 Claude。');
-    const plan = await reset.preview();
-    if (plan.running) throw new Error('请先退出 Claude 客户端及其后台任务，再重试。');
-    if (!plan.paths.length) return { complete: true, cleared: [], message: '未发现支持的 Claude 桌面客户端本地数据目录。' };
-    if (!await native('confirm_reset', { paths: plan.paths })) return { cancelled: true };
-    const confirmedProtection = await report();
-    if (confirmedProtection.enabled || confirmedProtection.phase !== 'idle') throw new Error('保护状态已变化，请先关闭保护并完成恢复，再重试。');
-    return { ...await reset.reset(plan.paths), message: '已将 Claude 桌面客户端的本地数据移至废纸篓/回收站，清空前仍可恢复。' };
+    const confirmedInUi = Boolean(params && typeof params === 'object' && params.confirmed === true);
+    const scope = params && typeof params === 'object' && params.scope ? params.scope : undefined;
+    if (scope && !scope.browser && !scope.claudeDesktop && !scope.claudeCode) {
+      return { error: '请至少勾选一项要清理的内容。' };
+    }
+    let expectedPlan;
+    if (confirmedInUi) {
+      if (!lastResetPreview || !params.previewToken || lastResetPreview.token !== params.previewToken) {
+        return { error: '待清理预览已过期，请重新扫描后再确认。' };
+      }
+      const cached = lastResetPreview.plan;
+      const effectiveScope = {
+        browser: scope ? scope.browser !== false : true,
+        claudeDesktop: scope ? scope.claudeDesktop !== false : true,
+        claudeCode: scope ? scope.claudeCode !== false : true,
+      };
+      expectedPlan = {
+        scope: effectiveScope,
+        paths: [
+          ...(effectiveScope.claudeDesktop ? cached.categories.claudeDesktop.paths : []),
+          ...(effectiveScope.claudeCode ? cached.categories.claudeCode.paths : []),
+          ...(effectiveScope.browser ? cached.categories.browser.paths : []),
+        ],
+        browserSqlTargets: effectiveScope.browser ? cached.categories.browser.browserSqlTargets : [],
+        credentials: [
+          ...(effectiveScope.claudeDesktop ? cached.categories.claudeDesktop.credentials : []),
+          ...(effectiveScope.claudeCode ? cached.categories.claudeCode.credentials : []),
+        ],
+      };
+      if (!expectedPlan.paths.length && !expectedPlan.browserSqlTargets.length && !expectedPlan.credentials.length) {
+        return { complete: true, cleared: [], message: '所选分类下未发现需要清理的本地数据。' };
+      }
+    } else {
+      const plan = await reset.preview(scope);
+      if (plan.running) {
+        const runningNames = [
+          plan.claudeRunning ? 'Claude 桌面客户端（含后台进程）' : null,
+          plan.claudeCodeRunning ? 'Claude Code' : null,
+          plan.browserRunning ? 'EnvGuardCC 受管浏览器' : null,
+          ...(plan.runningBrowsers || []),
+        ].filter(Boolean).join('、');
+        return {
+          running: true,
+          error: `检测到本地正在运行${runningNames || ' Claude 相关进程'}。请先完全退出，再重试恢复初始化。`,
+        };
+      }
+      if (!plan.hasTargets) return { complete: true, cleared: [], message: '所选分类下未发现需要清理的本地数据。' };
+      if (!await native('confirm_reset', { paths: plan.summaryLines })) return { cancelled: true };
+      expectedPlan = plan;
+    }
+    const result = await reset.reset(expectedPlan);
+    lastResetPreview = null;
+    return { ...result, message: '已完成所选 Claude 相关数据清理；文件已移至废纸篓/回收站，浏览器站点数据与系统凭据已清除。' };
   } catch (error) { return { error: error.message, cleared: error.cleared ?? [] }; }
   finally { resetPending = false; }
 }
