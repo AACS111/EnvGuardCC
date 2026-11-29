@@ -215,7 +215,7 @@ function isWithinRoot(target, allowedRoot) {
   return Boolean(relative) && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
 }
 
-async function inspectPath(target, allowedRoot) {
+async function inspectPath(target, allowedRoot, { allowSkipSymlink = false } = {}) {
   if (!isWithinRoot(target, allowedRoot)) throw new Error('数据目录不在当前用户目录或受管状态目录内，已停止重置。');
   const relative = path.relative(allowedRoot, target);
   // Refuse symlink/junction ancestors too: do not touch a redirected directory.
@@ -224,10 +224,17 @@ async function inspectPath(target, allowedRoot) {
     current = path.join(current, part);
     try {
       const info = await lstat(current);
-      if (info.isSymbolicLink()) throw new Error('数据路径包含符号链接或目录联接，已停止重置：' + current);
-    } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+      if (info.isSymbolicLink()) {
+        if (allowSkipSymlink) return { exists: false, skippedSymlink: current };
+        throw new Error('数据路径包含符号链接或目录联接，已停止重置：' + current);
+      }
+    } catch (error) { if (error.code === 'ENOENT') return { exists: false, skippedSymlink: null }; throw error; }
   }
-  return true;
+  return { exists: true, skippedSymlink: null };
+}
+
+async function pathExistsSafe(target, allowedRoot) {
+  return inspectPath(target, allowedRoot).then(res => res.exists).catch(() => false);
 }
 
 function rootForTarget(target, home, stateDir) {
@@ -363,7 +370,7 @@ export async function scanBrowserClaudeData({ platform = process.platform, home 
 
   for (const def of defs) {
     for (const rootDir of def.userDataDirs) {
-      const safeRoot = await inspectPath(rootDir, home).catch(() => false);
+      const safeRoot = await pathExistsSafe(rootDir, home);
       if (!safeRoot) continue;
 
       if (def.family === 'chromium') {
@@ -375,7 +382,7 @@ export async function scanBrowserClaudeData({ platform = process.platform, home 
 
           for (const relDb of [path.join('Network', 'Cookies'), 'Cookies']) {
             const dbPath = path.join(profile.dir, relDb);
-            if (!await inspectPath(dbPath, home).catch(() => false)) continue;
+            if (!await pathExistsSafe(dbPath, home)) continue;
             const res = await querySqliteMatches(
               dbPath,
               'SELECT DISTINCT host_key FROM cookies',
@@ -399,12 +406,12 @@ export async function scanBrowserClaudeData({ platform = process.platform, home 
           }
 
           const idbRoot = path.join(profile.dir, 'IndexedDB');
-          if (await inspectPath(idbRoot, home).catch(() => false)) {
+          if (await pathExistsSafe(idbRoot, home)) {
             const idbEntries = await readdir(idbRoot, { withFileTypes: true }).catch(() => []);
             for (const entry of idbEntries) {
               if (!matchesClaudeOriginEntry(entry.name)) continue;
               const full = path.join(idbRoot, entry.name);
-              if (await inspectPath(full, home).catch(() => false)) {
+              if (await pathExistsSafe(full, home)) {
                 if (matchesClaudeOriginEntry(entry.name, true)) coreClaudeHit = true;
                 pendingIdbPaths.push(full);
               }
@@ -412,7 +419,7 @@ export async function scanBrowserClaudeData({ platform = process.platform, home 
           }
 
           const localStorageLeveldb = path.join(profile.dir, 'Local Storage', 'leveldb');
-          const hasLocalStorageTrace = await inspectPath(localStorageLeveldb, home).catch(() => false)
+          const hasLocalStorageTrace = await pathExistsSafe(localStorageLeveldb, home)
             && await directoryContainsMarkers(localStorageLeveldb, LOCAL_STORAGE_MARKERS);
           if (hasLocalStorageTrace) coreClaudeHit = true;
 
@@ -424,7 +431,7 @@ export async function scanBrowserClaudeData({ platform = process.platform, home 
             browserPaths.push(...pendingIdbPaths);
             for (const sharedDir of ['Local Storage', 'Session Storage', 'Service Worker', 'SharedStorage']) {
               const full = path.join(profile.dir, sharedDir);
-              if (await inspectPath(full, home).catch(() => false)) {
+              if (await pathExistsSafe(full, home)) {
                 browserPaths.push(full);
               }
             }
@@ -438,7 +445,7 @@ export async function scanBrowserClaudeData({ platform = process.platform, home 
           const pendingOriginPaths = [];
 
           const cookiesDb = path.join(profile.dir, 'cookies.sqlite');
-          if (await inspectPath(cookiesDb, home).catch(() => false)) {
+          if (await pathExistsSafe(cookiesDb, home)) {
             const res = await querySqliteMatches(
               cookiesDb,
               'SELECT DISTINCT host FROM moz_cookies',
@@ -462,7 +469,7 @@ export async function scanBrowserClaudeData({ platform = process.platform, home 
           }
 
           const webappsDb = path.join(profile.dir, 'webappsstore.sqlite');
-          if (await inspectPath(webappsDb, home).catch(() => false)) {
+          if (await pathExistsSafe(webappsDb, home)) {
             const res = await querySqliteMatches(
               webappsDb,
               'SELECT DISTINCT originKey FROM webappsstore2',
@@ -486,12 +493,12 @@ export async function scanBrowserClaudeData({ platform = process.platform, home 
           }
 
           const storageDefault = path.join(profile.dir, 'storage', 'default');
-          if (await inspectPath(storageDefault, home).catch(() => false)) {
+          if (await pathExistsSafe(storageDefault, home)) {
             const originEntries = await readdir(storageDefault, { withFileTypes: true }).catch(() => []);
             for (const entry of originEntries) {
               if (!matchesClaudeOriginEntry(entry.name)) continue;
               const full = path.join(storageDefault, entry.name);
-              if (await inspectPath(full, home).catch(() => false)) {
+              if (await pathExistsSafe(full, home)) {
                 if (matchesClaudeOriginEntry(entry.name, true)) coreClaudeHit = true;
                 pendingOriginPaths.push(full);
               }
@@ -690,10 +697,12 @@ export function createClaudeReset({
 } = {}) {
   let pending = false;
 
-  const filterExisting = async candidates => {
+  const filterExisting = async (candidates, skippedLinks) => {
     const existing = [];
     for (const candidate of candidates) {
-      if (await inspectPath(candidate, rootForTarget(candidate, home, stateDir))) existing.push(candidate);
+      const result = await inspectPath(candidate, rootForTarget(candidate, home, stateDir), { allowSkipSymlink: true });
+      if (result.skippedSymlink) skippedLinks.add(result.skippedSymlink);
+      else if (result.exists) existing.push(candidate);
     }
     return existing;
   };
@@ -701,10 +710,11 @@ export function createClaudeReset({
   const preview = async rawScope => {
     const scope = normalizeResetScope(rawScope);
     const groups = await claudeDataPathGroups({ platform, home, env, stateDir });
+    const skippedLinks = new Set();
 
-    const desktopPaths = await filterExisting(groups.claudeDesktop);
-    const codePaths = await filterExisting(groups.claudeCode);
-    const managedBrowserPaths = await filterExisting(groups.browser);
+    const desktopPaths = await filterExisting(groups.claudeDesktop, skippedLinks);
+    const codePaths = await filterExisting(groups.claudeCode, skippedLinks);
+    const managedBrowserPaths = await filterExisting(groups.browser, skippedLinks);
     const browserScan = await scanBrowsers();
     const browserPaths = [...new Set([...managedBrowserPaths, ...browserScan.browserPaths])];
     const lockedBrowsers = browserScan.lockedBrowsers || [];
@@ -791,6 +801,7 @@ export function createClaudeReset({
     return {
       scope,
       categories,
+      skippedSymlinks: [...skippedLinks],
       paths,
       browserSqlTargets,
       credentials,
@@ -850,13 +861,13 @@ export function createClaudeReset({
 
         for (const target of plan.paths) {
           await ensureNotRestarted();
-          if (!await inspectPath(target, rootForTarget(target, home, stateDir))) continue;
+          if (!(await inspectPath(target, rootForTarget(target, home, stateDir))).exists) continue;
           await trash(target);
           cleared.push(target);
         }
         for (const sqlTarget of plan.browserSqlTargets) {
           await ensureNotRestarted();
-          if (!await inspectPath(sqlTarget.dbPath, home)) continue;
+          if (!(await inspectPath(sqlTarget.dbPath, home)).exists) continue;
           await clearBrowserSql(sqlTarget);
           cleared.push(`[浏览器站点数据] ${sqlTarget.browserName} (${sqlTarget.profileName})`);
         }

@@ -218,6 +218,10 @@ a {
 .claude-reset-dialog__body { display: grid; gap: 12px; }
 .claude-reset-dialog__status { margin: 0; color: var(--repair-muted); font-size: 14px; }
 .claude-reset-dialog__alert { margin: 0; padding: 10px 12px; border: 1px solid var(--repair-danger); border-radius: 10px; background: var(--repair-danger-surface); color: var(--repair-danger); font-size: 13px; line-height: 1.5; }
+.claude-reset-dialog__notice { margin: 0; padding: 10px 12px; border: 1px solid var(--repair-border); border-radius: 10px; background: var(--repair-surface); color: var(--repair-muted); font-size: 12px; line-height: 1.5; }
+.claude-reset-dialog__notice strong { display: block; color: var(--repair-text); margin-bottom: 4px; }
+.claude-reset-dialog__notice ul { margin: 0; padding-left: 16px; display: grid; gap: 2px; }
+.claude-reset-dialog__notice code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; overflow-wrap: anywhere; word-break: break-all; }
 .claude-reset-dialog__groups { display: grid; gap: 12px; }
 .claude-reset-group { padding: 14px; border: 1px solid var(--repair-border); border-radius: 12px; background: var(--repair-surface); transition: border-color .15s ease; }
 .claude-reset-group--checked { border-color: var(--repair-accent); }

@@ -125,6 +125,7 @@ async function dispatch(method, params) {
       return {
         previewToken,
         categories: plan.categories,
+        skippedSymlinks: plan.skippedSymlinks || [],
         hasTargets: plan.hasTargets,
         platform: plan.platform,
       };

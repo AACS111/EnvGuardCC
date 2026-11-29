@@ -82,18 +82,25 @@ test('Windows 识别受支持的 MSIX 资料和外置 Claude-Data，忽略同名
   await access(unrelated);
 });
 
-test('拒绝符号链接和联接祖先；拒绝用户目录以外的重定向 APPDATA', async t => {
+test('跳过符号链接和联接祖先且保留真实目标，不阻塞其他正常目录；拒绝用户目录以外的重定向 APPDATA', async t => {
   const f = await fixture(t);
   await rm(f.targets[0], { recursive: true });
   const real = path.join(f.home, 'keep');
   await mkdir(real);
+  await writeFile(path.join(f.home, '.claude.json'), '{"userID":"normal-file"}');
   await symlink(real, f.targets[0], 'junction');
-  await assert.rejects(createClaudeReset(f.options).preview(), /符号链接|目录联接/);
+  const firstPlan = await createClaudeReset(f.options).preview();
+  assert.ok(firstPlan.skippedSymlinks.includes(f.targets[0]));
+  assert.ok(!firstPlan.paths.includes(f.targets[0]));
+  assert.ok(firstPlan.paths.includes(path.join(f.home, '.claude.json')));
   await rm(f.targets[0]);
   const parent = path.dirname(f.targets[0]);
   await rm(parent, { recursive: true });
   await symlink(real, parent, 'junction');
-  await assert.rejects(createClaudeReset(f.options).preview(), /符号链接|目录联接/);
+  const secondPlan = await createClaudeReset(f.options).preview();
+  assert.ok(secondPlan.skippedSymlinks.includes(parent));
+  assert.ok(!secondPlan.paths.includes(f.targets[0]));
+  assert.ok(secondPlan.paths.includes(path.join(f.home, '.claude.json')));
   const other = createClaudeReset({ ...f.options, platform: 'win32', env: { APPDATA: path.dirname(f.home) } });
   await assert.rejects(other.preview(), /用户目录/);
 });

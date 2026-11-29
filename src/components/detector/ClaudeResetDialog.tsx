@@ -15,6 +15,7 @@ export type ResetCategoryPreview = {
 export type ResetPreviewResponse = {
   previewToken?: string;
   categories?: Record<ResetCategoryKey, ResetCategoryPreview>;
+  skippedSymlinks?: string[];
   hasTargets?: boolean;
   platform?: string;
   error?: string;
@@ -179,6 +180,15 @@ export function ClaudeResetDialog({ locale, onClose, onComplete, previewReset, e
               `Selected targets are currently running. Quit them and click Rescan: ${selectedRunning.join(', ')}`,
             )}
           </p>
+        ) : null}
+
+        {preview?.skippedSymlinks && preview.skippedSymlinks.length > 0 ? (
+          <div className="claude-reset-dialog__notice" role="status">
+            <strong>{text('已自动跳过符号链接/目录联接（为防误删重定向目标）：', 'Skipped symlink/junction paths to protect redirected targets:')}</strong>
+            <ul>
+              {preview.skippedSymlinks.map(linkPath => <li key={linkPath}><code>{linkPath}</code></li>)}
+            </ul>
+          </div>
         ) : null}
 
         {categories ? (
