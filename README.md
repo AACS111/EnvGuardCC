@@ -13,8 +13,7 @@
 
 **EnvGuardCC**主要解决的是第1点和第2点的问题，可以根据IP去适配本机环境；启动后会保证Claude只能用选择的节点IP去请求网络，避免Claude偷偷在后台使用别的网络发请求造成受影响。
 
-# 重重点：`目前还没使用的被封号的案例，所以这个问题不要再问了😵‍💫`
-如果被封了请联系我留言，我好撤销这条提示，以及修复问题！！！
+
 
  ----------------------------！！！！！！！！！！！！！！！！！------------------------------------------------ 
 ## 交流与支持
@@ -22,17 +21,14 @@
 <table>
   <tr>
     <th>微信交流</th>
-    <th>微信打赏</th>
+
   </tr>
   <tr>
     <td align="center">
       <a href="docs/images/wechat-contact.jpg"><img src="docs/images/wechat-contact.jpg" width="240" alt="作者微信好友二维码"></a><br>
       扫码添加作者微信，进群交流使用体验和建议。
     </td>
-    <td align="center">
-      <a href="docs/images/wechat-payment.jpg"><img src="docs/images/wechat-payment.jpg" width="240" alt="支持 EnvGuardCC 的微信收款码"></a><br>
-      用微信扫码打赏，支持项目的开发与维护。
-    </td>
+
   </tr>
 </table>
 
