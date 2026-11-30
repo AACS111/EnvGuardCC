@@ -18,6 +18,15 @@ test('本机只读验证 China Standard Time 不使用夏令时，不改时区',
   assert.equal(await sameWindowsTimezone('China Standard Time', 'China Standard Time_dstoff'), true);
 });
 
+test('Windows 拒绝写入时区时报告目标与系统错误，不执行成功复核', async () => {
+  const failure = Object.assign(new Error('Command failed'), { code: 1, stderr: 'Access is denied.\r\n' });
+  await assert.rejects(setSystemTimezone('Pacific Standard Time', {
+    platform: 'win32',
+    run: async () => { throw failure; },
+    read: async () => assert.fail('写入失败后不得继续成功复核'),
+  }), error => /Pacific Standard Time.*退出码 1.*Access is denied/.test(error.message) && error.cause === failure);
+});
+
 const windows = { platform: 'win32', env: { SystemRoot: 'D:\\Windows' } };
 test('使用系统目录绝对路径读取 Windows 时区，不依赖 PATH', async () => {
   const calls = [];

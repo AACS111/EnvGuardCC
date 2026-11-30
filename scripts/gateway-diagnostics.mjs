@@ -16,7 +16,7 @@ export function publicIp(value) {
   return value;
 }
 
-export function probe(rawUrl, { method = "HEAD", family, json = false, text = false, timeout = 4500, headers = {} } = {}) {
+export function probe(rawUrl, { method = "HEAD", family, json = false, text = false, timeout = 4500, headers = {}, proxy } = {}) {
   const url = new URL(rawUrl);
   const start = Date.now();
   return new Promise((resolve) => {
@@ -52,7 +52,7 @@ export function probe(rawUrl, { method = "HEAD", family, json = false, text = fa
         catch { finish({ ...result, error: "INVALID_JSON" }); }
       });
       response.on("error", () => finish({ ...result, error: "RESPONSE_INTERRUPTED" }));
-    });
+    }, proxy);
     request.on("error", (error) => finish({ status: null, error: error.code ?? "NETWORK_ERROR" }));
     request.end();
   });
@@ -84,14 +84,15 @@ function geoSource(result, provider) {
     timezone: (typeof data.timezone === "string" ? data.timezone : data.timezone?.id) ?? null,
     asn: data.connection?.asn ? `AS${data.connection.asn}` : typeof data.asn === "string" ? data.asn : null,
     org: typeof data.connection?.org === "string" ? data.connection.org : typeof data.org === "string" ? data.org : null,
+    elapsedMs: result.elapsedMs ?? null,
   };
 }
 
 // CONNECT forwards the hostname to the existing proxy. Never resolve the target
 // locally merely to run a diagnostic when messages themselves use that proxy.
-export async function collectDnsDiagnostics(upstream, { inspect = proxyInfo, requestProbe = probe, lookupTarget = lookup } = {}) {
+export async function collectDnsDiagnostics(upstream, { proxy, inspect = url => proxyInfo(url, proxy), requestProbe = (url, options) => probe(url, { ...options, proxy }), lookupTarget = lookup } = {}) {
   const route = inspect(upstream);
-  const delegated = route.mode === "http-connect";
+  const delegated = route.mode !== "direct";
   const [local, connectivity, ...references] = await Promise.all([
     delegated ? Promise.resolve({ hostname: upstream.hostname, addresses: [], resolvers: [], error: null }) : lookupTarget(upstream.hostname),
     delegated ? requestProbe(upstream) : Promise.resolve(null),
@@ -111,18 +112,19 @@ export async function collectDnsDiagnostics(upstream, { inspect = proxyInfo, req
       ? references[0].answers.some((address) => references[1].answers.includes(address)) : null };
 }
 
-export async function collectNetworkDiagnostics(upstream, { signalId } = {}) {
+export async function collectNetworkDiagnostics(upstream, { signalId, proxy } = {}) {
+  const routeProbe = (url, options) => probe(url, { ...options, proxy });
   const networkIds = ["country", "proxyCountry", "ipv4", "browserIpLocation", "browserIpOrg", "edgeAsn", "edgeAsnSecondary", "edgeOrg", "gatewayAsn", "exitType", "multiSourceConsistency", "ipSourceCount", "countrySet", "ipCountryRisk", "claudeAccessRisk"];
   const needsExit = !signalId || networkIds.includes(signalId);
-  const selectedProbe = (id, url, options) => !signalId || signalId === id || signalId === "claudeAccessRisk" && id === "claudeReachability" ? probe(url, options) : Promise.resolve(undefined);
+  const selectedProbe = (id, url, options) => !signalId || signalId === id || signalId === "claudeAccessRisk" && id === "claudeReachability" ? routeProbe(url, options) : Promise.resolve(undefined);
   const api = new URL(upstream.href.replace(/\/$/, "") + "/v1/models");
   const [claude, anthropic, apiProbe, resolved, geoA, geoB, ipv4, ipv6] = await Promise.all([
     selectedProbe("claudeReachability", "https://claude.ai/"), selectedProbe("anthropicReachability", "https://www.anthropic.com/"),
-    selectedProbe("apiReachability", api, { method: "GET" }), !signalId || signalId.startsWith("dns") ? collectDnsDiagnostics(upstream) : Promise.resolve(undefined),
-    needsExit ? probe("https://ipwho.is/", { method: "GET", json: true }) : Promise.resolve({}),
-    needsExit ? probe("https://api.ip.sb/geoip", { method: "GET", json: true }) : Promise.resolve({}),
-    !signalId || signalId === "ipv4" ? probe("https://api4.ipify.org/?format=json", { method: "GET", family: 4, json: true }) : Promise.resolve({}),
-    !signalId ? probe("https://api6.ipify.org/?format=json", { method: "GET", family: 6, json: true }) : Promise.resolve({}),
+    selectedProbe("apiReachability", api, { method: "GET" }), !signalId || signalId.startsWith("dns") ? collectDnsDiagnostics(upstream, { proxy }) : Promise.resolve(undefined),
+    needsExit ? routeProbe("https://ipwho.is/", { method: "GET", json: true }) : Promise.resolve({}),
+    needsExit ? routeProbe("https://api.ip.sb/geoip", { method: "GET", json: true }) : Promise.resolve({}),
+    !signalId || signalId === "ipv4" ? routeProbe("https://api4.ipify.org/?format=json", { method: "GET", family: 4, json: true }) : Promise.resolve({}),
+    !signalId ? routeProbe("https://api6.ipify.org/?format=json", { method: "GET", family: 6, json: true }) : Promise.resolve({}),
   ]);
   const sources = [geoSource(geoA, "ipwho.is"), geoSource(geoB, "ip.sb")].filter(Boolean);
   const countries = new Set(sources.map((source) => source.countryCode));
@@ -170,8 +172,8 @@ export function extractClientClues(headers) {
 }
 
 // Cloudflare 边缘机房（colo）与边缘所在国家/城市；仅请求 trace，不发送任何用户数据。
-export async function collectEdgeTrace(timeout = 4000) {
-  const result = await probe("https://www.cloudflare.com/cdn-cgi/trace", { method: "GET", text: true, timeout });
+export async function collectEdgeTrace(timeout = 4000, proxy) {
+  const result = await probe("https://www.cloudflare.com/cdn-cgi/trace", { method: "GET", text: true, timeout, proxy });
   if (result.status !== 200 || typeof result.data !== "string") {
     return { colo: null, loc: null, city: null, http: result.status, error: result.error ?? (result.status === 200 ? "UNPARSED" : `HTTP_${result.status}`) };
   }

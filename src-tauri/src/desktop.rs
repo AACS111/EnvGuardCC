@@ -201,9 +201,6 @@ async fn desktop_call(
     if backend.stopping.load(Ordering::SeqCst) {
         return Err("应用正在恢复配置，请稍候。".into());
     }
-    if operation == "exportNodeSetupScript" {
-        return export_node_setup_script(&window).await;
-    }
     if !matches!(
         operation.as_str(),
         "getSettings" | "updateSettings" | "previewResetClaude" | "resetClaude"
@@ -213,33 +210,6 @@ async fn desktop_call(
     backend
         .request(&operation, patch.unwrap_or(Value::Null))
         .await
-}
-
-async fn export_node_setup_script(window: &WebviewWindow) -> Result<Value, String> {
-    const NAME: &str = "install-node.sh";
-    const SCRIPT: &[u8] = include_bytes!("../../public/install-node.sh");
-    let (send, receive) = oneshot::channel();
-    let mut picker = window
-        .dialog()
-        .file()
-        .set_parent(window)
-        .set_file_name(NAME)
-        .add_filter("Shell script", &["sh"]);
-    if let Ok(directory) = window.path().download_dir() {
-        picker = picker.set_directory(directory);
-    }
-    picker.save_file(move |choice| {
-        let _ = send.send(choice);
-    });
-    let Some(choice) = receive.await.map_err(|_| "无法打开保存窗口。".to_string())? else {
-        return Ok(json!({ "saved": false }));
-    };
-    let destination = choice.into_path().map_err(|error| error.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || std::fs::write(&destination, SCRIPT))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
-    Ok(json!({ "saved": true }))
 }
 
 #[tauri::command]
@@ -269,8 +239,21 @@ fn quit(app: &tauri::AppHandle, backend: Arc<Backend>) {
     if backend.stopping.swap(true, Ordering::SeqCst) {
         return;
     }
+    backend.quitting.store(true, Ordering::SeqCst);
+    // Let the operating system close the pipes. The backend handles EOF by
+    // continuing the same restoration, including after a forced host exit.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(10));
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            // ExitProcess can wait on WebView's DLL shutdown. Terminate only the
+            // current host, so the restoration backend still receives pipe EOF.
+            TerminateProcess(GetCurrentProcess(), 1);
+        }
+        std::process::exit(1);
+    });
     if backend.dead.load(Ordering::SeqCst) {
-        backend.quitting.store(true, Ordering::SeqCst);
         app.exit(1);
         return;
     }
@@ -281,35 +264,26 @@ fn quit(app: &tauri::AppHandle, backend: Arc<Backend>) {
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        match backend.request("shutdown", Value::Null).await {
-            Ok(_) => {
-                backend.note("配置已恢复，退出应用。");
-                backend.quitting.store(true, Ordering::SeqCst);
-                backend.input.lock().unwrap().take();
-                let child = backend.child.lock().unwrap().take();
-                // EOF lets Node finish its restoration handler and exit; always reap it.
-                if let Some(mut child) = child {
-                    let _ = tauri::async_runtime::spawn_blocking(move || child.wait()).await;
-                }
-                app.exit(0);
-            }
+        let acknowledged = match backend.request("shutdown", Value::Null).await {
+            Ok(_) => true,
             Err(error) => {
-                backend.note(&format!("自动恢复未完成：{error}"));
-                backend.stopping.store(false, Ordering::SeqCst);
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.set_enabled(true);
-                    let _ = window.set_title("EnvGuardCC · 配置恢复未完成");
-                    let _ = window.show();
-                }
-                app.dialog()
-                    .message(format!(
-                        "原始备份已保留。请检查权限或连接，随后再次退出。\n\n{error}"
-                    ))
-                    .title("自动恢复未完成")
-                    .kind(MessageDialogKind::Error)
-                    .show(|_| {});
+                backend.note(&format!("自动恢复未完成，将在后台重试：{error}"));
+                false
             }
+        };
+        backend.input.lock().unwrap().take();
+        let child = backend.child.lock().unwrap().take();
+        let restored = if let Some(mut child) = child {
+            tauri::async_runtime::spawn_blocking(move || child.wait().is_ok_and(|s| s.success()))
+                .await
+                .unwrap_or(false)
+        } else {
+            acknowledged
+        };
+        if restored {
+            backend.note("配置已恢复，退出应用。");
         }
+        app.exit(if restored { 0 } else { 1 });
     });
 }
 
@@ -367,8 +341,7 @@ fn bridge(ports: &Value) -> String {
           getSettings: () => call('getSettings'),
           updateSettings: patch => call('updateSettings', patch),
           previewResetClaude: () => call('previewResetClaude'),
-          resetClaude: options => call('resetClaude', options),
-          exportNodeSetupScript: () => call('exportNodeSetupScript')
+          resetClaude: options => call('resetClaude', options)
         }}), writable: false, configurable: false }});
         window.dispatchEvent(new Event('envguardcc:desktop-ready'));
       }}

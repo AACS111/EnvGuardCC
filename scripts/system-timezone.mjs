@@ -43,7 +43,12 @@ export async function readAutomaticTimezone({ run = exec } = {}) {
 export async function setSystemTimezone(zone, { automaticTimezone = false, readAutomatic = readAutomaticTimezone, platform = process.platform, run = exec, useService = run === exec, service = applyTimezoneWithService, read = readSystemTimezone, checkZone = zone => access('/var/db/timezone/zoneinfo/' + zone) } = {}) {
   if (platform === 'win32') {
     if (typeof zone !== 'string' || zone.length > 128 || /[\r\n\0]/.test(zone)) throw new Error('无效的 Windows 时区。');
-    await run(windowsSystemExecutable('tzutil.exe'), ['/s', zone], { windowsHide: true, timeout: 15000 });
+    try { await run(windowsSystemExecutable('tzutil.exe'), ['/s', zone], { windowsHide: true, timeout: 15000 }); }
+    catch (error) {
+      const reason = error.killed ? '执行超时' : typeof error.code === 'number' ? `退出码 ${error.code}` : error.code || '执行失败';
+      const detail = String(error.stderr || error.stdout || '').trim().replace(/\s+/g, ' ').slice(0, 300);
+      throw new Error(`Windows 无法应用时区 ${zone}（${reason}）${detail ? `：${detail}` : ''}`, { cause: error });
+    }
   } else if (platform === 'darwin') {
     if (!validIanaTimezone(zone)) throw new Error('无效的 IANA 系统时区。');
     try { await checkZone(zone); } catch { throw new Error('本机未安装该系统时区，未执行修改。'); }

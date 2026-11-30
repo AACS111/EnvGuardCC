@@ -1,0 +1,581 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import net from 'node:net';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import {
+  GUARD_DOMAINS,
+  GUARD_END_MARKER,
+  GUARD_START_MARKER,
+  applyHostsBlock,
+  buildWindowsFirewallScript,
+  createLocalGuard,
+  createWindowsGuardWorkerClient,
+  hasHostsBlock,
+  stripHostsBlock,
+} from './local-guard.mjs';
+import { createGuardWorkerServer } from './local-guard-worker.mjs';
+import {
+  DEFAULT_GATEKEEPER_PORT,
+  backupPathFor,
+  createLocalGatekeeper,
+  isBlockedHost,
+  parseLoopbackProxyTarget,
+} from './local-gatekeeper.mjs';
+import { restoreFromBackupFile } from './gatekeeper-watchdog.mjs';
+import { selectedProxy } from './gateway-proxy.mjs';
+import { createProtectionService } from './protection-service.mjs';
+import {
+  normalizeGuardSites,
+  readGuardSitesSync,
+  resolveGuardHostsDomains,
+  resolveGuardSuffixes,
+  saveGuardSites,
+} from './guard-sites.mjs';
+
+test('hosts 受管区块写入幂等、保留原内容且可精确清除', () => {
+  const original = '# system hosts\r\n127.0.0.1 localhost\r\n';
+  const blocked = applyHostsBlock(original);
+  assert.equal(hasHostsBlock(blocked), true);
+  assert.ok(blocked.includes('127.0.0.1 localhost'));
+  assert.ok(blocked.includes('0.0.0.0 claude.ai'));
+  assert.ok(blocked.includes(':: api.anthropic.com'));
+  assert.equal(applyHostsBlock(blocked), blocked);
+  const restored = stripHostsBlock(blocked);
+  assert.equal(hasHostsBlock(restored), false);
+  assert.equal(restored, original);
+});
+
+test('升级时释放完整版的 hosts 区块并保留用户条目', () => {
+  const legacy = '# >>> EnvGuardCC fail-closed (ce7b1c3e8bb5daf9) >>>\r\n0.0.0.0 api.openai.com\r\n::1 chatgpt.com\r\n# <<< EnvGuardCC fail-closed (ce7b1c3e8bb5daf9) <<<\r\n';
+  const before = '127.0.0.1 localhost\r\n';
+  const after = '192.0.2.2 custom.example\r\n';
+  assert.equal(hasHostsBlock(before + legacy + after), true);
+  assert.equal(stripHostsBlock(before + legacy + after), before + after);
+  assert.equal(stripHostsBlock(before + legacy.replace(') <<<', '2) <<<') + after), before + legacy.replace(') <<<', '2) <<<') + after);
+});
+
+test('门卫退出主动关闭浏览器尚未断开的 CONNECT 隧道', { timeout: 5000 }, async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-gatekeeper-tunnel-'));
+  const target = net.createServer(socket => socket.on('data', () => {}));
+  target.listen(0, '127.0.0.1');
+  await once(target, 'listening');
+  const gatekeeper = createLocalGatekeeper({ stateDir: dir, takeoverSystemProxy: false });
+  const { port } = await gatekeeper.start(0);
+  const client = net.createConnection(port, '127.0.0.1');
+  t.after(async () => {
+    client.destroy();
+    await gatekeeper.stop();
+    await new Promise(resolve => target.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  });
+  await once(client, 'connect');
+  const reply = once(client, 'data');
+  client.write(`CONNECT 127.0.0.1:${target.address().port} HTTP/1.1\r\n\r\n`);
+  assert.match(String((await reply)[0]), /200 Connection Established/);
+  const closed = once(client, 'close');
+  await gatekeeper.stop();
+  await closed;
+});
+
+test('门卫域名匹配精准命中 Claude 域名并放行其他网站', () => {
+  assert.equal(isBlockedHost('claude.ai'), true);
+  assert.equal(isBlockedHost('www.claude.ai'), true);
+  assert.equal(isBlockedHost('api.anthropic.com'), true);
+  assert.equal(isBlockedHost('console.anthropic.com.'), true);
+  assert.equal(isBlockedHost('sub.claude.com'), true);
+  assert.equal(isBlockedHost('google.com'), false);
+  assert.equal(isBlockedHost('github.com'), false);
+  assert.equal(isBlockedHost('notclaude.ai'), false);
+});
+
+test('受保护站点支持勾选 Codex/OpenAI、Google/Gemini 与自定义域名，且锁定 Claude', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-guard-sites-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  assert.deepEqual(readGuardSitesSync(dir), { presets: ['claude'], customDomains: [] });
+  assert.deepEqual(normalizeGuardSites({ presets: ['openai'], customDomains: ['https://Perplexity.ai/search'] }), {
+    presets: ['claude', 'openai'],
+    customDomains: ['perplexity.ai'],
+  });
+  await assert.rejects(() => saveGuardSites(dir, { presets: ['claude'], customDomains: ['localhost'] }));
+
+  const saved = await saveGuardSites(dir, { presets: ['openai', 'google'], customDomains: ['perplexity.ai'] });
+  const suffixes = resolveGuardSuffixes(saved);
+  assert.equal(isBlockedHost('chatgpt.com', suffixes), true);
+  assert.equal(isBlockedHost('codex-cloud-backend.chatgpt.com', suffixes), true);
+  assert.equal(isBlockedHost('api.openai.com', suffixes), true);
+  assert.equal(isBlockedHost('gemini.google.com', suffixes), true);
+  assert.equal(isBlockedHost('perplexity.ai', suffixes), true);
+  assert.equal(isBlockedHost('github.com', suffixes), false);
+
+  const hostsDomains = resolveGuardHostsDomains(saved);
+  assert.ok(hostsDomains.includes('chatgpt.com'));
+  assert.ok(hostsDomains.includes('gemini.google.com'));
+  assert.ok(hostsDomains.includes('perplexity.ai'));
+});
+
+test('Windows 防火墙脚本按 Claude.exe 路径生成出站阻断与清理命令', () => {
+  const engageScript = buildWindowsFirewallScript({
+    action: 'engage',
+    programs: ['C:\\Users\\demo\\AppData\\Local\\AnthropicClaude\\Claude.exe'],
+    hostsPath: 'C:\\Windows\\System32\\drivers\\etc\\hosts',
+    hostsContent: applyHostsBlock(''),
+  });
+  assert.ok(engageScript.includes('Get-NetFirewallRule -DisplayName "EnvGuardCC-LocalGuard-*"'));
+  assert.ok(engageScript.includes('New-NetFirewallRule -DisplayName \'EnvGuardCC-LocalGuard-Claude-1\' -Direction Outbound -Action Block'));
+  assert.ok(engageScript.includes('Claude.exe'));
+  assert.ok(engageScript.includes('ipconfig /flushdns'));
+
+  const releaseScript = buildWindowsFirewallScript({
+    action: 'release',
+    programs: [],
+    hostsPath: 'C:\\Windows\\System32\\drivers\\etc\\hosts',
+    hostsContent: '',
+  });
+  assert.ok(releaseScript.includes('Remove-NetFirewallRule'));
+  assert.equal(releaseScript.includes('New-NetFirewallRule'), false);
+});
+
+test('看门狗在主进程非正常退出残留备份时自动还原 Windows 系统代理并删除备份', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-watchdog-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const backupFile = backupPathFor(dir);
+  await writeFile(
+    backupFile,
+    JSON.stringify({
+      version: 1,
+      platform: 'win32',
+      gatekeeperAddress: 'http://127.0.0.1:43210',
+      original: { proxyEnable: true, proxyServer: '127.0.0.1:7890' },
+    }),
+    'utf8'
+  );
+
+  const calls = [];
+  let timedOut = false;
+  const fakeRun = (cmd, args) => {
+    calls.push([cmd, ...args]);
+    if (args[0] === 'query') return '    ProxyServer    REG_SZ    127.0.0.1:43210\r\n';
+    if (!timedOut) {
+      timedOut = true;
+      throw Object.assign(new Error('simulation timeout'), { code: 'ETIMEDOUT' });
+    }
+    return '';
+  };
+
+  const result = restoreFromBackupFile(backupFile, { platform: 'win32', run: fakeRun });
+  assert.equal(result.restored, true);
+  assert.ok(calls.some((c) => c[0] === 'reg' && c.includes('ProxyEnable') && c.includes('1')));
+  assert.ok(calls.some((c) => c[0] === 'reg' && c.includes('ProxyServer') && c.includes('127.0.0.1:7890')));
+
+  // 第二次调用因备份已删除，不再重复修改
+  const second = restoreFromBackupFile(backupFile, { platform: 'win32', run: fakeRun });
+  assert.equal(second.restored, false);
+  assert.equal(second.reason, 'no_backup');
+
+  await writeFile(backupFile, JSON.stringify(result.backup));
+  const changed = restoreFromBackupFile(backupFile, { run: (_cmd, args) => {
+    assert.equal(args[0], 'query');
+    return '    ProxyServer    REG_SZ    127.0.0.1:10809\r\n';
+  } });
+  assert.deepEqual(changed, { restored: false, reason: 'proxy_changed' });
+});
+
+test('selectedProxy 在系统代理指向门卫地址时自动穿透还原真实上游，防止自环', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-unwrap-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(
+    backupPathFor(dir),
+    JSON.stringify({
+      version: 1,
+      platform: 'win32',
+      gatekeeperAddress: 'http://127.0.0.1:43210',
+      original: { proxyEnable: true, proxyServer: '127.0.0.1:7890' },
+    }),
+    'utf8'
+  );
+
+  const resolved = selectedProxy({
+    env: { CHECKCC_STATE_DIR: dir },
+    providedSystemProxy: 'http://127.0.0.1:43210',
+  });
+  assert.equal(resolved.url.origin, 'http://127.0.0.1:7890');
+  assert.equal(resolved.source, 'system');
+});
+
+test('本地防误连始终默认开启，并与门卫和 hosts 联动', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-local-guard-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const hostsFile = path.join(dir, 'hosts');
+  await writeFile(hostsFile, '127.0.0.1 localhost\n', 'utf8');
+
+  const gatekeeper = createLocalGatekeeper({
+    stateDir: dir,
+    platform: 'linux',
+    takeoverSystemProxy: false,
+  });
+  t.after(() => gatekeeper.stop());
+
+  const guard = createLocalGuard({
+    stateDir: dir,
+    platform: 'linux',
+    hostsPath: hostsFile,
+    writePosixHosts: async (file, content) => writeFile(file, content, 'utf8'),
+    gatekeeper,
+  });
+
+  assert.equal(guard.isEnabled(), true);
+  const engaged = await guard.engage();
+  assert.equal(engaged.enabled, true);
+  assert.equal(engaged.active, true);
+  assert.equal(engaged.domains, GUARD_DOMAINS.length);
+  assert.equal(gatekeeper.status().blocked, true);
+  const hostsAfterEngage = await readFile(hostsFile, 'utf8');
+  assert.ok(hostsAfterEngage.includes(GUARD_START_MARKER));
+  assert.ok(hostsAfterEngage.includes(GUARD_END_MARKER));
+
+  const released = await guard.release();
+  assert.equal(released.active, false);
+  assert.equal(gatekeeper.status().blocked, false);
+  assert.equal(await readFile(hostsFile, 'utf8'), '127.0.0.1 localhost\n');
+});
+
+test('ProtectionService 生命周期联动：启动放行、关闭自动阻断并关受管浏览器、退出彻底释放', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-guard-lifecycle-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const events = [];
+  let blocked = true;
+  let releaseError;
+  const localGuard = {
+    isEnabled: () => true,
+    engage: async () => {
+      blocked = true;
+      events.push('guard:engage');
+      return { enabled: true, active: true };
+    },
+    release: async () => {
+      if (releaseError) throw releaseError;
+      blocked = false;
+      events.push('guard:release');
+      return { enabled: true, active: false };
+    },
+  };
+
+  let zone = 'China Standard Time';
+  const runtime = {
+    policy: {},
+    enabled: false,
+    clients: new Map([['web', {}]]),
+    load: async () => {},
+    apply: async () => ({ results: [{ target: 'web', state: 'verified', detail: 'ok' }] }),
+    restore: async () => {
+      events.push('browser:restore');
+      return { results: [{ target: 'web', state: 'restored', detail: 'ok' }] };
+    },
+    close: async () => {
+      events.push('browser:close');
+      return { results: [{ target: 'web', state: 'restored', detail: 'closed' }] };
+    },
+  };
+  const browserCloak = {
+    sync: async () => ({
+      results: [{ target: 'web', state: 'verified', detail: 'ok' }],
+      requestProbe: { state: 'verified', detail: 'ok' },
+    }),
+    close: async () => {},
+  };
+
+  const service = createProtectionService({
+    stateDir: dir,
+    runtime,
+    browserCloak,
+    localGuard,
+    platform: 'win32',
+    currentZone: async () => zone,
+    setZone: async (next) => { zone = next; return next; },
+    canTest: () => true,
+    detectExit: async () => ({
+      primary: { ip: '198.51.100.10', countryCode: 'US', city: 'Los Angeles', timezone: 'America/Los_Angeles', hosting: false },
+      consistentCountry: true,
+    }),
+    gatewayRequest: async (endpoint) => (endpoint === '/__checkcc/status' ? { cloak: { enabled: false } } : { ok: true }),
+  });
+
+  releaseError = new Error('hosts 写入失败');
+  await assert.rejects(service.start('http://localhost:3000'), /本地防误连放行失败.*hosts/);
+  assert.equal(service.report().enabled, false);
+  assert.equal(blocked, true);
+  releaseError = undefined;
+  await service.start('http://localhost:3000');
+  assert.equal(blocked, false);
+  assert.deepEqual(events, ['guard:release']);
+
+  await service.stop('http://localhost:3000');
+  assert.equal(blocked, true);
+  assert.ok(events.includes('browser:close'));
+  assert.equal(events[events.length - 1], 'guard:engage');
+
+  await service.start('http://localhost:3000');
+  events.length = 0;
+  await service.stop({ shutdown: true });
+  assert.equal(blocked, false);
+  assert.equal(events[events.length - 1], 'guard:release');
+});
+
+test('Windows 提权工作进程仅首次启动弹窗一次，后续反复启停保护与退出均复用同一会话', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-guard-worker-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const hostsFile = path.join(dir, 'hosts');
+  await writeFile(hostsFile, '127.0.0.1 localhost\n', 'utf8');
+
+  let spawnCount = 0;
+  const firewallCalls = [];
+  let runningWorker = null;
+
+  const fakeExec = async (_exe, args) => {
+    spawnCount += 1;
+    const encodedIdx = args.indexOf('-EncodedCommand');
+    let decoded = encodedIdx >= 0 ? Buffer.from(args[encodedIdx + 1], 'base64').toString('utf16le') : args.join(' ');
+    const innerMatch = decoded.match(/'-EncodedCommand','([A-Za-z0-9+/=]+)'/);
+    if (innerMatch) decoded = Buffer.from(innerMatch[1], 'base64').toString('utf16le');
+    const configMatch = decoded.match(/"([^"]+guard-worker-[^"]+\.config\.json)"/);
+    assert.ok(configMatch, '应当通过临时配置文件传递令牌');
+    const config = JSON.parse(await readFile(configMatch[1], 'utf8'));
+    runningWorker = createGuardWorkerServer({
+      token: config.token,
+      hostsPath: config.hostsPath,
+      parentPid: null,
+      runFirewall: async (op) => {
+        firewallCalls.push(op);
+      },
+    });
+    const { port } = await runningWorker.listen(0);
+    await writeFile(config.infoFile, JSON.stringify({ port, pid: process.pid }), 'utf8');
+    return { stdout: '', stderr: '' };
+  };
+
+  t.after(async () => {
+    if (runningWorker) await runningWorker.close().catch(() => {});
+  });
+
+  const workerClient = createWindowsGuardWorkerClient({
+    stateDir: dir,
+    hostsPath: hostsFile,
+    exec: fakeExec,
+    checkElevated: async () => false,
+  });
+
+  const guard = createLocalGuard({
+    stateDir: dir,
+    platform: 'win32',
+    hostsPath: hostsFile,
+    findTargets: async () => ({ programs: ['C:\\Users\\demo\\Claude.exe'] }),
+    windowsWorker: workerClient,
+  });
+
+  await guard.engage();
+  await guard.release();
+  await guard.engage();
+  await guard.release();
+  await guard.shutdown();
+
+  assert.equal(spawnCount, 1, '整个会话只允许触发一次 UAC 拉起工作进程');
+  assert.deepEqual(
+    firewallCalls.map((item) => item.action),
+    ['engage', 'release', 'engage', 'release']
+  );
+  assert.equal(hasHostsBlock(await readFile(hostsFile, 'utf8')), false);
+  assert.equal(workerClient.hasSession(), false);
+});
+
+test('提权工作进程拒绝无效令牌并在父进程异常退出后自动清理 hosts 与防火墙规则', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-guard-orphan-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const hostsFile = path.join(dir, 'hosts');
+  await writeFile(hostsFile, applyHostsBlock('127.0.0.1 localhost\n'), 'utf8');
+
+  const token = 'a'.repeat(64);
+  let parentAlive = true;
+  let releasedOnExit = false;
+  let shutdownCalled = false;
+
+  const worker = createGuardWorkerServer({
+    token,
+    hostsPath: hostsFile,
+    parentPid: 999999,
+    isParentAlive: () => parentAlive,
+    pollIntervalMs: 30,
+    runFirewall: async ({ action }) => {
+      if (action === 'release') releasedOnExit = true;
+    },
+    onShutdown: () => {
+      shutdownCalled = true;
+    },
+  });
+  const { port } = await worker.listen(0);
+  t.after(() => worker.close().catch(() => {}));
+
+  const unauthorizedStatus = await new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port, path: '/health', headers: { 'X-EnvGuard-Worker-Token': 'b'.repeat(64) }, agent: false },
+      (res) => { res.resume(); resolve(res.statusCode); }
+    );
+    req.once('error', reject);
+    req.end();
+  });
+  assert.equal(unauthorizedStatus, 403);
+
+  parentAlive = false;
+  const deadline = Date.now() + 2000;
+  while (!shutdownCalled && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(shutdownCalled, true);
+  assert.equal(releasedOnExit, true);
+  assert.equal(hasHostsBlock(await readFile(hostsFile, 'utf8')), false);
+});
+
+test('门卫优先绑定固定端口，端口被占用时自动回退到随机端口', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-gatekeeper-port-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 先用临时服务器获取一个当前可用端口并释放，再验证优先绑定与占用回退
+  const probe = http.createServer();
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const preferredPort = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+
+  const first = createLocalGatekeeper({
+    stateDir: dir,
+    platform: 'linux',
+    takeoverSystemProxy: false,
+    preferredPort,
+  });
+  t.after(() => first.stop());
+
+  const startedFirst = await first.start();
+  assert.equal(startedFirst.port, preferredPort);
+  assert.equal(DEFAULT_GATEKEEPER_PORT > 1024 && DEFAULT_GATEKEEPER_PORT <= 65535, true);
+
+  const second = createLocalGatekeeper({
+    stateDir: dir,
+    platform: 'linux',
+    takeoverSystemProxy: false,
+    preferredPort,
+  });
+  t.after(() => second.stop());
+
+  const startedSecond = await second.start();
+  assert.ok(startedSecond.port > 0);
+  assert.notEqual(startedSecond.port, preferredPort);
+});
+
+test('门卫漂移检测：系统代理被改写为死端口时自动修复，指向存活代理/企业代理/关闭时不干预', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-gatekeeper-drift-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  assert.deepEqual(parseLoopbackProxyTarget('127.0.0.1:52733'), {
+    host: '127.0.0.1',
+    port: 52733,
+    raw: '127.0.0.1:52733',
+  });
+  assert.deepEqual(parseLoopbackProxyTarget('http=127.0.0.1:52733;https=localhost:52734'), {
+    host: '127.0.0.1',
+    port: 52734,
+    raw: 'http=127.0.0.1:52733;https=localhost:52734',
+  });
+  assert.equal(parseLoopbackProxyTarget('10.0.0.8:8080'), null);
+
+  let regProxyEnable = true;
+  let regProxyServer = '127.0.0.1:7890';
+  const alivePorts = new Set([7890]);
+  const repairEvents = [];
+
+  const fakeRun = (cmd, args) => {
+    if (cmd === 'reg' && args[0] === 'query') {
+      const valueName = args[3];
+      if (valueName === undefined) return regProxyServer ? `    ProxyServer    REG_SZ    ${regProxyServer}\r\n` : '';
+      if (valueName === 'ProxyEnable') {
+        return `    ProxyEnable    REG_DWORD    ${regProxyEnable ? '0x1' : '0x0'}\r\n`;
+      }
+      if (valueName === 'ProxyServer') {
+        return regProxyServer ? `    ProxyServer    REG_SZ    ${regProxyServer}\r\n` : '';
+      }
+    }
+    if (cmd === 'reg' && args[0] === 'add') {
+      const valueName = args[3];
+      const dataIndex = args.indexOf('/d');
+      const data = dataIndex >= 0 ? args[dataIndex + 1] : '';
+      if (valueName === 'ProxyEnable') regProxyEnable = data === '1';
+      if (valueName === 'ProxyServer') regProxyServer = data;
+      return '';
+    }
+    if (cmd === 'reg' && args[0] === 'delete' && args[3] === 'ProxyServer') {
+      regProxyServer = null;
+      return '';
+    }
+    return '';
+  };
+
+  const gatekeeper = createLocalGatekeeper({
+    stateDir: dir,
+    platform: 'win32',
+    takeoverSystemProxy: true,
+    driftCheckIntervalMs: 0,
+    probeLoopbackPort: async (_host, port) => alivePorts.has(port),
+    onDriftRepair: (event) => repairEvents.push(event),
+    run: fakeRun,
+    spawnImpl: () => ({ unref() {}, once() {}, stdin: { end() {} } }),
+  });
+  t.after(() => gatekeeper.stop());
+
+  const { port } = await gatekeeper.start(0);
+  const expectedHostPort = `127.0.0.1:${port}`;
+  assert.equal(regProxyServer, expectedHostPort);
+
+  // 1. 正常状态：不修复
+  const healthy = await gatekeeper.checkSystemProxyDrift();
+  assert.equal(healthy.repaired, false);
+  assert.equal(healthy.reason, 'healthy');
+
+  // 2. 第三方软件将代理改为存活的 FlClash 端口 7890：不干预
+  regProxyServer = '127.0.0.1:7890';
+  const aliveOther = await gatekeeper.checkSystemProxyDrift();
+  assert.equal(aliveOther.drifted, true);
+  assert.equal(aliveOther.repaired, false);
+  assert.equal(aliveOther.reason, 'target_alive');
+  assert.equal(regProxyServer, '127.0.0.1:7890');
+
+  // 3. 非回环企业代理：不干预
+  regProxyServer = '10.0.0.8:8080';
+  const nonLoopback = await gatekeeper.checkSystemProxyDrift();
+  assert.equal(nonLoopback.repaired, false);
+  assert.equal(nonLoopback.reason, 'non_loopback');
+  assert.equal(regProxyServer, '10.0.0.8:8080');
+
+  // 4. 用户主动关闭系统代理：不干预
+  regProxyEnable = false;
+  regProxyServer = '127.0.0.1:52733';
+  const disabled = await gatekeeper.checkSystemProxyDrift();
+  assert.equal(disabled.repaired, false);
+  assert.equal(disabled.reason, 'proxy_disabled');
+  assert.equal(regProxyEnable, false);
+
+  // 5. 系统代理开启但被改写为无人监听的回环死端口 127.0.0.1:52733：自动修复回门卫端口
+  regProxyEnable = true;
+  regProxyServer = '127.0.0.1:52733';
+  const repaired = await gatekeeper.checkSystemProxyDrift();
+  assert.equal(repaired.drifted, true);
+  assert.equal(repaired.repaired, true);
+  assert.equal(repaired.reason, 'dead_loopback_port');
+  assert.equal(repaired.deadProxy, '127.0.0.1:52733');
+  assert.equal(repaired.repairedTo, expectedHostPort);
+  assert.equal(regProxyServer, expectedHostPort);
+  assert.equal(repairEvents.length, 1);
+  assert.equal(gatekeeper.status().lastDriftRepair?.deadProxy, '127.0.0.1:52733');
+});

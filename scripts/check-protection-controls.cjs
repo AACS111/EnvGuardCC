@@ -22,30 +22,7 @@ for (const extension of ['.ts', '.tsx']) {
 }
 const { ProtectionWorkspace } = require(path.join(root, 'src/components/detector/ProtectionWorkspace.tsx'));
 const { AppUpdateDialog } = require(path.join(root, 'src/components/detector/AppUpdateNotice.tsx'));
-const { HostAuthorizationDialog } = require(path.join(root, 'src/components/detector/HostAuthorizationDialog.tsx'));
 const { ReleaseNotes } = require(path.join(root, 'src/components/detector/ReleaseNotes.tsx'));
-test('防火墙确认界面说明系统范围、持久影响，并提供取消与明确开启按钮', () => {
-  const props = { locale: 'zh', platform: 'win32', mode: 'firewall', error: '', busy: false, onAuthorize() {}, onClose() {} };
-  const html = renderToStaticMarkup(React.createElement(HostAuthorizationDialog, props));
-  assert.match(html, /开启 Windows 防火墙/);
-  assert.match(html, /域网络、专用网络和公用网络/);
-  assert.match(html, /退出 EnvGuardCC 后防火墙仍保持开启/);
-  assert.match(html, /暂不/);
-  assert.match(html, /确认开启并继续/);
-  const busy = renderToStaticMarkup(React.createElement(HostAuthorizationDialog, { ...props, busy: true }));
-  assert.match(busy, /disabled=""/);
-});
-test('前端只在显式确认后发送 confirmed:true，缺省值不能代表同意', async () => {
-  const { controlNetCore } = require(path.join(root, 'src/detection/gateway-check.ts'));
-  const original = globalThis.fetch;
-  const requests = [];
-  globalThis.fetch = async (_url, options) => { requests.push(JSON.parse(options.body)); return { ok: true, json: async () => ({ ok: true }) }; };
-  try {
-    await controlNetCore('enable-firewall');
-    await controlNetCore('enable-firewall', undefined, { confirmed: true });
-    assert.deepEqual(requests, [{ action: 'enable-firewall', confirmed: false }, { action: 'enable-firewall', confirmed: true }]);
-  } finally { globalThis.fetch = original; }
-});
 const { verificationScores } = require(path.join(root, 'src/detection/verification-score.ts'));
 const workspace = (phase, props = {}) => {
   const html = renderToStaticMarkup(React.createElement(ProtectionWorkspace, {
@@ -56,25 +33,6 @@ const workspace = (phase, props = {}) => {
   return html;
 };
 const button = (phase, props = {}) => workspace(phase, props).match(/<button[^>]*class="repair-button workspace-power"[^>]*>[^<]*<\/button>/)[0];
-
-test('网络自动恢复告警始终提供立即复检，忙碌时禁用并保留失败原因', () => {
-  const props = {
-    netCore: { state: 'running', nodes: [], regionLock: { locked: true, type: 'network', autoRecover: true, recheckAttempts: 3 } },
-    onNetCoreUnlockRegion: () => {},
-  };
-  const html = workspace('active', props);
-  assert.match(html, /也可点击.*立即复检/);
-  assert.match(html, /<button[^>]*>立即复检<\/button>/);
-  const notice = html.match(/<div class="workspace-notices" data-tone="error" role="alert">([\s\S]*?)<\/div>/)?.[1];
-  assert.ok(notice);
-  assert.doesNotMatch(notice, /无需手动操作/);
-  const pending = workspace('active', { ...props, netCoreBusy: true });
-  assert.match(pending, /<button[^>]*disabled=""[^>]*aria-busy="true"[^>]*>复检中…<\/button>/);
-  const failed = workspace('active', { ...props, netCoreError: '固定出口探测超时' });
-  assert.match(failed, /固定出口探测超时/);
-  assert.match(failed, /<button[^>]*>立即复检<\/button>/);
-  assert.match(workspace('active', { ...props, locale: 'en' }), /Recheck now/);
-});
 
 test('侧栏提供更新入口与当前版本，未检查时不宣称已是最新或可更新', () => {
   const html = workspace('idle');
@@ -152,25 +110,6 @@ test('启动期间不把旧目标当成时区故障，完成后优先使用已�
   assert.match(workspace('active', { report: { ...report, phase: 'active', enabled: true, systemTimezone: null, systemTimezoneError: 'read failed' } }), /暂时无法读取系统时区/);
 });
 
-test('IPv6 状态放在出口结论内，区分双栈、降级及失败', () => {
-  const report = { phase: 'active', enabled: true, issues: [], history: [] };
-  const render = ipv6 => workspace('active', { report, netCore: { state: 'running', tunEnabled: true, ipv6 } });
-  const unknown = render({ supported: null, system: 'unknown', protected: false, reason: 'TLS failed' });
-  assert.match(unknown, /IPv6.*未确认/);
-  assert.doesNotMatch(unknown, /已关闭系统 IPv6/);
-  assert.equal((unknown.match(/class="workspace-alert"/g) ?? []).length, 0);
-  const conclusion = unknown.match(/class="netcore-conclusion__body">([\s\S]*?)class="netcore-conclusion__state"/);
-  assert.ok(conclusion, '出口结论卡片必须存在');
-  assert.match(conclusion[1], /class="netcore-ipv6" data-tone="danger" role="alert"/);
-  assert.match(conclusion[1], /IPv6.*未确认/);
-  const disabled = render({ supported: false, system: 'disabled', protected: false });
-  assert.match(disabled, /class="netcore-ipv6" data-tone="muted"/);
-  assert.match(disabled, /已关闭系统 IPv6/);
-  const protectedHtml = render({ supported: true, system: 'unchanged', protected: true });
-  assert.match(protectedHtml, /class="netcore-ipv6" data-tone="muted"/);
-  assert.match(protectedHtml, /IPv6.*保护隧道/);
-});
-
 test('关闭请求期间保持加载并允许用户重试', () => {
   for (const phase of ['active', 'idle']) {
     const html = button(phase, { powerAction: 'stop' });
@@ -203,14 +142,11 @@ test('启停和检测分阶段显示，保护按钮始终保留操作入口', ()
   }
 });
 
-test('后台检测不改变检测按钮文案，不禁用保护和网络模式；主动检测仅锁本按钮', () => {
+test('后台检测不改变检测按钮文案，不禁用保护；主动检测仅锁本按钮', () => {
   const report = { phase: 'active', enabled: true, testing: true, issues: [], history: [] };
   for (const checking of [false, true]) {
     const html = workspace('active', { report, checking, busy: false });
     assert.doesNotMatch(button('active', { report, checking, busy: false }), /disabled=""/);
-    const modes = html.match(/<button[^>]*class="netcore-mode"[^>]*>/g) ?? [];
-    assert.equal(modes.length, 3);
-    for (const mode of modes) assert.doesNotMatch(mode, /disabled=""/);
     if (checking) assert.match(html, /disabled="" aria-busy="true"[^>]*>检测中…<\/button>/);
     else { assert.match(html, />检测<\/button>/); assert.doesNotMatch(html, /检测中…/); }
   }
@@ -222,7 +158,7 @@ test('下降提醒使用固定文案，持续低分不因百分比变化反复�
   assert.match(workspace('active', { report }), /下降至少40%/);
 });
 
-test('节点变化后仍显示关闭保护，先关闭再启动以重新适配', () => {
+test('出口变化后仍显示关闭保护，先关闭再启动以重新适配', () => {
   const report = { phase: 'restart_required', enabled: true, issues: [], history: [], testState: 'stale' };
   assert.match(button('restart_required', { report }), />关闭环境防护<\/button>/);
   assert.doesNotMatch(button('restart_required', { report }), /disabled=""/);
@@ -501,11 +437,29 @@ test('恢复过程中再次上线，旧响应不能吞掉新网络的恢复请�
 });
 
 
-test('工作台不显示连接、代理选择或时区服务管理面板', () => {
-  const html = workspace('active');
-  assert.doesNotMatch(html, /连接设置|连接方式|保存连接方式|指定 HTTP|系统时区授权|安装并授权|卸载时区服务/);
+test('本地出口配置位于设置，工作台移除独立网络标签', () => {
+  assert.doesNotMatch(workspace('active'), /id="tab-network"|id="external-proxy-address"/);
+  const { WorkspaceSettingsDialog } = require(path.join(root, 'src/components/detector/WorkspaceSettingsDialog.tsx'));
+  const html = renderToStaticMarkup(React.createElement(WorkspaceSettingsDialog, { locale: 'zh', connected: true, busy: false }));
+  assert.match(html, /网络出口/);
+  assert.match(html, /扫描本机端口/);
+  assert.match(html, /id="external-proxy-address"/);
+  assert.match(html, /检测出口/);
+  assert.doesNotMatch(html, /启用 TUN|自建节点推荐/);
 });
 
+test('概览显示当前出口端口，系统路由时不显示端口', () => {
+  const shown = workspace('active', { proxyAddress: 'socks5://[::1]:10809' });
+  assert.match(shown, /出口端口[^<]*<\/[^>]+>\s*<[^>]+>10809</);
+  assert.doesNotMatch(workspace('active', { proxyAddress: null }), /出口端口/);
+});
+
+test('设置在出口表单旁显示连接状态，而非只禁用控件', () => {
+  const { WorkspaceSettingsDialog } = require(path.join(root, 'src/components/detector/WorkspaceSettingsDialog.tsx'));
+  const settings = connected => renderToStaticMarkup(React.createElement(WorkspaceSettingsDialog, { locale: 'zh', connected, busy: false }));
+  assert.match(settings(true), /class="workspace-proxy-status"[^>]*role="status"[^>]*>[\s\S]*?正在读取出口状态/);
+  assert.match(settings(false), /class="workspace-proxy-status"[^>]*data-tone="error"[^>]*>[\s\S]*?本机服务未连接/);
+});
 
 test('桌面行为开关集中在设置弹窗，网页模式不冒充可修改系统登录项', () => {
   assert.doesNotMatch(workspace('active'), /开机自启动|启动后自动开启保护|workspace-preferences/);
@@ -518,31 +472,6 @@ test('桌面行为开关集中在设置弹窗，网页模式不冒充可修改�
   }
 });
 
-test('网络配置集中到设置，保护占用隧道时仍禁止单独切换接管', () => {
-  const {NetCoreSettings} = require(path.join(root, 'src/components/detector/NetCoreSettings.tsx'));
-  const props = { locale: 'zh', busy: false, tunnelLocked: true, report: { enabled: true, state: 'running', nodes: ['node'], tunEnabled: true, elevation: { platform: 'darwin', elevated: true } }, onTunnelChange: () => {}, onStrictChange: () => {}, onManageSources: () => {}, onAddSource: () => {}, onOpenNetworkConfig: () => {}, onStart: () => {}, onStop: () => {}, onRestart: () => {} };
-  const html = renderToStaticMarkup(React.createElement(NetCoreSettings, props));
-  assert.match(html, /管理配置/); assert.match(html, /内网直连/);
-  const tunnel = html.match(/<button[^>]*role="switch"[^>]*>关闭接管<\/button>/)?.[0];
-  assert.ok(tunnel); assert.match(tunnel, /disabled/);
-  assert.match(html, /环境防护正在使用隧道/);
-  assert.doesNotMatch(workspace('active'), />管理配置<|诊断与高级操作|aria-label="自动检测间隔"/);
-  assert.match(workspace('active'), />选择浏览器</);
-});
-
-test('已开启的严格模式在平台或节点不可用时仍可从设置恢复联网', () => {
-  const {NetCoreSettings} = require(path.join(root, 'src/components/detector/NetCoreSettings.tsx'));
-  const props = { locale: 'zh', busy: false, tunnelLocked: false, report: { state: 'unavailable', nodes: [], strictMode: true, guard: { armed: true, phase: 'blocked' }, elevation: { platform: 'win32', elevated: false } }, onStrictChange: () => {} };
-  const html = renderToStaticMarkup(React.createElement(NetCoreSettings, props));
-  const recovery = html.match(/<button[^>]*role="switch"[^>]*>关闭严格模式并恢复联网<\/button>/)?.[0];
-  assert.ok(recovery); assert.doesNotMatch(recovery, /disabled/);
-  assert.match(html, /退出应用或异常崩溃后仍保留阻断/);
-  assert.match(html, /使用效果/);
-  assert.doesNotMatch(html, /出差时让 EGCC|Keep EGCC running/);
-  const busy = renderToStaticMarkup(React.createElement(NetCoreSettings, { ...props, busy: true }));
-  assert.match(busy.match(/<button[^>]*role="switch"[^>]*>关闭严格模式并恢复联网<\/button>/)?.[0] ?? '', /disabled/);
-});
-
 test('应用启动自动开启保护后立即补一轮检测，首屏不会停在尚未检测', () => {
   const source = fs.readFileSync(path.join(root, 'scripts/local-repair.mjs'), 'utf8');
   const startup = source.slice(source.indexOf("if (body.action === 'startup')"), source.indexOf("if (body.action === 'test')"));
@@ -550,41 +479,28 @@ test('应用启动自动开启保护后立即补一轮检测，首屏不会停�
   assert.match(startup, /protection\.retest\(\)/, '自动启动没有页面参与，必须补一轮检测才能产生得分');
 });
 
-test('传输记录卡片与详情固定说明本机存储，支持空状态与真实元数据', () => {
-  const { TransferLogCard, TransferRecordDetails, TransferLogDialog } = require(path.join(root, 'src/components/detector/TransferLog.tsx'));
-  const record = {id:'conn-a',host:'api.anthropic.com',ip:'203.0.113.4',port:443,chains:['Seoul','CLAUDE-PIN'],rule:'DomainSuffix',rulePayload:'anthropic.com',upload:123,download:4567,startedAt:'2026-11-08T00:00:00Z',endedAt:'2026-11-08T00:00:05Z',isClaude:true,route:'proxied',viaExit:true};
-  const data = {ok:true,available:true,storageError:false,retentionHours:48,stats:{active:0,ended:1,total:1},items:[record],recent:[record],total:1,offset:0,limit:50};
-  const render = (Component, props) => renderToStaticMarkup(React.createElement(Component, {locale:'zh',...props}));
-  const card = render(TransferLogCard,{data,onOpen:()=>{}});
-  assert.match(card,/传输记录/); assert.match(card,/数据只存放在本机，不会上传/);
-  assert.match(card,/活动 0 条 · 48 小时 1 条/); assert.match(card,/最近 3 条/);
-  assert.match(card,/api\.anthropic\.com/); assert.match(card,/已结束/);
-  const empty = render(TransferLogCard,{data:null,onOpen:()=>{}});
-  assert.match(empty,/暂无传输记录/); assert.doesNotMatch(empty,/role="alert"/);
-  const details = render(TransferRecordDetails,{record});
-  for (const field of ['数据只存放在本机，不会上传','连接详情','123 B','4567 B','是否 Claude','是否走出口','已走代理出口','命中规则','开始时间','结束时间']) assert.ok(details.includes(field),field);
-  assert.doesNotMatch(details,/processPath|authorization|token=/);
-  const dialog = render(TransferLogDialog,{data,selected:record,host:'',claude:false,viaExit:'all',offset:0,clearing:false,error:'',onHost:()=>{},onClaude:()=>{},onExit:()=>{},onPage:()=>{},onSelect:()=>{},onClear:()=>{},onClose:()=>{}});
-  assert.match(dialog,/仅 Claude/); assert.match(dialog,/清空记录/); assert.match(dialog,/上一页/);
-  assert.equal((dialog.match(/数据只存放在本机，不会上传/g)??[]).length,2);
-  for (const [route,heading] of [['proxied','代理出口连接'],['direct','直连连接'],['blocked','已拦截连接']]) {
-    const collection = render(TransferLogDialog,{data,selected:null,host:'',claude:false,route,recordState:route==='blocked'?'all':'active',offset:0,clearing:false,error:'',onHost:()=>{},onClaude:()=>{},onPage:()=>{},onSelect:()=>{},onClear:()=>{},onClose:()=>{}});
-    assert.match(collection,new RegExp('>'+heading+'</h2>'));
-    assert.match(collection,/连接路径/); assert.match(collection,/连接状态/);
-  }
-  const en = render(TransferLogCard,{locale:'en',data,onOpen:()=>{}});
-  assert.match(en,/Transfer log/); assert.match(en,/never uploaded/);
-});
+test('概览顶部环境防护状态图在开启与关闭保护时展示明显不同的视觉状态', () => {
+  const offHtml = workspace('idle', { proxyAddress: 'http://127.0.0.1:7890' });
+  assert.match(offHtml, /workspace-flow workspace-flow--guard workspace-flow--globe"[^>]*data-active="false"/);
+  assert.match(offHtml, /class="gflow-canvas"/);
+  assert.match(offHtml, /class="gflow-clock-time"/);
+  assert.match(offHtml, /Claude 直连已阻断/);
+  assert.match(offHtml, /保持本机原始时区/);
 
-test('请求详情、筛选和导出提供真实元数据与覆盖边界，设置包含仅 Claude/全部', () => {
-  const { TransferRecordDetails, TransferLogDialog } = require(path.join(root, 'src/components/detector/TransferLog.tsx'));
-  const { ConnectionLogSettings } = require(path.join(root, 'src/components/detector/ConnectionLogSettings.tsx'));
-  const record = { id:'request-a',kind:'request',host:'api.anthropic.com',ip:null,port:443,chains:[],rule:'',rulePayload:'',upload:123,download:456,startedAt:'2026-11-08T00:00:00Z',endedAt:'2026-11-08T00:00:01Z',isClaude:true,route:'unknown',viaExit:null,method:'POST',endpoint:'/v1/messages',status:201,elapsedMs:1000,error:null };
-  const details = renderToStaticMarkup(React.createElement(TransferRecordDetails, { record,locale:'zh' }));
-  for (const content of ['POST','/v1/messages','201','1000 ms','HTTP 网关','其他 HTTPS 仅有连接记录','未知']) assert.ok(details.includes(content),content);
-  const data = {available:false,stats:{active:0,ended:1,total:1},total:1,offset:0,limit:50,items:[record],recent:[record]};
-  const dialog = renderToStaticMarkup(React.createElement(TransferLogDialog, { locale:'zh',data,selected:record,host:'',claude:false,route:'all',offset:0,clearing:false,error:'',kind:'request',onHost:()=>{},onClaude:()=>{},onRoute:()=>{},onPage:()=>{},onSelect:()=>{},onClear:()=>{},onClose:()=>{} }));
-  for (const content of ['导出 JSON','导出 CSV','连接状态','活动连接','共 1 条','加密 HTTPS 仅有连接记录','当前未采样，已有记录仍可查看。']) assert.ok(dialog.includes(content),content);
-  const settings = renderToStaticMarkup(React.createElement(ConnectionLogSettings,{locale:'zh'}));
-  assert.match(settings,/仅 Claude/); assert.match(settings,/>全部</); assert.match(settings,/数据只存放在本机，不会上传/);
+  const onHtml = workspace('active', {
+    proxyAddress: 'http://127.0.0.1:7890',
+    geo: { ip: '192.204.46.177', countryName: '美国', city: 'Los Angeles', timezone: 'America/Los_Angeles' },
+    report: {
+      phase: 'active',
+      enabled: true,
+      issues: [],
+      history: [],
+      systemTimezone: 'Pacific Standard Time',
+      target: { ip: '192.204.46.177', countryName: '美国', city: 'Los Angeles', timezone: 'America/Los_Angeles', language: 'en-US' },
+    },
+  });
+  assert.match(onHtml, /workspace-flow workspace-flow--guard workspace-flow--globe"[^>]*data-active="true"/);
+  assert.match(onHtml, /Los Angeles · 已与出口同步/);
+  assert.match(onHtml, /受保护通道已就绪/);
+  assert.match(onHtml, /环境防护链路已激活/);
 });

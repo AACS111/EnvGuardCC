@@ -11,10 +11,18 @@ import { detectInstalledBrowsers, loadBrowserPreference, pickBrowser, saveBrowse
 import { readSystemTimezone, readAutomaticTimezone, setSystemTimezone, validIanaTimezone, sameTimezone, timezoneSupported } from "./system-timezone.mjs";
 import { resetTimezoneServiceAuthorization } from "./timezone-service.mjs";
 import { findBrowser, findDesktop } from "./application-paths.mjs";
-import { proxyStatus } from "./gateway-proxy.mjs";
+import { proxyStatus, selectedProxy } from './gateway-proxy.mjs';
+import { proxyAddress, saveProxySettings } from './proxy-settings.mjs';
+import { scanLocalProxies } from './local-proxy-discovery.mjs';
+import { collectNetworkDiagnostics } from './gateway-diagnostics.mjs';
+import { readExitHistory, recordExit } from './exit-history.mjs';
+import { createClaudeProxySettings } from './claude-proxy-settings.mjs';
 import { DesktopLauncher } from "./desktop-launcher.mjs";
 import { HELPER_PROTOCOL, assertCurrentHelper, shutdownHelper } from "./helper-connection.mjs";
 import { createTimezoneStatusReader } from "./timezone-status.mjs";
+import { createLocalGuard } from "./local-guard.mjs";
+import { createLocalGatekeeper } from "./local-gatekeeper.mjs";
+import { GUARD_SITE_PRESETS, readGuardSitesSync, saveGuardSites } from "./guard-sites.mjs";
 
 const port = 3001;
 const localOrigin = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
@@ -42,16 +50,27 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const stateDir = process.env.CHECKCC_STATE_DIR || path.join(root, "node_modules", ".check-cc-local");
 const backupFile = path.join(stateDir, "timezone-backup.json");
 const profileFile = path.join(stateDir, "region-profile.json");
-const desktopLauncher = new DesktopLauncher({ stateDir });
+const selectProxy = () => selectedProxy({ stateDir });
+const legacyClaudeProxy = createClaudeProxySettings({ stateDir });
+const desktopLauncher = new DesktopLauncher({ stateDir, resolveProxy: selectProxy });
 let changing = false;
 let protectionChanging = 0;
 let closing = false;
 let closePending = null;
 let initializing = true;
-let networkRuntime = null;
+let exitSample = null;
+const sampleExit = async () => {
+  const proxy = selectProxy();
+  const upstream = new URL(process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com");
+  const { exit, checkedAt } = await collectNetworkDiagnostics(upstream, { signalId: "country", proxy });
+  if ((selectProxy()?.url.href ?? null) !== (proxy?.url.href ?? null)) throw new Error("采样期间代理已切换，请重新检测。");
+  if (!exit.primary) throw new Error("未能通过当前网络取得出口信息，请检查连接后重试。");
+  exitSample = { value: { ...exit, checkedAt }, address: proxy ? proxyAddress(proxy.url) : null };
+  return exit;
+};
 // 受管浏览器按偏好挑选：列表里被排除的浏览器不会被拉起。
 const browserChoice = async () => pickBrowser(await detectInstalledBrowsers(), await loadBrowserPreference(stateDir));
-const environmentRuntime = new EnvironmentRuntime({ stateDir, ...(process.platform === 'win32' ? { protectedWebProxy: () => networkRuntime?.localProxy } : {}), browserPathProvider: async () => {
+const environmentRuntime = new EnvironmentRuntime({ stateDir, browserPathProvider: async () => {
   const choice = await browserChoice();
   if (!choice?.path) throw new Error("没有可接入的浏览器：请至少在列表里保留一个 Chromium 内核浏览器（Chrome / Edge / Brave / Vivaldi / Chromium）。");
   return { id: choice.id, path: choice.path };
@@ -80,7 +99,13 @@ async function capabilities() {
     desktopReason: process.platform === 'darwin' ? '当前 macOS Claude 不支持已验证的独立资料及调试接入；仅可普通打开，不声明已受保护。' : '',
   };
 }
-const protection = createProtectionService({ stateDir, runtime: environmentRuntime, browserCloak, currentZone, setZone, restoreTimezone: process.platform === "darwin" ? restoreSavedTimezone : undefined, canTest: () => !changing && !protectionChanging && !closing, network: () => networkRuntime });
+const localGatekeeper = createLocalGatekeeper({
+  stateDir,
+  resolveUpstream: selectProxy,
+  takeoverSystemProxy: false,
+});
+const localGuard = createLocalGuard({ stateDir, gatekeeper: localGatekeeper });
+const protection = createProtectionService({ stateDir, runtime: environmentRuntime, browserCloak, currentZone, setZone, restoreTimezone: process.platform === "darwin" ? restoreSavedTimezone : undefined, canTest: () => !changing && !protectionChanging && !closing, detectExit: sampleExit, localGuard });
 async function readBackup() {
   try {
     const value = JSON.parse(await readFile(backupFile, "utf8"));
@@ -162,16 +187,19 @@ function resetLifecycleForReuse() {
   desktopLauncher.error = null;
 }
 
-async function closeRuntime({ reusable = false, kernelWillStop = false } = {}) {
+async function closeRuntime({ reusable = false } = {}) {
   if (closePending) return closePending;
   closing = true;
+  protection.cancelActiveWork();
   const pending = (async () => {
     while (changing || protectionChanging) await new Promise(resolve => setTimeout(resolve, 100));
     const issues = [];
     const attempt = async operation => { try { return await operation(); } catch (error) { issues.push(error.message); } };
     await attempt(() => browserCloak.close());
     await attempt(() => desktopLauncher.close());
-    const protectionReport = await attempt(() => protection.stop({ shutdown: true, kernelWillStop }));
+    const protectionReport = await attempt(() => protection.stop({ shutdown: true }));
+    await attempt(() => localGuard.shutdown());
+    await attempt(() => legacyClaudeProxy.restore());
     if (protectionReport?.phase === "restore_failed") issues.push(...protectionReport.issues);
     const runtimeReport = await attempt(() => environmentRuntime.close());
     for (const result of runtimeReport?.results ?? []) if (result.state !== "restored") issues.push(result.detail);
@@ -244,16 +272,10 @@ async function handleRequest(req, res) {
       if (body.action === "observe") return send(200, protection.observe(body));
       if (body.action === "monitor") return send(200, await protection.monitor(body.enabled, body.intervalMs));
       if (body.action === 'startup') {
-        if (process.platform === 'win32') {
-          const blocked = await protection.ensureUnprotectedBlock({ ensureHost: true });
-          if (!body.enabled && !blocked.enabled && !blocked.desiredEnabled) return send(200, blocked);
-          if (body.enabled && blocked.unprotectedBlock?.error) throw new Error(blocked.unprotectedBlock.error);
-        }
         const current = protection.report();
         if (!body.enabled) {
           if (current.enabled || current.desiredEnabled) return send(200, await protection.stop(origin));
-          // 保护未开启时也要先建立 Claude 阻断；失败原因随报告返回，由界面如实展示。
-          return send(200, await protection.ensureUnprotectedBlock());
+          return send(200, current);
         }
         // 退出保护时系统时区会被恢复；启动时只读取“已开启”状态而不重新 apply，会让时区/浏览器配置与出口失配。
         if (current.enabled) return send(200, await protection.resume(origin, { background: true }));
@@ -316,15 +338,70 @@ async function handleRequest(req, res) {
     } catch (error) { return send(400, { error: error.message }); }
   }
   if (req.method === "GET" && req.url === "/session") {
-    try { return send(200, { token: secret, helperProtocol: HELPER_PROTOCOL, shutdown: 1, desktopLauncher: 1, environmentScripts: 1, browserCloak: 1, platform: process.platform, capabilities: await capabilities(), timezone: timezoneSupported(process.platform) ? await currentZone() : "", canRestore: Boolean(await readBackup()), profile: await readProfile() }); }
+    try { return send(200, { token: secret, helperProtocol: HELPER_PROTOCOL, shutdown: 1, desktopLauncher: 1, environmentScripts: 1, browserCloak: 1, externalProxy: 1, platform: process.platform, capabilities: await capabilities(), timezone: timezoneSupported(process.platform) ? await currentZone() : "", canRestore: Boolean(await readBackup()), profile: await readProfile() }); }
     catch (error) {
       console.error("[repair] Session initialization failed:", error.message, error.cause?.code ?? error.code ?? "");
       return send(500, { error: "本机助手初始化失败：" + error.message });
     }
   }
+  if (req.url === '/guard-sites') {
+    const payload = () => ({
+      ...readGuardSitesSync(stateDir),
+      availablePresets: GUARD_SITE_PRESETS.map(({ id, locked, name, description, suffixes }) => ({ id, locked, name, description, suffixes })),
+    });
+    if (req.method === 'GET') return send(200, payload());
+    if (req.method !== 'POST') return send(405, { error: '仅支持 GET/POST。' });
+    if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
+    if (!req.headers['content-type']?.startsWith('application/json')) return send(415, { error: '必须使用 JSON。' });
+    if (changing || protectionChanging) return send(409, { error: '配置正在执行，请稍后重试。' });
+    changing = true;
+    try {
+      const body = await parseBody(req);
+      await saveGuardSites(stateDir, body);
+      browserCloak.invalidate();
+      if (protection.report().enabled) {
+        await browserCloak.sync(origin, { launch: false, force: true }).catch(() => {});
+      }
+      return send(200, payload());
+    } catch (error) { return send(400, { error: error.message }); }
+    finally { changing = false; }
+  }
+  if (req.url === '/local-guard') {
+    if (req.method === 'GET') {
+      try { return send(200, await localGuard.inspect()); }
+      catch (error) { return send(500, { error: error.message }); }
+    }
+    return send(405, { error: '本地防误连默认强制开启，不支持手动关闭。' });
+  }
   if (req.url === '/proxy') {
-    if (req.method !== 'GET') return send(405, { error: '网络连接由系统自动管理。' });
-    try { return send(200, proxyStatus()); } catch (error) { return send(500, { error: error.message }); }
+    const report = async () => {
+      const current = proxyStatus({ stateDir });
+      const exit = current.state !== 'unavailable' && exitSample?.address === current.address ? exitSample.value : null;
+      return { ...current, exit, history: await readExitHistory(stateDir) };
+    };
+    if (req.method === 'GET') return send(200, await report());
+    if (req.method !== 'POST') return send(405, { error: '仅支持 GET/POST。' });
+    if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
+    if (!req.headers['content-type']?.startsWith('application/json')) return send(415, { error: '必须使用 JSON。' });
+    try {
+      const body = await parseBody(req);
+      if (body.action === 'scan') return send(200, { candidates: await scanLocalProxies() });
+      if (body.action === 'probe') {
+        const exit = await sampleExit();
+        if (exit.consistentCountry !== false) await recordExit(stateDir, exit.primary.ip, { countryCode: exit.primary.countryCode }).catch(() => {});
+        return send(200, await report());
+      }
+      if (body.action !== 'save') return send(400, { error: '未知代理操作。' });
+      if (changing || protectionChanging) return send(409, { error: '配置正在执行，请稍后重试。' });
+      changing = true;
+      try {
+        await saveProxySettings(stateDir, body.settings);
+        exitSample = null;
+        browserCloak.invalidate();
+        if (protection.report().enabled) await protection.resume(origin, { background: true });
+        return send(200, await report());
+      } finally { changing = false; }
+    } catch (error) { return send(400, { error: error.message }); }
   }
   if (req.method === "POST" && ["/environment", "/environment/restore", "/browser-cloak"].includes(req.url)) {
     if (!authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效，请重新打开详情。" });
@@ -343,7 +420,14 @@ async function handleRequest(req, res) {
     changing = true;
     try {
       const body = await parseBody(req);
-      if (req.url === "/browser-cloak") { const report = await browserCloak.sync(origin, { launch: body.launch === true, force: body.force === true }); protection.refreshBrowser(report); return send(200, report); }
+      if (req.url === "/browser-cloak") {
+        if (body.launch === true && !protection.report().enabled && localGuard.isEnabled()) {
+          return send(409, { error: "已开启本地防误连：请先启动环境防护后再打开受管浏览器。" });
+        }
+        const report = await browserCloak.sync(origin, { launch: body.launch === true, force: body.force === true });
+        protection.refreshBrowser(report);
+        return send(200, report);
+      }
       browserCloak.detach();
       const targets = protection.report().enabled ? ([...environmentRuntime.clients.keys()].length ? [...environmentRuntime.clients.keys()] : ["web"]) : undefined;
       return send(200, req.url.endsWith("/restore") ? await environmentRuntime.restore() : await environmentRuntime.apply(body.policy, origin, targets));
@@ -417,9 +501,8 @@ const server = http.createServer((req, res) => {
 server.requestTimeout = 120000;
 server.headersTimeout = 10000;
 server.on("error", (error) => { if (error.code !== "EADDRINUSE") console.error(`[repair] ${error.code}: ${error.message}`); });
-export async function startRepairHelper(listenPort = port, { netCore = null, readTimezone = readSystemTimezone, autoStartProtection = false } = {}) {
+export async function startRepairHelper(listenPort = port, { readTimezone = readSystemTimezone } = {}) {
   timezoneReader = readTimezone;
-  networkRuntime = netCore;
   try {
     // Never silently abandon an active routing configuration from an older version.
     try {
@@ -428,9 +511,11 @@ export async function startRepairHelper(listenPort = port, { netCore = null, rea
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
     await new Promise((resolve, reject) => { server.once("error", reject); server.listen(listenPort, "127.0.0.1", resolve); });
     await protection.recover();
-    // 启动即会开启保护时先不写 hosts：隧道验证通过后本来也要清除，
-    // 提前写阻断只会让浏览器在启动几秒内报 ERR_ADDRESS_INVALID。
-    if (process.platform === 'win32' && netCore && autoStartProtection !== true) await protection.ensureUnprotectedBlock();
+    await localGatekeeper.start();
+    if (protection.report().enabled) {
+      await localGatekeeper.setBlocked(false).catch(() => {});
+    }
+    await legacyClaudeProxy.restore();
     await desktopLauncher.localeProfile.restore();
     initializing = false;
     return { server, url: `http://127.0.0.1:${server.address().port}`, closeRuntime };
@@ -444,7 +529,7 @@ export async function startRepairHelper(listenPort = port, { netCore = null, rea
     if (!response.ok || !/^[a-f0-9]{64}$/.test(session.token)) throw new Error("本机助手端口被其他服务占用。");
     if (session.environmentScripts !== 1 || session.browserCloak !== 1) throw new Error("3001 端口上的本机助手为旧版本，请退出旧 repair:helper 后重启 npm run dev。");
     assertCurrentHelper(session);
-    if (netCore) throw new Error("已有独立本机助手无法接管本次网络内核。请退出旧的 repair:helper，再启动 EGCC，避免网络与保护会话由不同进程控制。");
+    if (session.externalProxy !== 1) throw new Error("端口上的本机助手版本过旧，请退出后重试。");
     const url = `http://127.0.0.1:${listenPort}`;
     // The listener belongs to the existing helper process; restore its runtime only.
     return { server: null, url, closeRuntime: () => shutdownHelper(url, "http://localhost:3000", session, false) };

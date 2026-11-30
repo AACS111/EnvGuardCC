@@ -15,7 +15,6 @@ type Bridge = {
   updateSettings: (patch: Partial<Pick<Settings, 'openAtLogin' | 'autoStartProtection'>>) => Promise<Settings>;
   previewResetClaude?: () => Promise<ResetPreviewResponse>;
   resetClaude: (options?: { confirmed: true; scope: ResetScope; previewToken?: string }) => Promise<ResetExecutionResult>;
-  exportNodeSetupScript?: () => Promise<{ saved: boolean }>;
 };
 declare global { interface Window { envGuardDesktop?: Bridge } }
 

@@ -1,0 +1,272 @@
+// 会话级提权本地防误连工作进程（Windows）：
+// 通过一次 UAC 启动后常驻本机回环随机端口，仅接受经 256-bit 随机令牌认证的固定操作
+// （写入受管 hosts 与更新 EnvGuardCC-LocalGuard-* 防火墙规则），避免每次启停保护重复弹窗；
+// 同时监听父进程存活，父进程异常退出时自动清理 hosts 区块与防火墙规则并退出。
+
+import http from 'node:http';
+import { execFile } from 'node:child_process';
+import { timingSafeEqual } from 'node:crypto';
+import { readFile, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { windowsSystemExecutable } from './windows-timezone.mjs';
+import { FIREWALL_RULE_PREFIX, LEGACY_FIREWALL_GROUP, stripHostsBlock, hasHostsBlock } from './local-guard.mjs';
+
+const execFileAsync = promisify(execFile);
+const MAX_BODY_BYTES = 512 * 1024;
+const PARENT_POLL_MS = 2000;
+
+function psSingleQuote(value) {
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+export function buildFirewallOnlyScript({ action, programs = [] }) {
+  const lines = [
+    '$ErrorActionPreference = "Stop"',
+    'Get-NetFirewallRule -DisplayName "EnvGuardCC-LocalGuard-*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue',
+    `Get-NetFirewallRule -Group '${LEGACY_FIREWALL_GROUP}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule`,
+  ];
+  if (action === 'engage') {
+    programs.forEach((program, index) => {
+      if (typeof program !== 'string' || !program || /[\r\n\0]/.test(program)) return;
+      const name = `${FIREWALL_RULE_PREFIX}Claude-${index + 1}`;
+      lines.push(
+        `New-NetFirewallRule -DisplayName ${psSingleQuote(name)} -Direction Outbound -Action Block -Program ${psSingleQuote(program)} -Profile Any -Description "EnvGuardCC Local Guard: block Claude outbound while protection is off" | Out-Null`
+      );
+    });
+  }
+  lines.push('ipconfig /flushdns | Out-Null');
+  return lines.join('\r\n') + '\r\n';
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM 表示进程存在但无权发信号（仍然存活）
+    return error?.code === 'EPERM';
+  }
+}
+
+function tokenMatches(actual, expected) {
+  if (typeof actual !== 'string' || typeof expected !== 'string') return false;
+  const a = Buffer.from(actual);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+async function readJsonBody(req) {
+  let raw = '';
+  for await (const chunk of req) {
+    raw += chunk;
+    if (Buffer.byteLength(raw) > MAX_BODY_BYTES) {
+      throw new Error('请求内容过大。');
+    }
+  }
+  return raw ? JSON.parse(raw) : {};
+}
+
+export function createGuardWorkerServer({
+  token,
+  hostsPath,
+  parentPid = null,
+  readText = (file) => readFile(file, 'utf8'),
+  writeText = (file, content) => writeFile(file, content, 'utf8'),
+  runFirewall = async ({ action, programs }) => {
+    const psExe = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
+    const script = buildFirewallOnlyScript({ action, programs });
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    await execFileAsync(psExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+      windowsHide: true,
+      timeout: 30000,
+    });
+  },
+  isParentAlive = isProcessAlive,
+  pollIntervalMs = PARENT_POLL_MS,
+  onShutdown = null,
+} = {}) {
+  if (!token || !/^[a-f0-9]{64}$/.test(token)) {
+    throw new Error('无效的工作进程令牌。');
+  }
+  if (!hostsPath || typeof hostsPath !== 'string') {
+    throw new Error('缺少 hosts 路径。');
+  }
+
+  let busy = Promise.resolve();
+  let closing = false;
+  let parentTimer = null;
+
+  const serialize = (task) => {
+    const next = busy.then(task, task);
+    busy = next.catch(() => {});
+    return next;
+  };
+
+  async function applyOperation({ action, hostsContent, programs = [] }) {
+    if (action !== 'engage' && action !== 'release') {
+      throw new Error('不支持的防误连操作。');
+    }
+    if (typeof hostsContent !== 'string' || Buffer.byteLength(hostsContent) > MAX_BODY_BYTES) {
+      throw new Error('hosts 内容无效或超出大小限制。');
+    }
+    const safePrograms = Array.isArray(programs)
+      ? programs.filter((item) => typeof item === 'string' && item.length > 0 && item.length < 512 && !/[\r\n\0]/.test(item))
+      : [];
+    await writeText(hostsPath, hostsContent);
+    await runFirewall({ action, programs: action === 'engage' ? safePrograms : [] });
+  }
+
+  async function releaseAllSafe() {
+    try {
+      let existing = '';
+      try {
+        existing = await readText(hostsPath);
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
+      if (hasHostsBlock(existing)) {
+        await writeText(hostsPath, stripHostsBlock(existing));
+      }
+    } catch {
+      // 尽量清理，不阻塞防火墙清理
+    }
+    try {
+      await runFirewall({ action: 'release', programs: [] });
+    } catch {
+      // 忽略清理异常
+    }
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const send = (status, data) => {
+      if (res.destroyed || res.writableEnded) return;
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(data));
+    };
+
+    if (req.socket.remoteAddress !== '127.0.0.1') {
+      return send(403, { error: '仅允许本机回环访问。' });
+    }
+    if (!tokenMatches(req.headers['x-envguard-worker-token'], token)) {
+      return send(403, { error: '认证失败。' });
+    }
+
+    if (req.method === 'GET' && req.url === '/health') {
+      return send(200, { ok: true, pid: process.pid });
+    }
+
+    if (req.method === 'POST' && req.url === '/apply') {
+      if (closing) return send(503, { error: '工作进程正在关闭。' });
+      try {
+        const body = await readJsonBody(req);
+        await serialize(() => applyOperation(body));
+        return send(200, { ok: true });
+      } catch (error) {
+        return send(400, { error: error?.message || '执行防误连操作失败。' });
+      }
+    }
+
+    if (req.method === 'POST' && req.url === '/shutdown') {
+      closing = true;
+      try {
+        const body = await readJsonBody(req).catch(() => ({}));
+        if (body.release === true) {
+          await serialize(() => releaseAllSafe());
+        }
+        send(200, { ok: true });
+      } finally {
+        stopParentWatch();
+        setImmediate(() => {
+          server.closeAllConnections?.();
+          server.close(() => {
+            onShutdown?.();
+          });
+        });
+      }
+      return;
+    }
+
+    return send(404, { error: '未知接口。' });
+  });
+
+  function stopParentWatch() {
+    if (parentTimer) {
+      clearInterval(parentTimer);
+      parentTimer = null;
+    }
+  }
+
+  function startParentWatch() {
+    if (!Number.isInteger(parentPid) || parentPid <= 0 || parentTimer) return;
+    parentTimer = setInterval(() => {
+      if (closing) return;
+      if (!isParentAlive(parentPid)) {
+        closing = true;
+        stopParentWatch();
+        void serialize(() => releaseAllSafe()).finally(() => {
+          server.closeAllConnections?.();
+          server.close(() => {
+            onShutdown?.();
+          });
+        });
+      }
+    }, pollIntervalMs);
+    parentTimer.unref?.();
+  }
+
+  return {
+    server,
+    async listen(port = 0) {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, '127.0.0.1', resolve);
+      });
+      startParentWatch();
+      return { port: server.address().port };
+    },
+    async close() {
+      closing = true;
+      stopParentWatch();
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+async function runCli() {
+  const configIndex = process.argv.indexOf('--config');
+  const configPath = configIndex >= 0 ? process.argv[configIndex + 1] : null;
+  if (!configPath) {
+    process.stderr.write('[local-guard-worker] 缺少 --config 参数。\n');
+    process.exit(2);
+  }
+  const raw = await readFile(configPath, 'utf8');
+  await rm(configPath, { force: true }).catch(() => {});
+  const config = JSON.parse(raw);
+  const { token, hostsPath, parentPid, infoFile } = config;
+  const worker = createGuardWorkerServer({
+    token,
+    hostsPath,
+    parentPid,
+    onShutdown: () => process.exit(0),
+  });
+  const { port } = await worker.listen(0);
+  if (infoFile) {
+    await writeFile(infoFile, JSON.stringify({ port, pid: process.pid }), { mode: 0o600 });
+  }
+  const shutdownNow = () => {
+    void worker.close().finally(() => process.exit(0));
+  };
+  process.on('SIGINT', shutdownNow);
+  process.on('SIGTERM', shutdownNow);
+}
+
+if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
+  runCli().catch((error) => {
+    process.stderr.write(`[local-guard-worker] ${error?.message || error}\n`);
+    process.exit(1);
+  });
+}

@@ -3,7 +3,6 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { projectRoot as root, run, tauriCli } from './tauri-tools.mjs';
-import { ensureKernel } from './net-core/vendor.mjs';
 
 // Finder can recreate .DS_Store in an emptied directory while rm() walks it, which
 // surfaces as ENOTEMPTY. Retry instead of failing the whole package build.
@@ -27,7 +26,6 @@ const manifest = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf
 if (!isMac && (process.platform !== 'win32' || process.arch !== 'x64')) throw new Error('打包需要 Windows x64 或 macOS arm64。');
 if (!process.env.CHECKCC_EXPORT_DIR) throw new Error('请使用 pnpm desktop:package 构建最新页面后打包。');
 const exported = path.resolve(process.env.CHECKCC_EXPORT_DIR);
-const kernel = await ensureKernel();
 await access(path.join(exported, 'index.html'));
 const provenance = JSON.parse(await readFile(path.join(exported, 'checkcc-build.json'), 'utf8'));
 for (const [file, hash] of Object.entries(provenance.sources)) {
@@ -76,7 +74,6 @@ for (const directory of ['scripts', 'desktop', 'public', 'src/detection', 'src/i
   await cp(path.join(root, directory), path.join(stage, directory), { recursive: true });
 }
 await cp(path.join(root, 'LICENSE'), path.join(stage, 'LICENSE'));
-await cp(path.join(root, 'third_party/mihomo'), path.join(stage, 'third_party/mihomo'), { recursive: true });
 const updateEndpoint = process.env.CHECKCC_UPDATE_ENDPOINT?.trim();
 if (updateEndpoint) {
   let parsed;
@@ -125,9 +122,6 @@ if (isMac) {
   await run(process.execPath, [path.join(root, 'scripts/build-timezone-service.mjs'), path.join(stage, 'runtime/timezone-service')]);
 }
 await mkdir(path.join(stage, 'node_modules'), { recursive: true });
-await mkdir(path.join(stage, 'node_modules/.checkcc-kernel'), { recursive: true });
-await cp(kernel.file, path.join(stage, 'node_modules/.checkcc-kernel', path.basename(kernel.file)));
-await chmod(path.join(stage, 'node_modules/.checkcc-kernel', path.basename(kernel.file)), 0o755);
 await cp(path.join(root, 'node_modules/typescript'), path.join(stage, 'node_modules/typescript'), { recursive: true, dereference: true });
 const copied = new Map();
 async function copyRuntime(name, resolver = createRequire(path.join(root, 'package.json'))) {

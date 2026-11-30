@@ -326,10 +326,14 @@ export class ProtectionSession {
       this.event('自动恢复未完成：' + error.message);
     }
   }
-  stop(options = {}) {
-    this.intentVersion++;
+  cancelActiveWork() {
     this.activationController?.abort();
     this.cancelTest();
+  }
+
+  stop(options = {}) {
+    this.intentVersion++;
+    this.cancelActiveWork();
     if (!options.shutdown) this.desiredEnabled = false;
     clearInterval(this.timer); this.timer = null; this.state.nextTestAt = null;
     return this.serialize(async () => {

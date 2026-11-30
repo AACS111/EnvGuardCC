@@ -123,7 +123,7 @@ test('复用现有助手只恢复配置，不关闭它的监听端口', async t 
   const server = http.createServer((request, response) => {
     response.setHeader('Content-Type', 'application/json');
     if (request.url === '/session') return response.end(JSON.stringify({
-      token: 'a'.repeat(64), helperProtocol: HELPER_PROTOCOL, shutdown: 1, desktopLauncher: 1, environmentScripts: 1, browserCloak: 1,
+      token: 'a'.repeat(64), helperProtocol: HELPER_PROTOCOL, shutdown: 1, desktopLauncher: 1, environmentScripts: 1, browserCloak: 1, externalProxy: 1,
     }));
     if (request.url === '/shutdown' && request.method === 'POST') {
       let body = '';

@@ -2,7 +2,7 @@
 
 A Claude runtime environment inspection and protection workspace with browser and client diagnostics, protection settings, and before-and-after comparisons.
 
-[中文](README.md) · [GitHub](https://github.com/AACS111/EnvGuardCC) · [Contact and support](#contact-and-support) · [Issues](https://github.com/AACS111/EnvGuardCC/issues)
+[中文](README.md) · [GitHub](https://github.com/AACS111/EnvGuardCC) · [Issues](https://github.com/AACS111/EnvGuardCC/issues)
 
 ## Download
 
@@ -39,18 +39,11 @@ Compare the baseline with current measurements and distinguish passed, failed, a
 
 ![EnvGuardCC protection comparison](docs/images/envguardcc-comparison.jpg)
 
-### Network
-
-Manage nodes, routing, transfer records and connection protection.
-
-![EnvGuardCC network (exit IP redacted)](docs/images/envguardcc-network.png)
-
 ## Features
 
 - Browser and Claude client diagnostics covering timezone, language, fonts, device signals, and network exit.
-- Exit IP, region, operator, and network type identification with explicit unknown states.
+- External local proxy discovery and manual loopback HTTP/HTTPS/SOCKS5 configuration, with exit IP, region, operator, and network type checks.
 - Protection controls, scheduled checks, and per-check configuration details.
-- Claude domains are blocked while protection is off, so Claude cannot be used in an unprotected state; enable protection to use it again.
 - Before-and-after comparisons that distinguish native passes, passes after protection, failures, and unknowns.
 - Configuration backups and restoration during normal shutdown, with retained backups and errors when restoration fails.
 - Windows x64 and Apple Silicon desktop packages, plus local web and source development modes.
@@ -103,11 +96,9 @@ Open the local URL printed by the terminal. Desktop mode uses port 3030 for its 
 
 ## Supported scope
 
-The bundled mihomo kernel accepts user-provided subscriptions or self-hosted nodes and provides a local HTTP/SOCKS proxy plus a separate system-capture switch. Another proxy client is not required. System capture is off on first launch; enabling TUN requires system authorization and saves that choice. Daily proxy use is independent of environment adaptation. Third-party proxy client configurations are not modified.
+Desktop accepts your system proxy or a user-supplied local HTTP, HTTPS, or SOCKS5 endpoint. Open Settings → Local proxy to scan common loopback ports, save a manual endpoint, and check the sampled IP, region, ASN, and response time.
 
-macOS now has optional strict connection protection: pin all outbound traffic to one node and use independent PF rules to block other paths, retaining the block after the kernel exits. Explicitly disable strict mode or use the recovery tool to restore networking. Enabling reconnects existing connections and blocks ordinary LAN traffic and unauthenticated local proxy access. Only checked system PF layouts are supported. Windows does not yet have a WFP system filter; ordinary proxy mode does not retain a crash-time block. These features do not guarantee Claude service eligibility or account outcomes.
 
-See the [implementation and verification record](docs/NETWORK-SAFETY-IMPLEMENTATION.md) for actual package, native TUN, blocking and recovery test coverage. Managed browsers and authorized timezone changes/restoration remain separate features; macOS Claude desktop is opened normally.
 
 Apple Silicon packages use ad-hoc signing and are not notarized. First launch may need approval in System Settings > Privacy & Security. Build outputs are written to `node_modules/.checkcc-dist`; see the [Mac verification record](docs/MACOS-STAGE4-RESULTS.md) for tested environments and remaining limits.
 
@@ -138,7 +129,7 @@ On macOS 13+, the first protection activation requests system approval to bind i
 
 ### Desktop startup and background operation
 
-Installed Windows and macOS apps offer launch-at-login and automatic protection switches in Protection configuration. Development previews do not register login items. Closing the window keeps protection running in the background; quitting from the tray or app menu restores configuration before exiting. On launch the tray icon and window appear first while the network kernel and "enable protection on startup" keep running in the background: the first start waits for the privileged host, brings up the TUN and verifies the exit, so the network page shows "Starting" until it finishes; quitting does not wait for these background steps.
+Installed Windows and macOS apps offer launch-at-login and automatic protection switches in Protection configuration. Development previews do not register login items. Closing the window keeps the background process running. Use the app or tray menu to quit and restore managed settings.
 
 ### Reset Claude Desktop
 
@@ -153,25 +144,6 @@ Tauri 2 desktop development requires Rust stable, Windows C++ Build Tools and Wi
 Publish a higher `v<version>` stable GitHub Release with the matching platform packages to make it discoverable. Drafts and prereleases are excluded. The app distinguishes missing packages, unsupported platforms and failed checks, and does not automatically install or restart. Quit normally and wait for configuration restoration before installing an update. Forks can set the backend environment variable `CHECKCC_UPDATE_REPOSITORY=owner/repository` to use their own public releases with the existing asset names.
 
 See the [0.2.7 release notes](docs/releases/v0.2.7.md).
-
-## Contact and Support
-
-<table>
-  <tr>
-    <th>WeChat contact</th>
-    <th>WeChat Pay</th>
-  </tr>
-  <tr>
-    <td align="center">
-      <a href="docs/images/wechat-contact.jpg"><img src="docs/images/wechat-contact.jpg" width="240" alt="Maintainer's WeChat contact QR code"></a><br>
-      Add the maintainer on WeChat to talk about EnvGuardCC or share feedback.
-    </td>
-    <td align="center">
-      <a href="docs/images/wechat-payment.jpg"><img src="docs/images/wechat-payment.jpg" width="240" alt="WeChat Pay QR code for supporting EnvGuardCC"></a><br>
-      Scan with WeChat Pay to support development and maintenance.
-    </td>
-  </tr>
-</table>
 
 ## Contributors
 

@@ -65,7 +65,6 @@ test('HTTP request handler survives timezone and unexpected report failures', as
   const { startRepairHelper } = await import('./local-repair.mjs');
   const helper = await startRepairHelper(0, {
     readTimezone: async () => { throw new Error('injected timezone failure'); },
-    netCore: { connectionState: () => { if (unexpected) throw new Error('injected report failure'); return null; } },
   });
   t.after(async () => {
     await helper.closeRuntime();
@@ -81,7 +80,10 @@ test('HTTP request handler survives timezone and unexpected report failures', as
     const res = {
       status: 200, writableEnded: false,
       setHeader() {},
-      writeHead(status) { this.status = status; },
+      writeHead(status) {
+        if (unexpected && status === 200) throw new Error('injected report failure');
+        this.status = status;
+      },
       end(body) { this.writableEnded = true; resolve({ status: this.status, json: async () => JSON.parse(body) }); },
     };
     helper.server.emit('request', req, res);
