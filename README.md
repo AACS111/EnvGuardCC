@@ -4,9 +4,13 @@
 
 在一个界面中检查浏览器与 Claude 客户端的环境信号、配置与扫描本机外部代理、应用可回滚的环境防护，并查看保护前后的实测变化。
 
-[English](README.en.md) · [下载安装](#下载安装) · [快速开始](#快速开始) · [App 界面与操作](#app-界面与操作) · [源码运行](#源码运行) · [问题反馈](https://github.com/AACS111/EnvGuardCC/issues)
+[English](README.en.md) · [下载安装](#下载安装) · [快速开始](#快速开始) · [App 界面与操作](#app-界面与操作) · [源码运行](#源码运行) · [交流与支持](#交流与支持) · [问题反馈](https://github.com/AACS111/EnvGuardCC/issues)
 
-![EnvGuardCC 当前概览界面](docs/images/envguardcc-overview.jpg)
+- 开启保护前
+  <img width="2167" height="1426" alt="image" src="https://github.com/user-attachments/assets/f1b68cc6-4470-449f-9e3a-c88b49249e01" />
+
+- 开启保护前
+  <img width="2149" height="1499" alt="image" src="https://github.com/user-attachments/assets/03d2779f-8d3d-4e33-a8f7-ea194cc7d262" />
 
 > 检测得分用于环境自查，不等于账号封禁概率，也不保证登录、订阅或账号状态。本项目不提供 Claude 账号、订阅或代理节点。
 
@@ -218,6 +222,34 @@ pnpm desktop:installer
 | [时区服务](docs/timezone-service.md)                      | macOS 时区辅助服务、授权及恢复。     |
 | [环境操作](docs/environment-actions.md)                   | 环境检测与操作说明。                 |
 | [0.3.1 发布说明](docs/releases/v0.3.1.md)                 | 当前发布版本的变更记录。             |
+
+## 交流与支持
+
+<table>
+  <tr>
+    <th>微信交流</th>
+
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="docs/images/wechat-contact.jpg"><img src="docs/images/wechat-contact.jpg" width="240" alt="作者微信好友二维码"></a><br>
+      扫码添加作者微信，进群交流使用体验和建议。
+    </td>
+
+  </tr>
+</table>
+
+## ❤️ Sponsors
+
+感谢以下朋友对 EnvGuardCC 开发与维护的支持：
+
+| 打赏人 | 金额 |
+| --- | --- |
+| 森林系女孩～ | ¥100 |
+| 韩金伯（3d传奇、热江开发） | ¥500 |
+| 山水 | ¥88 |
+| A文哥 | ¥88 |
+| 倪老师 | ¥18 |
 
 ## Contributors
 
