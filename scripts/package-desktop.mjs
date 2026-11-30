@@ -19,8 +19,6 @@ for (const name of ['src', 'public', 'package.json', 'tsconfig.json', 'next-env.
   try { await cp(path.join(root, name), path.join(buildRoot, name), { recursive: true }); }
   catch (error) { if (error.code !== 'ENOENT' || !['public', 'next-env.d.ts'].includes(name)) throw error; }
 }
-await mkdir(path.join(buildRoot, 'scripts/net-core'), { recursive: true });
-await cp(path.join(root, 'scripts/net-core/public-dns.mjs'), path.join(buildRoot, 'scripts/net-core/public-dns.mjs'));
 let linkedDependencies = false;
 try {
   await symlink(path.join(root, 'node_modules'), link, 'junction');
@@ -48,7 +46,7 @@ for (const selector of ['.check-workspace', '.workspace-sidebar', '.workspace-co
   if (!exportedCss.includes(selector)) throw new Error('工作台样式未进入构建产物，已拒绝打包：' + selector);
 }
 const sources = {};
-for (const file of ['src/app/globals.css', 'src/components/detector/workspace.css', 'src/detection/local-helper.ts', 'src/components/detector/Detector.tsx', 'src/components/detector/ProtectionWorkspace.tsx', 'src/components/detector/RepairDialog.tsx', 'src/components/detector/NetCorePanel.tsx', 'src/detection/net-core-view.mjs']) sources[file] = createHash('sha256').update(await readFile(path.join(buildRoot, file))).digest('hex');
+for (const file of ['src/app/globals.css', 'src/components/detector/workspace.css', 'src/detection/local-helper.ts', 'src/components/detector/Detector.tsx', 'src/components/detector/ProtectionWorkspace.tsx', 'src/components/detector/RepairDialog.tsx', 'src/components/detector/ExternalProxyPanel.tsx']) sources[file] = createHash('sha256').update(await readFile(path.join(buildRoot, file))).digest('hex');
 await writeFile(path.join(exportRoot, 'checkcc-build.json'), JSON.stringify({ builtAt: new Date().toISOString(), sources }, null, 2));
 await run([path.join(root, 'scripts/build-desktop.mjs')], { ...process.env, CHECKCC_EXPORT_DIR: exportRoot });
 } finally {

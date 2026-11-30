@@ -2,6 +2,8 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import { proxyRequest } from './gateway-proxy.mjs';
+import { proxyAddress } from './proxy-settings.mjs';
+import { connectSocksProxy } from './socks-proxy.mjs';
 
 const hopHeaders = ['connection', 'proxy-connection', 'proxy-authorization', 'proxy-authenticate', 'keep-alive', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
 function headers(input) {
@@ -81,6 +83,10 @@ export function createDesktopGateway({ proxy = null } = {}) {
       tunnel.once('error', error => fail(error.code ?? 'CONNECT_FAILED'));
       track(tunnel);
       tunnel.once('connect', () => connected(tunnel));
+    } else if (proxy.url.protocol === 'socks5:') {
+      const controller = new AbortController();
+      client.once('close', () => controller.abort());
+      void connectSocksProxy(proxy, url.hostname, url.port || 80, controller.signal).then(connected, error => fail(error.code ?? 'PROXY_CONNECT_FAILED'));
     } else {
       const auth = proxy.url.username || proxy.url.password ? { 'Proxy-Authorization': `Basic ${Buffer.from(`${decodeURIComponent(proxy.url.username)}:${decodeURIComponent(proxy.url.password)}`).toString('base64')}` } : {};
       const authority = `${url.hostname}:${url.port || 80}`;
@@ -99,7 +105,7 @@ export function createDesktopGateway({ proxy = null } = {}) {
   });
   return {
     server,
-    snapshot: () => structuredClone({ ...stats, mode: proxy ? 'proxy' : 'direct', upstream: proxy?.url.origin ?? null }),
+    snapshot: () => structuredClone({ ...stats, mode: proxy ? 'proxy' : 'direct', upstream: proxy ? proxyAddress(proxy.url) : null }),
     async close() {
       closed = true;
       for (const request of pending) request.destroy();

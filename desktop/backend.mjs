@@ -7,7 +7,6 @@ import { createShutdown } from './lifecycle.mjs';
 import { startDesktopServices } from './start-services.mjs';
 import { createDesktopSettings } from '../scripts/desktop-settings.mjs';
 import { createClaudeReset } from '../scripts/claude-reset.mjs';
-import { createClaudeProxySettings } from '../scripts/claude-proxy-settings.mjs';
 
 // Windows GUI launches can inherit a closed stderr pipe. Logging failure must
 // leave the control service and its network recovery loop running.
@@ -43,13 +42,14 @@ if (devURL && new URL(devURL).origin !== origin) throw new Error('开发页面�
 if (!process.env.CHECKCC_DESKTOP_USER_DATA) throw new Error('缺少桌面用户数据目录。');
 process.env.CHECKCC_STATE_DIR ||= path.join(process.env.CHECKCC_DESKTOP_USER_DATA, 'state');
 process.env.CHECKCC_NODE_EXECUTABLE = process.execPath;
-let helper, gateway, site, settings, powerTimer, stopping, kernel, servicesReady, resetPending = false;
+let helper, gateway, site, settings, powerTimer, stopping, servicesReady, resetPending = false, lastResetPreview = null;
 let queue = Promise.resolve(), shutdownRequested = false, exiting = false;
 let finishStartup;
 const startupFinished = new Promise(resolve => { finishStartup = resolve; });
 let login = { openAtLogin: false, status: null };
 const protocol = createProtocol({ input: process.stdin, output: process.stdout,
   dispatch: (method, params) => {
+    if (method === 'shutdown') shutdownRequested = true;
     const next = queue.then(() => startupFinished).then(() => dispatch(method, params));
     queue = next.catch(() => {});
     return next;
@@ -61,27 +61,25 @@ const store = createDesktopSettings({ userData: process.env.CHECKCC_DESKTOP_USER
   getLoginItemSettings: () => login,
   setLoginItemSettings: async ({ openAtLogin }) => { login = await native('set_login', { enabled: openAtLogin }); },
 } });
-const reset = createClaudeReset({ trash: target => native('trash', { path: target }) });
+const reset = createClaudeReset({
+  stateDir: process.env.CHECKCC_STATE_DIR || '',
+  trash: target => native('trash', { path: target }),
+});
 const headers = { Origin: origin, 'X-CheckCC-Client': 'repair-ui' };
 async function report() {
   const response = await fetch(helper.url + '/protection', { headers, signal: AbortSignal.timeout(5000) });
   if (!response.ok) throw new Error('无法确认保护状态。');
   return response.json();
 }
-const closeRuntime = createShutdown({ restore: () => helper?.closeRuntime({ kernelWillStop: true }), closeServices: async () => {
+const closeRuntime = createShutdown({ restore: () => helper?.closeRuntime(), closeServices: async () => {
     clearInterval(powerTimer);
     // 退出时必须把定时器与内核一并关掉：否则进程退了、内核仍在接管流量（实测事故）。
-    kernel?.stopAutoRefresh?.();
-    kernel?.stopPublicDnsSync?.();
     // 内核未确认退出时保留页面与控制接口，允许用户查看错误并重试退出。
-    await kernel?.stop();
-    // kernel.stop() 同时停止采样并保存已结束的本机传输记录。
     await closeServer(helper?.server);
     await closeServer(gateway);
     await closeServer(site);
 } });
 async function close() {
-  kernel?.cancelPending?.();
   // 启动中的后台任务会在下一个检查点看到 stopping 后退出；这里不等待它，
   // 否则退出会被内核/TUN 启动拖住几十秒。
   void servicesReady?.catch(() => {});
@@ -98,7 +96,12 @@ function exitAfterRestore(code, reason, detail) {
   // 恢复可能被内核/TUN 拖住；超时也要退出，否则会留下父进程已不在的僵尸后台。
   const watchdog = setTimeout(() => { console.error('[desktop] 恢复超时，强制退出。'); process.exit(code); }, 60000);
   void (async () => {
-    try { await queue.catch(() => {}); await close(); }
+    try {
+      await startupFinished;
+      await close();
+      code = shutdownRequested ? 0 : code;
+      console.error('[desktop] 配置恢复完成。');
+    }
     catch (error) { code = 1; console.error('[desktop] 恢复未完成，原始备份已保留：', error.message); }
     finally { clearTimeout(watchdog); process.exit(code); }
   })();
@@ -106,26 +109,87 @@ function exitAfterRestore(code, reason, detail) {
 process.on('uncaughtException', error => exitAfterRestore(1, '未捕获异常', describe(error)));
 process.on('unhandledRejection', reason => exitAfterRestore(1, '未处理的 Promise 拒绝', describe(reason)));
 async function dispatch(method, params) {
-  if (method === 'shutdown') { await close(); shutdownRequested = true; return { restored: true }; }
+  if (method === 'shutdown') { await close(); return { restored: true }; }
   if (stopping) throw new Error('应用正在退出。');
   if (method === 'getSettings') { if (!devURL) login = await native('get_login'); return store.get(); }
   if (method === 'updateSettings') {
     if (!devURL) login = await native('get_login');
     settings = await store.update(params); return settings;
   }
+  if (method === 'previewResetClaude') {
+    if (resetPending) return { error: '正在执行完全清理，请稍后重试。' };
+    try {
+      const plan = await reset.preview();
+      const previewToken = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      lastResetPreview = { token: previewToken, plan };
+      return {
+        previewToken,
+        categories: plan.categories,
+        skippedSymlinks: plan.skippedSymlinks || [],
+        hasTargets: plan.hasTargets,
+        platform: plan.platform,
+      };
+    } catch (error) {
+      return { error: error.message };
+    }
+  }
   if (method !== 'resetClaude') throw new Error('不支持的桌面操作。');
-  if (resetPending) return { error: '正在恢复初始化，请稍后重试。' };
+  if (resetPending) return { error: '正在执行完全清理，请稍后重试。' };
   resetPending = true;
   try {
-    const protection = await report();
-    if (protection.enabled || protection.phase !== 'idle') throw new Error('请先关闭保护并完成配置恢复，再重置 Claude。');
-    const plan = await reset.preview();
-    if (plan.running) throw new Error('请先退出 Claude 客户端及其后台任务，再重试。');
-    if (!plan.paths.length) return { complete: true, cleared: [], message: '未发现支持的 Claude 桌面客户端本地数据目录。' };
-    if (!await native('confirm_reset', { paths: plan.paths })) return { cancelled: true };
-    const confirmedProtection = await report();
-    if (confirmedProtection.enabled || confirmedProtection.phase !== 'idle') throw new Error('保护状态已变化，请先关闭保护并完成恢复，再重试。');
-    return { ...await reset.reset(plan.paths), message: '已将 Claude 桌面客户端的本地数据移至废纸篓/回收站，清空前仍可恢复。' };
+    const confirmedInUi = Boolean(params && typeof params === 'object' && params.confirmed === true);
+    const scope = params && typeof params === 'object' && params.scope ? params.scope : undefined;
+    if (scope && !scope.browser && !scope.claudeDesktop && !scope.claudeCode) {
+      return { error: '请至少勾选一项要清理的内容。' };
+    }
+    let expectedPlan;
+    if (confirmedInUi) {
+      if (!lastResetPreview || !params.previewToken || lastResetPreview.token !== params.previewToken) {
+        return { error: '待清理预览已过期，请重新扫描后再确认。' };
+      }
+      const cached = lastResetPreview.plan;
+      const effectiveScope = {
+        browser: scope ? scope.browser !== false : true,
+        claudeDesktop: scope ? scope.claudeDesktop !== false : true,
+        claudeCode: scope ? scope.claudeCode !== false : true,
+      };
+      expectedPlan = {
+        scope: effectiveScope,
+        paths: [
+          ...(effectiveScope.claudeDesktop ? cached.categories.claudeDesktop.paths : []),
+          ...(effectiveScope.claudeCode ? cached.categories.claudeCode.paths : []),
+          ...(effectiveScope.browser ? cached.categories.browser.paths : []),
+        ],
+        browserSqlTargets: effectiveScope.browser ? cached.categories.browser.browserSqlTargets : [],
+        credentials: [
+          ...(effectiveScope.claudeDesktop ? cached.categories.claudeDesktop.credentials : []),
+          ...(effectiveScope.claudeCode ? cached.categories.claudeCode.credentials : []),
+        ],
+      };
+      if (!expectedPlan.paths.length && !expectedPlan.browserSqlTargets.length && !expectedPlan.credentials.length) {
+        return { complete: true, cleared: [], message: '所选分类下未发现需要清理的本地数据。' };
+      }
+    } else {
+      const plan = await reset.preview(scope);
+      if (plan.running) {
+        const runningNames = [
+          plan.claudeRunning ? 'Claude 桌面客户端（含后台进程）' : null,
+          plan.claudeCodeRunning ? 'Claude Code' : null,
+          plan.browserRunning ? 'EnvGuardCC 受管浏览器' : null,
+          ...(plan.runningBrowsers || []),
+        ].filter(Boolean).join('、');
+        return {
+          running: true,
+          error: `检测到本地正在运行${runningNames || ' Claude 相关进程'}。请先完全退出，再重试恢复初始化。`,
+        };
+      }
+      if (!plan.hasTargets) return { complete: true, cleared: [], message: '所选分类下未发现需要清理的本地数据。' };
+      if (!await native('confirm_reset', { paths: plan.summaryLines })) return { cancelled: true };
+      expectedPlan = plan;
+    }
+    const result = await reset.reset(expectedPlan);
+    lastResetPreview = null;
+    return { ...result, message: '已完成所选 Claude 相关数据清理；文件已移至废纸篓/回收站，浏览器站点数据与系统凭据已清除。' };
   } catch (error) { return { error: error.message, cleared: error.cleared ?? [] }; }
   finally { resetPending = false; }
 }
@@ -133,31 +197,18 @@ try {
   if (!devURL) login = await native('get_login');
   settings = await store.load();
   const { createGateway } = await import('../scripts/claude-gateway.mjs');
-  const { createKernelRuntime } = await import('../scripts/net-core/runtime.mjs');
-  // 内核先于网关：页面通过网关诊断接口读取内核状态。未配置节点时保持“未启用”。
-  kernel = await createKernelRuntime({
-    stateDir: process.env.CHECKCC_STATE_DIR,
-    // Windows can block Claude independently of TUN. Start protection through
-    // its own verified transition, instead of opening and then closing old TUN.
-    ...(process.platform === 'win32' ? { initialTunnel: false } : {}),
-    claudeProxy: createClaudeProxySettings({ stateDir: process.env.CHECKCC_STATE_DIR }),
-    root,
-    logger: (line) => console.error('[net-core]', line),
-  });
-  gateway = createGateway({ netCore: kernel });
+  gateway = createGateway();
   await new Promise((resolve, reject) => { gateway.once('error', reject); gateway.listen(devURL ? 3010 : 0, '127.0.0.1', resolve); });
   process.env.CHECKCC_GATEWAY_URL = `http://127.0.0.1:${gateway.address().port}`;
   const { startRepairHelper } = await import('../scripts/local-repair.mjs');
-  // 启动即会开保护时先抑制 hosts：否则 recover/未保护阻断会写一次，1～2 秒后再清。
-  kernel.setHostsSuppressed?.(settings.autoStartProtection === true);
-  helper = await startRepairHelper(devURL ? 3001 : 0, { netCore: kernel, autoStartProtection: settings.autoStartProtection });
+  helper = await startRepairHelper(devURL ? 3001 : 0);
   if (!helper.server) { helper = null; throw new Error('本机助手端口已被占用，请先退出旧服务。'); }
   const ports = { helper: helper.server.address().port, gateway: gateway.address().port };
   if (!devURL) {
     site = await startSite(path.join(root, 'out'), ports, sitePort).catch(async error => {
       if (error?.code !== 'EADDRINUSE') throw error;
       // 启动器已探测过端口；走到这里说明探测与绑定之间有进程抢入。把占用人写清楚，别只丢一行 listen EADDRINUSE。
-      const { findPortOwner, processName } = await import('../scripts/net-core/ports.mjs');
+      const { findPortOwner, processName } = await import('../scripts/local-ports.mjs');
       const pid = await findPortOwner(sitePort).catch(() => null);
       const name = pid ? await processName(pid).catch(() => null) : null;
       throw new Error(`应用端口 ${sitePort} 被${pid ? ` ${name ?? '未知进程'}（PID ${pid}）` : '其他进程'}占用（EADDRINUSE），请退出占用者后重试。`);
@@ -165,7 +216,7 @@ try {
     origin = `http://127.0.0.1:${site.address().port}`;
     headers.Origin = origin;
   }
-  // 页面能访问就先出窗口：内核启动与应用启动保护可能耗时几十秒（等宿主、建 TUN、验证出口），
+  // 页面能访问就先出窗口：应用启动保护可能需要等待出口验证，
   // 不能把它们挡在窗口前面，否则用户看到托盘图标却半分钟没有界面。
   protocol.send({ type: 'ready', url: origin, ports });
   finishStartup();
@@ -178,10 +229,10 @@ try {
   protocol.close();
 } finally { finishStartup(); }
 
-// 内核启动与「应用启动保护」放在窗口之后执行；出错只记录真实原因，页面会按时轮询到。
+// 「应用启动保护」放在窗口之后执行；出错只记录真实原因，页面会按时轮询到。
 async function startServices() {
-  await startDesktopServices({ kernel, autoStartProtection: settings.autoStartProtection,
-    stopping: () => stopping, logger: line => console.error(line), configureProtection: applyStartupProtection });
+  await startDesktopServices({ autoStartProtection: settings.autoStartProtection,
+    stopping: () => stopping, configureProtection: applyStartupProtection });
   if (stopping) return;
   powerTimer = setInterval(() => { void report().then(value => protocol.send({ type: 'power', enabled: Boolean(value.enabled || value.desiredEnabled) })).catch(() => {}); }, 2500);
   powerTimer.unref();

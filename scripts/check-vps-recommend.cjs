@@ -56,7 +56,7 @@ for (const locale of ['zh', 'en']) {
     }
     assert.equal((html.match(/rel="noopener noreferrer sponsored"/g) ?? []).length, 3);
     assert.doesNotMatch(html, /推广链接|affiliate link/);
-    assert.match(html, new RegExp(`<button type="button"[^>]*>${locale === 'zh' ? '导出搭建脚本' : 'Download setup script'}</button>`));
+    assert.doesNotMatch(html, /install-node\.sh|导出搭建脚本|Download setup script/);
     assert.ok(html.includes(locale === 'zh' ? '自建节点推荐' : 'Self-host a node'));
     for (const value of ['157.0 ms', '247.7 ms', '363.9 ms', '17/20', '18/20', '15/20', 'AS2914', 'AS9848']) assert.ok(html.includes(value), value);
     assert.match(html, /aria-labelledby="vps-title"/);

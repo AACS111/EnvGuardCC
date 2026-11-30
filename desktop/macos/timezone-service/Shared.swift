@@ -9,6 +9,7 @@ let installedPlist = "/Library/LaunchDaemons/" + serviceName + ".plist"
 @objc protocol TimezoneServiceProtocol {
     func ping(withReply reply: @escaping (Bool, String) -> Void)
     func configure(_ zone: String, automatic: Bool, withReply reply: @escaping (Bool, String) -> Void)
+    func configureHosts(_ blocked: Bool, domainsJSON: String, withReply reply: @escaping (Bool, String) -> Void)
     func uninstall(withReply reply: @escaping (Bool, String) -> Void)
 }
 

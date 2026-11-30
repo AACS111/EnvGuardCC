@@ -6,7 +6,7 @@ import { createGateway } from './claude-gateway.mjs';
 const repository = 'community/EnvGuardCC';
 const asset = (name, tag = 'v0.2.0') => ({ name, state: 'uploaded', size: 1024, browser_download_url: `https://github.com/${repository}/releases/download/${tag}/${name}` });
 const release = (extra = {}) => ({ tag_name: 'v0.2.0', draft: false, prerelease: false, body: 'New version\nRelease notes', assets: [asset('EnvGuardCC-Setup-0.2.0.exe'), asset('EnvGuardCC-0.2.0-arm64.dmg')], ...extra });
-const checker = (options = {}) => createUpdateChecker({ currentVersion: '0.1.3', repository, platform: 'win32', arch: 'x64', loadRelease: async () => release(), ...options });
+const checker = (options = {}) => createUpdateChecker({ currentVersion: '0.1.3', repository, endpoint: null, platform: 'win32', arch: 'x64', loadRelease: async () => release(), ...options });
 
 test('按 SemVer 比较版本，处理两位数、预发布与构建元数据，不降级', () => {
   for (const [left, right, result] of [

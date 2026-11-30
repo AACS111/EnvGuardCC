@@ -1,0 +1,634 @@
+"use client";
+
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import type { PointerEvent as ReactPointerEvent } from 'react';
+import type { LocaleCode } from '@/i18n/messages';
+import type { BrowserCloakExecution } from '@/detection/environment-runtime';
+
+function subscribeMotion(listener: () => void) {
+  const media = window.matchMedia('(prefers-reduced-motion: reduce)');
+  media.addEventListener('change', listener);
+  document.addEventListener('visibilitychange', listener);
+  return () => {
+    media.removeEventListener('change', listener);
+    document.removeEventListener('visibilitychange', listener);
+  };
+}
+
+const canAnimate = () => !document.hidden && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+type LatLon = { lat: number; lon: number };
+
+const TIMEZONE_COORDS: Record<string, LatLon> = {
+  'America/Los_Angeles': { lat: 34.05, lon: -118.24 },
+  'America/New_York': { lat: 40.71, lon: -74.01 },
+  'America/Chicago': { lat: 41.88, lon: -87.63 },
+  'America/Denver': { lat: 39.74, lon: -104.99 },
+  'America/Toronto': { lat: 43.65, lon: -79.38 },
+  'America/Vancouver': { lat: 49.28, lon: -123.12 },
+  'America/Sao_Paulo': { lat: -23.55, lon: -46.63 },
+  'Europe/London': { lat: 51.51, lon: -0.13 },
+  'Europe/Frankfurt': { lat: 50.11, lon: 8.68 },
+  'Europe/Berlin': { lat: 52.52, lon: 13.4 },
+  'Europe/Paris': { lat: 48.86, lon: 2.35 },
+  'Europe/Amsterdam': { lat: 52.37, lon: 4.9 },
+  'Europe/Dublin': { lat: 53.35, lon: -6.26 },
+  'Europe/Zurich': { lat: 47.37, lon: 8.54 },
+  'Asia/Tokyo': { lat: 35.68, lon: 139.69 },
+  'Asia/Seoul': { lat: 37.57, lon: 126.98 },
+  'Asia/Singapore': { lat: 1.35, lon: 103.82 },
+  'Asia/Taipei': { lat: 25.03, lon: 121.56 },
+  'Asia/Hong_Kong': { lat: 22.32, lon: 114.17 },
+  'Asia/Shanghai': { lat: 31.23, lon: 121.47 },
+  'Australia/Sydney': { lat: -33.87, lon: 151.21 },
+  'Pacific/Auckland': { lat: -36.85, lon: 174.76 },
+};
+
+const COUNTRY_COORDS: Record<string, LatLon> = {
+  US: { lat: 37.77, lon: -122.42 },
+  JP: { lat: 35.68, lon: 139.69 },
+  SG: { lat: 1.35, lon: 103.82 },
+  GB: { lat: 51.51, lon: -0.13 },
+  DE: { lat: 50.11, lon: 8.68 },
+  FR: { lat: 48.86, lon: 2.35 },
+  NL: { lat: 52.37, lon: 4.9 },
+  KR: { lat: 37.57, lon: 126.98 },
+  TW: { lat: 25.03, lon: 121.56 },
+  CA: { lat: 43.65, lon: -79.38 },
+  AU: { lat: -33.87, lon: 151.21 },
+  IE: { lat: 53.35, lon: -6.26 },
+  CH: { lat: 47.37, lon: 8.54 },
+};
+
+function resolveCoords(timezone: string | null, countryCode?: string | null): LatLon {
+  if (timezone && TIMEZONE_COORDS[timezone]) return TIMEZONE_COORDS[timezone];
+  if (countryCode && COUNTRY_COORDS[countryCode.toUpperCase()]) return COUNTRY_COORDS[countryCode.toUpperCase()];
+  return { lat: 34.05, lon: -118.24 };
+}
+
+function toUnitXYZ({ lat, lon }: LatLon) {
+  const phi = ((90 - lat) * Math.PI) / 180;
+  const theta = ((lon + 180) * Math.PI) / 180;
+  return {
+    x: -Math.sin(phi) * Math.cos(theta),
+    y: Math.cos(phi),
+    z: Math.sin(phi) * Math.sin(theta),
+  };
+}
+
+function formatClock(timeZone: string | null): string {
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      ...(timeZone ? { timeZone } : {}),
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(new Date());
+  } catch {
+    return new Date().toLocaleTimeString([], { hour12: false });
+  }
+}
+
+function formatUtcOffset(timeZone: string | null): string {
+  if (!timeZone) return '';
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', { timeZone, timeZoneName: 'shortOffset' }).formatToParts(new Date());
+    const offset = parts.find((part) => part.type === 'timeZoneName')?.value ?? '';
+    return offset.replace('GMT', 'UTC');
+  } catch {
+    return '';
+  }
+}
+
+// 预计算斐波那契球面点阵，避免每次渲染重复生成。
+const SPHERE_POINTS = Array.from({ length: 240 }, (_, i) => {
+  const y = 1 - (i / 239) * 2;
+  const r = Math.sqrt(Math.max(0, 1 - y * y));
+  const theta = Math.PI * (3 - Math.sqrt(5)) * i;
+  return { x: Math.cos(theta) * r, y, z: Math.sin(theta) * r };
+});
+
+export type ProtectionFlowProps = {
+  locale: LocaleCode;
+  connected: boolean;
+  protectionEnabled: boolean;
+  guardUnverified?: boolean;
+  starting: boolean;
+  stopping: boolean;
+  timezoneMismatch: boolean;
+  hasError: boolean;
+  exitLabel: string | null;
+  exitCity?: string | null;
+  exitCountryCode?: string | null;
+  exitIp: string | null;
+  proxyPort: string | number | null;
+  targetTimezone: string | null;
+  systemTimezone: string | null;
+  browserCloak?: BrowserCloakExecution | null;
+  onOpenProxy: () => void;
+  onOpenTests: () => void;
+  onOpenCompare: () => void;
+};
+
+export function ProtectionFlow(props: ProtectionFlowProps) {
+  const {
+    locale,
+    connected,
+    protectionEnabled,
+    starting,
+    stopping,
+    timezoneMismatch,
+    hasError,
+    exitLabel,
+    exitCity,
+    exitCountryCode,
+    targetTimezone,
+    systemTimezone,
+    onOpenProxy,
+    onOpenTests,
+    onOpenCompare,
+  } = props;
+
+  const zh = locale.startsWith('zh');
+  const text = (cn: string, en: string) => (zh ? cn : en);
+  const motion = useSyncExternalStore(subscribeMotion, canAnimate, () => false);
+  const transitioning = starting || stopping;
+  const active = protectionEnabled && connected && !stopping;
+  const guardUnknown = !connected || props.guardUnverified;
+  const guardBadge = guardUnknown ? text('未确认', 'Unverified') : active ? text('已放行', 'Allowed') : text('拦截中', 'Blocking');
+  const guardLabel = guardUnknown ? text('本地拦截状态待确认', 'Local blocking status is unverified')
+    : active ? text('受保护通道已就绪', 'Protected session ready') : text('Claude 直连已阻断', 'Direct Claude access blocked');
+
+  // 实时时钟（客户端每秒更新；服务端渲染占位，避免 hydration mismatch）
+  const [clockText, setClockText] = useState<string>('--:--:--');
+  const [utcOffset, setUtcOffset] = useState<string>('');
+  useEffect(() => {
+    const update = () => {
+      if (active && targetTimezone) {
+        setClockText(formatClock(targetTimezone));
+        setUtcOffset(formatUtcOffset(targetTimezone));
+      } else {
+        setClockText(formatClock(null));
+        setUtcOffset('');
+      }
+    };
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [active, targetTimezone]);
+
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [dragging, setDragging] = useState(false);
+
+  // 3D 交互状态保存在 ref 中，保证 60fps 渲染不触发 React 重渲染。
+  const stateRef = useRef({
+    active,
+    motion,
+    rotY: 0.55,
+    tiltX: 0.26,
+    velY: 0,
+    velX: 0,
+    hoverX: 0,
+    hoverY: 0,
+    hovering: false,
+    dragging: false,
+    dragMoved: false,
+    lastX: 0,
+    lastY: 0,
+    mix: active ? 1 : 0,
+    burst: 0,
+    destXYZ: toUnitXYZ(resolveCoords(targetTimezone, exitCountryCode)),
+    originXYZ: toUnitXYZ({ lat: 31.23, lon: 121.47 }),
+  });
+
+  useEffect(() => {
+    const s = stateRef.current;
+    s.active = active;
+    s.motion = motion;
+    s.destXYZ = toUnitXYZ(resolveCoords(targetTimezone, exitCountryCode));
+    try {
+      const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (localZone && TIMEZONE_COORDS[localZone]) {
+        s.originXYZ = toUnitXYZ(TIMEZONE_COORDS[localZone]);
+      }
+    } catch {
+      // 保留默认坐标
+    }
+  }, [active, motion, targetTimezone, exitCountryCode]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const W = 216;
+    const H = 152;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const R = 56;
+    const cx = W / 2;
+    const cy = H / 2 - 2;
+    let t = 0;
+    let rafId = 0;
+
+    const rotYFn = (p: { x: number; y: number; z: number }, a: number) => {
+      const c = Math.cos(a);
+      const s = Math.sin(a);
+      return { x: p.x * c + p.z * s, y: p.y, z: -p.x * s + p.z * c };
+    };
+    const rotXFn = (p: { x: number; y: number; z: number }, a: number) => {
+      const c = Math.cos(a);
+      const s = Math.sin(a);
+      return { x: p.x, y: p.y * c - p.z * s, z: p.y * s + p.z * c };
+    };
+
+    const drawOrbitRing = (
+      radius: number,
+      tiltX: number,
+      tiltZ: number,
+      backHalf: boolean,
+      color: string,
+      lineWidth: number,
+      dashed: number[] | null
+    ) => {
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i <= 72; i++) {
+        const ang = (i / 72) * Math.PI * 2;
+        let p = { x: Math.cos(ang), y: 0, z: Math.sin(ang) };
+        p = rotXFn(p, tiltX);
+        const cz = Math.cos(tiltZ);
+        const sz = Math.sin(tiltZ);
+        const rx = p.x * cz - p.y * sz;
+        const ry = p.x * sz + p.y * cz;
+        const isBack = p.z < 0;
+        if (isBack !== backHalf) {
+          started = false;
+          continue;
+        }
+        const sx = cx + rx * radius;
+        const sy = cy - ry * radius;
+        if (!started) {
+          ctx.moveTo(sx, sy);
+          started = true;
+        } else {
+          ctx.lineTo(sx, sy);
+        }
+      }
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lineWidth;
+      if (dashed) ctx.setLineDash(dashed);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    };
+
+    const renderFrame = () => {
+      const s = stateRef.current;
+      t += 0.016;
+
+      if (!s.dragging) {
+        s.rotY += s.velY + (s.motion ? (s.active ? 0.005 : 0.0007) : 0);
+        s.tiltX += s.velX;
+        s.velY *= 0.93;
+        s.velX *= 0.9;
+        // 轻微回弹至舒适倾角，悬停时向鼠标微倾
+        const targetTilt = 0.26 + (s.hovering ? s.hoverY * 0.18 : 0);
+        if (Math.abs(s.velX) < 0.002) {
+          s.tiltX += (targetTilt - s.tiltX) * 0.04;
+        }
+      }
+      s.tiltX = Math.max(-0.85, Math.min(0.85, s.tiltX));
+      s.mix += ((s.active ? 1 : 0) - s.mix) * (s.motion ? 0.09 : 1);
+      if (s.burst > 0) s.burst = Math.max(0, s.burst - 0.025);
+
+      const mix = s.mix;
+      const effectiveRotY = s.rotY + (s.hovering && !s.dragging ? s.hoverX * 0.16 : 0);
+      const project = (p: { x: number; y: number; z: number }, scale = R) => {
+        const q = rotXFn(rotYFn(p, effectiveRotY), s.tiltX);
+        return { sx: cx + q.x * scale, sy: cy - q.y * scale, z: q.z };
+      };
+
+      ctx.clearRect(0, 0, W, H);
+
+      // 底部立体投影
+      const sh = ctx.createRadialGradient(cx, cy + R + 7, 3, cx, cy + R + 7, 44);
+      sh.addColorStop(0, 'rgba(65,55,42,0.13)');
+      sh.addColorStop(1, 'rgba(65,55,42,0)');
+      ctx.fillStyle = sh;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy + R + 7, 44, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 背面 3D 赤道轨道环
+      const ringBack = mix > 0.5
+        ? `rgba(66,100,81,${(0.18 * mix).toFixed(2)})`
+        : `rgba(155,91,69,${(0.32 * (1 - mix)).toFixed(2)})`;
+      drawOrbitRing(R * 1.24, 0.34 + s.tiltX * 0.3, -0.16, true, ringBack, 1.15, mix > 0.5 ? null : [4, 4]);
+
+      // 球体纸面高光
+      const grad = ctx.createRadialGradient(cx - 16, cy - 18, 6, cx, cy, R);
+      grad.addColorStop(0, '#fffefa');
+      grad.addColorStop(1, mix > 0.5 ? '#e6e2da' : '#e8dfd8');
+      ctx.beginPath();
+      ctx.arc(cx, cy, R, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.strokeStyle = mix > 0.5 ? 'rgba(66,100,81,0.3)' : 'rgba(155,91,69,0.36)';
+      ctx.lineWidth = s.hovering ? 1.45 : 1.15;
+      ctx.stroke();
+
+      // 球面点阵（鼠标悬停时靠近指针的点微微提亮）
+      const pointerPx = cx + s.hoverX * R;
+      const pointerPy = cy + s.hoverY * R;
+      for (const p of SPHERE_POINTS) {
+        const pr = project(p);
+        const depth = (pr.z + 1) / 2;
+        let boost = 0;
+        if (s.hovering && pr.z > 0) {
+          const dist = Math.hypot(pr.sx - pointerPx, pr.sy - pointerPy);
+          if (dist < 28) boost = (1 - dist / 28) * 0.45;
+        }
+        const alpha = Math.min(0.95, 0.09 + depth * (0.48 * mix + 0.34 * (1 - mix)) + boost);
+        const size = 0.78 + depth * 1.12 + boost * 0.85;
+        ctx.beginPath();
+        ctx.arc(pr.sx, pr.sy, size, 0, Math.PI * 2);
+        ctx.fillStyle = mix > 0.5
+          ? `rgba(66, 100, 81, ${alpha.toFixed(2)})`
+          : `rgba(145, 110, 96, ${alpha.toFixed(2)})`;
+        ctx.fill();
+      }
+
+      // 开启态：3D 抛物线大圆光弧
+      if (mix > 0.04) {
+        const steps = 36;
+        const drawSteps = Math.max(2, Math.floor(steps * mix));
+        ctx.beginPath();
+        for (let i = 0; i <= drawSteps; i++) {
+          const u = i / steps;
+          const lx = s.originXYZ.x * (1 - u) + s.destXYZ.x * u;
+          const ly = s.originXYZ.y * (1 - u) + s.destXYZ.y * u;
+          const lz = s.originXYZ.z * (1 - u) + s.destXYZ.z * u;
+          const len = Math.hypot(lx, ly, lz) || 1;
+          const lift = 1 + Math.sin(u * Math.PI) * 0.34;
+          const pr = project({ x: (lx / len) * lift, y: (ly / len) * lift, z: (lz / len) * lift });
+          if (i === 0) ctx.moveTo(pr.sx, pr.sy);
+          else ctx.lineTo(pr.sx, pr.sy);
+        }
+        const aGrad = ctx.createLinearGradient(cx - 40, cy + 20, cx + 40, cy - 30);
+        aGrad.addColorStop(0, '#9b5b45');
+        aGrad.addColorStop(1, '#426451');
+        ctx.strokeStyle = aGrad;
+        ctx.lineWidth = 2.25;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+
+        if (s.motion) {
+          const u = (t * 0.42) % 1;
+          if (u < mix) {
+            const lx = s.originXYZ.x * (1 - u) + s.destXYZ.x * u;
+            const ly = s.originXYZ.y * (1 - u) + s.destXYZ.y * u;
+            const lz = s.originXYZ.z * (1 - u) + s.destXYZ.z * u;
+            const len = Math.hypot(lx, ly, lz) || 1;
+            const lift = 1 + Math.sin(u * Math.PI) * 0.34;
+            const pr = project({ x: (lx / len) * lift, y: (ly / len) * lift, z: (lz / len) * lift });
+            ctx.beginPath();
+            ctx.arc(pr.sx, pr.sy, 3.3, 0, Math.PI * 2);
+            ctx.fillStyle = '#fffefa';
+            ctx.fill();
+            ctx.strokeStyle = '#426451';
+            ctx.lineWidth = 1.45;
+            ctx.stroke();
+          }
+        }
+      }
+
+      // 前面 3D 赤道轨道环
+      const ringFront = mix > 0.5
+        ? `rgba(66,100,81,${(0.32 * mix).toFixed(2)})`
+        : `rgba(155,91,69,${(0.72 * (1 - mix)).toFixed(2)})`;
+      drawOrbitRing(R * 1.24, 0.34 + s.tiltX * 0.3, -0.16, false, ringFront, mix > 0.5 ? 1.15 : 1.65, mix > 0.5 ? null : [5, 4]);
+
+      // 关闭态：球心防误连封锁准星环
+      if (mix < 0.92) {
+        const lockA = 1 - mix;
+        const pulse = s.motion ? 0.88 + Math.sin(t * 2.2) * 0.12 : 1;
+        ctx.save();
+        ctx.globalAlpha = lockA;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 17 * pulse + s.burst * 10, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(155,91,69,0.58)';
+        ctx.lineWidth = 1.3;
+        ctx.stroke();
+        for (let k = 0; k < 4; k++) {
+          const ang = (k * Math.PI) / 2;
+          ctx.beginPath();
+          ctx.moveTo(cx + Math.cos(ang) * 13, cy + Math.sin(ang) * 13);
+          ctx.lineTo(cx + Math.cos(ang) * 21, cy + Math.sin(ang) * 21);
+          ctx.strokeStyle = '#9b5b45';
+          ctx.lineWidth = 1.45;
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // 目标落点定位涟漪 + 点击脉冲波纹
+      const dPr = project(s.destXYZ);
+      if (mix > 0.5 && dPr.z > -0.25) {
+        if (s.motion) {
+          const rip = (t * 0.7) % 1;
+          ctx.beginPath();
+          ctx.arc(dPr.sx, dPr.sy, 4 + rip * 12, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(66,100,81,${((1 - rip) * 0.65 * mix).toFixed(2)})`;
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+        }
+        if (s.burst > 0) {
+          const br = 5 + (1 - s.burst) * 22;
+          ctx.beginPath();
+          ctx.arc(dPr.sx, dPr.sy, br, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(66,100,81,${(s.burst * 0.85).toFixed(2)})`;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.arc(dPr.sx, dPr.sy, 3.7, 0, Math.PI * 2);
+        ctx.fillStyle = '#426451';
+        ctx.fill();
+        ctx.strokeStyle = '#fffefa';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+
+      if (s.motion || s.dragging || Math.abs(s.velY) > 0.0005 || s.burst > 0) {
+        rafId = window.requestAnimationFrame(renderFrame);
+      }
+    };
+
+    rafId = window.requestAnimationFrame(renderFrame);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [active, motion, targetTimezone, exitCountryCode]);
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    const s = stateRef.current;
+    s.dragging = true;
+    s.dragMoved = false;
+    s.lastX = event.clientX;
+    s.lastY = event.clientY;
+    s.velY = 0;
+    s.velX = 0;
+    setDragging(true);
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const handlePointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    const s = stateRef.current;
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      s.hoverX = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+      s.hoverY = ((event.clientY - rect.top) / rect.height) * 2 - 1;
+      s.hovering = true;
+    }
+    if (!s.dragging) return;
+    const dx = event.clientX - s.lastX;
+    const dy = event.clientY - s.lastY;
+    if (Math.abs(dx) > 2 || Math.abs(dy) > 2) s.dragMoved = true;
+    s.lastX = event.clientX;
+    s.lastY = event.clientY;
+    s.rotY += dx * 0.012;
+    s.tiltX = Math.max(-0.85, Math.min(0.85, s.tiltX + dy * 0.01));
+    s.velY = dx * 0.008;
+    s.velX = dy * 0.005;
+  };
+
+  const handlePointerUp = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    const s = stateRef.current;
+    if (!s.dragging) return;
+    s.dragging = false;
+    setDragging(false);
+    try { event.currentTarget.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    if (!s.dragMoved) {
+      s.burst = 1;
+    }
+  };
+
+  const handlePointerLeave = () => {
+    const s = stateRef.current;
+    s.hovering = false;
+    s.hoverX = 0;
+    s.hoverY = 0;
+  };
+
+  const handleDoubleClick = () => {
+    const s = stateRef.current;
+    s.rotY = 0.55;
+    s.tiltX = 0.26;
+    s.velY = 0;
+    s.velX = 0;
+    s.burst = 1;
+  };
+
+  const cityShort = exitCity || exitLabel || (targetTimezone ? targetTimezone.split('/').pop()?.replaceAll('_', ' ') : null);
+  const clockSub = active
+    ? (timezoneMismatch
+      ? text('系统时区待对齐', 'System timezone mismatch')
+      : cityShort
+        ? text(`${cityShort} · 已与出口同步`, `${cityShort} · synced to exit`)
+        : text('已与目标地区同步', 'Synced to target region'))
+    : text('保持本机原始时区', 'Keeping local timezone');
+
+  const tone = !connected || hasError || timezoneMismatch ? 'danger' : active ? 'ok' : 'muted';
+  const showWarning = !connected || hasError || timezoneMismatch;
+  const warningLabel = !connected
+    ? text('本机服务未连接', 'Local service disconnected')
+    : timezoneMismatch
+      ? text('系统时区与目标出口不一致', 'System timezone does not match target exit')
+      : text('存在运行异常，点击查看详情', 'Runtime issue detected; select to review');
+
+  return (
+    <div
+      className="workspace-flow workspace-flow--guard workspace-flow--globe"
+      data-tone={tone}
+      data-active={active}
+      data-transition={transitioning}
+      data-motion={motion}
+      role="group"
+      aria-label={
+        active
+          ? text('环境防护 3D 经纬球：防护运行中，已同步目标时区与外部出口，支持鼠标拖拽旋转', 'Environment protection 3D globe: active, synced to target timezone and exit; drag to rotate')
+          : text('环境防护 3D 经纬球：防护未开启，防误连拦截中，支持鼠标拖拽旋转', 'Environment protection 3D globe: inactive, local guard blocking; drag to rotate')
+      }
+    >
+      <div className="gflow-row">
+        <div className="gflow-canvas-wrap">
+          <canvas
+            ref={canvasRef}
+            className="gflow-canvas"
+            data-dragging={dragging}
+            width={216}
+            height={152}
+            title={text('拖拽旋转 3D 地球 · 单击脉冲定位 · 双击复位', 'Drag to rotate 3D globe · click to ping · double-click to reset')}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            onPointerLeave={handlePointerLeave}
+            onDoubleClick={handleDoubleClick}
+          />
+          {showWarning && (
+            <button
+              type="button"
+              className="gflow-warning"
+              onClick={timezoneMismatch ? onOpenTests : onOpenProxy}
+              aria-label={warningLabel}
+              title={warningLabel}
+            >
+              !
+            </button>
+          )}
+        </div>
+
+        <div className="gflow-readouts">
+          <button
+            type="button"
+            className="gflow-card gflow-card--sage gflow-card--clock"
+            title={
+              active
+                ? text(`目标时区 ${targetTimezone ?? '—'} · 系统时区 ${systemTimezone ?? '—'} · 点击查看检测项`, `Target ${targetTimezone ?? '—'} · System ${systemTimezone ?? '—'} · view tests`)
+                : text('开启防护后自动同步目标地区时间与受管环境', 'Enable protection to sync target region clock and environment')
+            }
+            onClick={onOpenTests}
+          >
+            <span className="gflow-card__top">
+              <span>{active ? text('目标地区时间', 'Target region time') : text('本机当前时间', 'Local system time')}</span>
+              <span className="gflow-offset">{active ? (utcOffset || text('已同步', 'Synced')) : text('未同步', 'Unsynced')}</span>
+            </span>
+            <strong className="gflow-clock-time">{clockText}</strong>
+            <small className="gflow-card__sub">{clockSub}</small>
+          </button>
+
+          <button
+            type="button"
+            className="gflow-card gflow-card--accent"
+            title={guardLabel}
+            onClick={onOpenCompare}
+          >
+            <span className="gflow-card__top">
+              <span>{text('本地防误连', 'Local guard')}</span>
+              <span className="gflow-guard-badge">{guardBadge}</span>
+            </span>
+            <strong>{guardLabel}</strong>
+          </button>
+        </div>
+      </div>
+
+      <span className="eflow-sr-only">
+        {active && !guardUnknown ? text('环境防护链路已激活', 'Protection pipeline active') : guardLabel}
+      </span>
+    </div>
+  );
+}

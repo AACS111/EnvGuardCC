@@ -1,4 +1,4 @@
-import { access, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -14,6 +14,7 @@ const plist = '/Library/LaunchDaemons/' + label + '.plist';
 const supported = () => process.platform === 'darwin' && Number(os.release().split('.')[0]) >= 22;
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 let authorizationAttempted = false;
+let installation;
 export function resetTimezoneServiceAuthorization() { authorizationAttempted = false; }
 
 async function directory() {
@@ -47,8 +48,8 @@ export async function timezoneServiceStatus() {
   if (!dir) return { supported: true, state: 'unavailable', mode, canInstall: false, detail: '当前构建未包含时区服务；修改和恢复时区时使用系统临时授权。' };
   const report = await serviceHealth();
   const details = {
-    ready: '系统时区服务已就绪，修改和恢复时区无需重复输入密码。',
-    notInstalled: '首次开启保护时将请求系统授权，之后自动复用。',
+    ready: '系统服务已就绪，时区与本地防误连操作无需重复输入密码。',
+    notInstalled: '首次启用本地防误连时将请求系统授权，之后自动复用。',
     updateRequired: '时区服务需要更新或重新授权。当前构建与已批准的客户端不一致，或服务已停用。',
     unavailable: '系统时区服务暂不可用，下次显式开启保护时尝试重新授权。',
   };
@@ -111,39 +112,57 @@ export async function installTimezoneService() {
   const dir = await directory();
   if (!dir) throw new Error('当前构建未包含系统时区服务。');
   const source = path.join(dir, 'daemon');
-  const plistSource = path.join(dir, 'service.plist');
+  // Never add files to the signed application bundle during installation.
+  const staging = await mkdtemp(path.join(os.tmpdir(), 'envguardcc-service-'));
+  const plistSource = path.join(staging, 'service.plist');
   const content = `<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>Label</key><string>${label}</string><key>ProgramArguments</key><array><string>${binary}</string></array><key>MachServices</key><dict><key>${label}</key><true/></dict><key>UserName</key><string>root</string><key>ProcessType</key><string>Background</string></dict></plist>`;
-  await writeFile(plistSource, content, { mode: 0o600 });
-  const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-  const command = timezoneInstallScript(source, hash(await readFile(source)), plistSource, hash(Buffer.from(content)));
   try {
-    await exec('/usr/bin/osascript', ['-e', 'on run argv\n do shell script (item 1 of argv) with administrator privileges\nend run', command], { timeout: 110000, maxBuffer: 16384 });
-  } catch (error) {
-    if (/-128|canceled|cancelled|用户取消/i.test(error.stderr || error.message)) throw new Error('已取消服务安装，继续使用临时授权。');
-    throw new Error('系统时区服务安装未完成，请检查管理员授权；原始备份已保留。');
-  }
-  const report = await serviceHealth();
-  if (!report.ok || report.state !== 'ready') throw new Error('服务已安装但连接验证未通过，请重新授权安装或使用临时授权。');
-  return timezoneServiceStatus();
+    await writeFile(plistSource, content, { mode: 0o600 });
+    const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+    const command = timezoneInstallScript(source, hash(await readFile(source)), plistSource, hash(Buffer.from(content)));
+    try {
+      await exec('/usr/bin/osascript', ['-e', 'on run argv\n do shell script (item 1 of argv) with administrator privileges\nend run', command], { timeout: 110000, maxBuffer: 16384 });
+    } catch (error) {
+      if (/-128|canceled|cancelled|用户取消/i.test(error.stderr || error.message)) throw new Error('已取消系统服务授权，请显式重试；原始备份已保留。');
+      throw new Error('系统服务安装未完成，请检查管理员授权；原始备份已保留。');
+    }
+    const report = await serviceHealth();
+    if (!report.ok || report.state !== 'ready') throw new Error('服务已安装但连接验证未通过，请重新授权安装。');
+    return timezoneServiceStatus();
+  } finally { await rm(staging, { recursive: true, force: true }); }
 }
 export async function removeTimezoneService() {
   const report = await call(['uninstall']);
   if (!report.ok) throw new Error('服务卸载未完成，请先重新授权安装以修复服务，再重试卸载。');
   return timezoneServiceStatus();
 }
-export async function applyTimezoneWithService(zone, automatic, { isSupported = supported, allowInstall = true, install = installTimezoneService, request = call } = {}) {
+async function applyWithService(args, failure, { isSupported = supported, allowInstall = true, install = installTimezoneService, request = call } = {}) {
   if (!isSupported()) return false;
   let status = await (request === call ? serviceHealth() : request(['status']));
   if (status.state !== 'ready' || !status.ok) {
     if (!allowInstall) return false;
     if (request === call && !await directory()) return false;
-    if (authorizationAttempted) throw new Error('系统时区服务尚未获得授权，原始备份已保留。请关闭保护后重新开启以重试授权。');
-    authorizationAttempted = true;
-    await install();
+    if (!installation) {
+      if (authorizationAttempted) throw new Error('系统服务尚未获得授权，原始备份已保留。请关闭保护后重新开启以重试授权。');
+      authorizationAttempted = true;
+      installation = Promise.resolve().then(install).finally(() => { installation = undefined; });
+    }
+    await installation;
     status = await (request === call ? serviceHealth() : request(['status']));
     if (status.state !== 'ready' || !status.ok) throw new Error('系统时区服务尚未就绪，原始备份已保留。');
   }
-  const result = await request(['set', zone, String(automatic)]);
-  if (!result.ok) throw new Error('系统时区服务操作失败，原始备份已保留；请重试关闭保护以恢复。');
+  const result = await request(args);
+  if (!result.ok) throw new Error(failure);
   return true;
+}
+
+export function applyTimezoneWithService(zone, automatic, options) {
+  return applyWithService(['set', zone, String(automatic)], '系统时区服务操作失败，原始备份已保留；请重试关闭保护以恢复。', options);
+}
+
+export function applyHostsGuardWithService(blocked, domains, options) {
+  if (typeof blocked !== 'boolean' || !Array.isArray(domains) || domains.length > 256 || domains.some(domain => typeof domain !== 'string')) {
+    throw new Error('无效的本地防误连请求。');
+  }
+  return applyWithService(['guard', String(blocked), JSON.stringify(blocked ? domains : [])], '本地防误连系统服务操作失败，未确认放行或恢复，请重试。', options);
 }

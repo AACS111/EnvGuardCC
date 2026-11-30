@@ -123,7 +123,7 @@ test('复用现有助手只恢复配置，不关闭它的监听端口', async t 
   const server = http.createServer((request, response) => {
     response.setHeader('Content-Type', 'application/json');
     if (request.url === '/session') return response.end(JSON.stringify({
-      token: 'a'.repeat(64), helperProtocol: HELPER_PROTOCOL, shutdown: 1, desktopLauncher: 1, environmentScripts: 1, browserCloak: 1,
+      token: 'a'.repeat(64), helperProtocol: HELPER_PROTOCOL, shutdown: 1, desktopLauncher: 1, environmentScripts: 1, browserCloak: 1, externalProxy: 1,
     }));
     if (request.url === '/shutdown' && request.method === 'POST') {
       let body = '';
@@ -166,7 +166,8 @@ test('真实助手可复用退出后仍接受 POST，并能再次完成恢复', 
   } finally {
     if (previousState === undefined) delete process.env.CHECKCC_STATE_DIR; else process.env.CHECKCC_STATE_DIR = previousState;
   }
-  helper = await startRepairHelper(0);
+  const { createTestGuard } = await import('./test-fixtures/local-guard.mjs');
+  helper = await startRepairHelper(0, { createGuard: createTestGuard });
   const headers = { Origin: 'http://localhost:3000', 'X-CheckCC-Client': 'repair-ui', 'Content-Type': 'application/json' };
   const session = await (await fetch(`${helper.url}/session`, { headers })).json();
   const restore = async token => {

@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 
 func output(_ state: String, _ detail: String, ok: Bool = true) {
-    let data = try! JSONSerialization.data(withJSONObject: ["state": state, "detail": detail, "ok": ok, "protocol": 1], options: [.sortedKeys])
+    let data = try! JSONSerialization.data(withJSONObject: ["state": state, "detail": detail, "ok": ok, "protocol": 2], options: [.sortedKeys])
     FileHandle.standardOutput.write(data)
     FileHandle.standardOutput.write(Data([10]))
 }
@@ -10,11 +10,14 @@ func output(_ state: String, _ detail: String, ok: Bool = true) {
 @main struct Bridge {
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
-        guard let action = args.first, ["status", "set", "uninstall"].contains(action) else {
+        guard let action = args.first, ["status", "set", "guard", "uninstall"].contains(action) else {
             output("invalid", "Unsupported action", ok: false); exit(1)
         }
         if action == "set" && (args.count != 3 || !validZone(args[1]) || !["true", "false"].contains(args[2])) {
             output("invalid", "Invalid timezone request", ok: false); exit(1)
+        }
+        if action == "guard" && (args.count != 3 || !["true", "false"].contains(args[1]) || (try? guardDomains(args[2], blocked: args[1] == "true")) == nil) {
+            output("invalid", "Invalid hosts guard request", ok: false); exit(1)
         }
         guard FileManager.default.fileExists(atPath: installedDaemon) else {
             output("notInstalled", "Timezone service is not installed", ok: action == "status"); exit(action == "status" ? 0 : 1)
@@ -37,6 +40,7 @@ func output(_ state: String, _ detail: String, ok: Bool = true) {
         switch action {
         case "status": proxy.ping(withReply: reply)
         case "set": proxy.configure(args[1], automatic: args[2] == "true", withReply: reply)
+        case "guard": proxy.configureHosts(args[1] == "true", domainsJSON: args[2], withReply: reply)
         default: proxy.uninstall(withReply: reply)
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + 55) {

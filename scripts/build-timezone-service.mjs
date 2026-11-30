@@ -10,7 +10,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export async function buildTimezoneService(destination = path.join(root, 'node_modules/.checkcc-timezone-service')) {
   if (process.platform !== 'darwin') return;
   const source = path.join(root, 'desktop/macos/timezone-service');
-  const names = ['Shared.swift', 'Bridge.swift', 'Daemon.swift'];
+  const names = ['Shared.swift', 'GuardHosts.swift', 'Bridge.swift', 'Daemon.swift'];
   const stamp = createHash('sha256').update(process.arch + (await Promise.all(names.map(name => readFile(path.join(source, name), 'utf8')))).join('\n')).digest('hex');
   try {
     if ((await readFile(path.join(destination, 'build-id'), 'utf8')) === stamp) {
@@ -18,7 +18,7 @@ export async function buildTimezoneService(destination = path.join(root, 'node_m
     }
   } catch { /* Build missing or changed sources. */ }
   await mkdir(destination, { recursive: true });
-  const common = ['-swift-version', '5', '-parse-as-library', '-O', '-target', `${process.arch === 'arm64' ? 'arm64' : 'x86_64'}-apple-macos13.0`, path.join(source, 'Shared.swift')];
+  const common = ['-swift-version', '5', '-parse-as-library', '-O', '-target', `${process.arch === 'arm64' ? 'arm64' : 'x86_64'}-apple-macos13.0`, path.join(source, 'Shared.swift'), path.join(source, 'GuardHosts.swift')];
   const bridge = path.join(destination, 'bridge');
   const daemon = path.join(destination, 'daemon');
   await exec('/usr/bin/xcrun', ['swiftc', ...common, path.join(source, 'Bridge.swift'), '-o', bridge], { timeout: 120000, maxBuffer: 1024 * 1024 });

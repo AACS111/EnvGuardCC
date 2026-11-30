@@ -201,45 +201,15 @@ async fn desktop_call(
     if backend.stopping.load(Ordering::SeqCst) {
         return Err("应用正在恢复配置，请稍候。".into());
     }
-    if operation == "exportNodeSetupScript" {
-        return export_node_setup_script(&window).await;
-    }
     if !matches!(
         operation.as_str(),
-        "getSettings" | "updateSettings" | "resetClaude"
+        "getSettings" | "updateSettings" | "previewResetClaude" | "resetClaude"
     ) {
         return Err("不支持的桌面操作。".into());
     }
     backend
         .request(&operation, patch.unwrap_or(Value::Null))
         .await
-}
-
-async fn export_node_setup_script(window: &WebviewWindow) -> Result<Value, String> {
-    const NAME: &str = "install-node.sh";
-    const SCRIPT: &[u8] = include_bytes!("../../public/install-node.sh");
-    let (send, receive) = oneshot::channel();
-    let mut picker = window
-        .dialog()
-        .file()
-        .set_parent(window)
-        .set_file_name(NAME)
-        .add_filter("Shell script", &["sh"]);
-    if let Ok(directory) = window.path().download_dir() {
-        picker = picker.set_directory(directory);
-    }
-    picker.save_file(move |choice| {
-        let _ = send.send(choice);
-    });
-    let Some(choice) = receive.await.map_err(|_| "无法打开保存窗口。".to_string())? else {
-        return Ok(json!({ "saved": false }));
-    };
-    let destination = choice.into_path().map_err(|error| error.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || std::fs::write(&destination, SCRIPT))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
-    Ok(json!({ "saved": true }))
 }
 
 #[tauri::command]
@@ -269,8 +239,21 @@ fn quit(app: &tauri::AppHandle, backend: Arc<Backend>) {
     if backend.stopping.swap(true, Ordering::SeqCst) {
         return;
     }
+    backend.quitting.store(true, Ordering::SeqCst);
+    // Let the operating system close the pipes. The backend handles EOF by
+    // continuing the same restoration, including after a forced host exit.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(10));
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            // ExitProcess can wait on WebView's DLL shutdown. Terminate only the
+            // current host, so the restoration backend still receives pipe EOF.
+            TerminateProcess(GetCurrentProcess(), 1);
+        }
+        std::process::exit(1);
+    });
     if backend.dead.load(Ordering::SeqCst) {
-        backend.quitting.store(true, Ordering::SeqCst);
         app.exit(1);
         return;
     }
@@ -281,35 +264,26 @@ fn quit(app: &tauri::AppHandle, backend: Arc<Backend>) {
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        match backend.request("shutdown", Value::Null).await {
-            Ok(_) => {
-                backend.note("配置已恢复，退出应用。");
-                backend.quitting.store(true, Ordering::SeqCst);
-                backend.input.lock().unwrap().take();
-                let child = backend.child.lock().unwrap().take();
-                // EOF lets Node finish its restoration handler and exit; always reap it.
-                if let Some(mut child) = child {
-                    let _ = tauri::async_runtime::spawn_blocking(move || child.wait()).await;
-                }
-                app.exit(0);
-            }
+        let acknowledged = match backend.request("shutdown", Value::Null).await {
+            Ok(_) => true,
             Err(error) => {
-                backend.note(&format!("自动恢复未完成：{error}"));
-                backend.stopping.store(false, Ordering::SeqCst);
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.set_enabled(true);
-                    let _ = window.set_title("EnvGuardCC · 配置恢复未完成");
-                    let _ = window.show();
-                }
-                app.dialog()
-                    .message(format!(
-                        "原始备份已保留。请检查权限或连接，随后再次退出。\n\n{error}"
-                    ))
-                    .title("自动恢复未完成")
-                    .kind(MessageDialogKind::Error)
-                    .show(|_| {});
+                backend.note(&format!("自动恢复未完成，将在后台重试：{error}"));
+                false
             }
+        };
+        backend.input.lock().unwrap().take();
+        let child = backend.child.lock().unwrap().take();
+        let restored = if let Some(mut child) = child {
+            tauri::async_runtime::spawn_blocking(move || child.wait().is_ok_and(|s| s.success()))
+                .await
+                .unwrap_or(false)
+        } else {
+            acknowledged
+        };
+        if restored {
+            backend.note("配置已恢复，退出应用。");
         }
+        app.exit(if restored { 0 } else { 1 });
     });
 }
 
@@ -341,7 +315,7 @@ fn native(
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
                 .join("\n");
-            Ok(json!(app.dialog().message(format!("完全清理本地 Claude 与受管浏览器数据？\n\n将清除下列位置的登录状态、Cookie（含 Stripe 支付痕迹）、缓存、设置、MCP 配置及本地会话数据。云端聊天和账号记录、日常个人浏览器及 Claude Code 数据不受影响。\n\n数据将移至系统废纸篓/回收站，未清空前仍可恢复。不会修改设备标识或保证解除账号关联。\n\n{detail}"))
+            Ok(json!(app.dialog().message(format!("完全清理本机全部 Claude 相关数据？\n\n将清除下列位置的登录状态、Cookie（含 Stripe 支付痕迹）、本地存储、缓存、设置、MCP 配置、Claude Code 凭据与会话数据：\n• Claude 桌面客户端与 EnvGuardCC 受管浏览器\n• Claude Code 本地目录（~/.claude、~/.claude.json 等）与系统凭据\n• 本机常规浏览器中的 Claude / Anthropic / Stripe 站点数据（保留书签、密码与历史记录）\n\n文件与目录将移至系统废纸篓/回收站，未清空前仍可恢复；浏览器站点 Cookie 与系统凭据将被直接删除。不会修改设备硬件标识。\n\n{detail}"))
                 .title("Claude 完全清理").kind(MessageDialogKind::Warning)
                 .buttons(MessageDialogButtons::OkCancelCustom("完全清理".into(), "取消".into())).blocking_show()))
         }
@@ -366,8 +340,8 @@ fn bridge(ports: &Value) -> String {
         if (!window.envGuardDesktop) Object.defineProperty(window, 'envGuardDesktop', {{ value: Object.freeze({{
           getSettings: () => call('getSettings'),
           updateSettings: patch => call('updateSettings', patch),
-          resetClaude: () => call('resetClaude'),
-          exportNodeSetupScript: () => call('exportNodeSetupScript')
+          previewResetClaude: () => call('previewResetClaude'),
+          resetClaude: options => call('resetClaude', options)
         }}), writable: false, configurable: false }});
         window.dispatchEvent(new Event('envguardcc:desktop-ready'));
       }}

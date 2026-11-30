@@ -23,31 +23,6 @@ test('配置恢复失败仍执行网络回滚，并保留原始备份', async t 
   assert.equal(await readFile(f.session.file, 'utf8'), backup);
 });
 
-test('取消启动时恢复本次新增的 TUN，即使 Claude 阻断失败也不停止代理', async t => {
-  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'checkcc-cancel-network-'));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
-  let tunEnabled = false, entered;
-  const detecting = new Promise(resolve => { entered = resolve; });
-  const calls = [];
-  const kernel = {
-    connectionState: () => ({ tunEnabled, strictEnabled: false }),
-    verifyConnection: async () => ({ state: 'running', tunEnabled, tunCaptured: tunEnabled }),
-    setTunnel: async value => { tunEnabled = value; calls.push(value); },
-    setUnprotectedGuard: async value => { if (value) throw new Error('firewall unavailable'); },
-  };
-  const service = createProtectionService({ stateDir, runtime: {}, browserCloak: {}, network: () => kernel, platform: 'win32' });
-  service.detect = async () => { entered(); return new Promise(() => {}); };
-  const starting = service.start();
-  const cancelled = assert.rejects(starting, { name: 'AbortError' });
-  await detecting;
-  const stopped = await service.stop();
-  await cancelled;
-  assert.equal(stopped.phase, 'idle');
-  assert.equal(tunEnabled, false);
-  assert.deepEqual(calls, [true, false]);
-  assert.match(stopped.unprotectedBlock.error, /firewall unavailable/);
-});
-
 test('启动卡在出口检测时可重试，旧检测晚到不覆盖新启动', async t => {
   let releaseOld, entered;
   const waiting = new Promise(resolve => { entered = resolve; });
@@ -519,6 +494,47 @@ test('云机房出口在目标里带 hosting 标记，界面可以提示 Claude 
   assert.equal(residential.hosting, false);
 });
 
+test('Windows 保护按代理出口同步时区、网关和浏览器，关闭时恢复原始时区', async t => {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'checkcc-external-protection-'));
+  let zone = 'Korea Standard Time';
+  let exit = { primary: { ip: '203.0.113.22', countryCode: 'US', timezone: 'America/Los_Angeles' } };
+  let gateway = { cloak: { enabled: false }, profile: null };
+  const runtime = {
+    clients: new Map([['web', {}]]), policy: {}, enabled: false, load: async () => {},
+    async apply(policy) { this.policy = policy; return { results: [{ state: 'verified' }] }; },
+    async probeBrowserHeaders() { return { state: 'verified' }; },
+    async restore() { this.policy = {}; return { results: [] }; },
+  };
+  const browserCloak = new BrowserCloakController(runtime, { intervalMs: 1000000 });
+  browserCloak.gatewayState = async () => gateway;
+  const session = createProtectionService({
+    stateDir, runtime, browserCloak, platform: 'win32', detectExit: async () => exit,
+    currentZone: async () => zone, setZone: async target => { zone = target; },
+    gatewayRequest: async (path, data) => {
+      if (path === '/__checkcc/cloak') gateway = { cloak: { enabled: data.enabled }, profile: data.target ?? null };
+      return gateway;
+    },
+  });
+  session.test = async () => ({ state: 'passed' });
+  t.after(async () => { await session.stop(); await rm(stateDir, { recursive: true, force: true }); });
+  const origin = 'http://localhost:3000';
+  assert.equal((await session.start(origin)).phase, 'active');
+  assert.equal(zone, 'Pacific Standard Time');
+  assert.equal(gateway.profile.locale, 'en-US');
+  assert.equal(runtime.policy.timezone, 'America/Los_Angeles');
+  assert.equal(runtime.policy.languages[0], 'en-US');
+  exit = { primary: { ip: '203.0.113.23', countryCode: 'JP', timezone: 'Asia/Tokyo' } };
+  assert.equal((await session.resume(origin)).phase, 'active');
+  assert.equal(zone, 'Tokyo Standard Time');
+  assert.equal(gateway.profile.locale, 'ja-JP');
+  assert.equal(runtime.policy.timezone, 'Asia/Tokyo');
+  assert.equal(runtime.policy.languages[0], 'ja-JP');
+  assert.equal((await session.stop()).phase, 'idle');
+  assert.equal(zone, 'Korea Standard Time');
+  assert.equal(gateway.cloak.enabled, false);
+  assert.deepEqual(runtime.policy, {});
+});
+
 test('启动保护按需接入浏览器，复用已有连接，主动接入或验证失败仍报告部分生效', async t => {
   for (const scenario of ['disconnected', 'verified', 'launch', 'apply', 'headers']) await t.test(scenario, async t => {
     const stateDir = await mkdtemp(path.join(os.tmpdir(), 'checkcc-protection-browser-'));
@@ -642,13 +658,6 @@ test('固定出口在 Claude 不支持地区时拒绝启动，且不写入任何
   const stateDir = await mkdtemp(path.join(os.tmpdir(), 'checkcc-protection-region-'));
   t.after(() => rm(stateDir, { recursive: true, force: true }));
   let applied = 0;
-  const kernel = {
-    report: async () => ({ state: 'running', tunEnabled: true, tunCaptured: true }),
-    verifyConnection: async () => ({ state: 'running', tunEnabled: true, tunCaptured: true }),
-    setTunnel: async () => ({ changed: false }),
-    connectionState: () => ({ strictEnabled: false }),
-    probeSelectedExit: async () => ({ ip: '203.0.113.9', countryCode: 'CN', timezone: 'Asia/Shanghai' }),
-  };
   const service = createProtectionService({
     stateDir,
     runtime: { load: async () => ({}) },
@@ -657,7 +666,7 @@ test('固定出口在 Claude 不支持地区时拒绝启动，且不写入任何
     setZone: async () => {},
     restoreTimezone: async () => {},
     canTest: () => true,
-    network: () => kernel,
+    detectExit: async () => ({ primary: { ip: '203.0.113.9', countryCode: 'CN', timezone: 'Asia/Shanghai' } }),
     platform: 'darwin',
     gatewayRequest: async () => { applied += 1; return { cloak: { enabled: false } }; },
   });
@@ -665,89 +674,4 @@ test('固定出口在 Claude 不支持地区时拒绝启动，且不写入任何
   assert.equal(applied, 0, '地区校验失败后不得碰浏览器/网关配置');
   assert.equal(service.report().enabled, false);
   assert.match(service.report().issues.join(), /Claude 不支持的地区：CN/);
-});
-
-test('关闭保护时建立未保护阻断，开启保护先解除阻断', async t => {
-  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'checkcc-unprotected-block-'));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
-  const calls = [];
-  const guardOptions = [];
-  const kernel = {
-    report: async () => ({ state: 'running', tunEnabled: true, tunCaptured: true }),
-    verifyConnection: async () => ({ state: 'running', tunEnabled: true, tunCaptured: true }),
-    setTunnel: async value => { calls.push(`tunnel:${value}`); },
-    setUnprotectedGuard: async (value, options) => {
-      calls.push(`guard:${value}`);
-      guardOptions.push(options);
-    },
-    connectionState: () => ({ strictEnabled: false }),
-    probeSelectedExit: async () => ({ ip: '203.0.113.9', countryCode: 'KR', timezone: 'Asia/Seoul' }),
-  };
-  const service = createProtectionService({
-    stateDir,
-    runtime: { policy: {}, enabled: false, clients: new Map(), load: async () => {}, restore: async () => ({ results: [] }), close: async () => ({ results: [] }) },
-    browserCloak: { sync: async () => ({ results: [], requestProbe: { state: 'verified' } }), close: async () => {} },
-    currentZone: async () => 'Asia/Seoul',
-    setZone: async () => {},
-    restoreTimezone: async () => {},
-    canTest: () => true,
-    network: () => kernel,
-    platform: 'linux',
-    gatewayRequest: async () => ({ cloak: { enabled: false } }),
-  });
-  service.detect = async () => ({ ip: '203.0.113.9', language: 'ko', locale: 'ko-KR' });
-  await service.start('http://localhost:3000');
-  assert.deepEqual(calls.slice(0, 2), ['guard:false', 'tunnel:true']);
-  assert.deepEqual(guardOptions[0], { deferRelease: true }, '开启保护时系统阻断必须交给隧道验证后解除');
-
-  calls.length = 0;
-  const stopped = await service.stop();
-  assert.equal(stopped.phase, 'idle');
-  assert.equal(stopped.unprotectedBlock.active, true);
-  assert.deepEqual(calls, ['guard:true', 'tunnel:false'], '关闭保护恢复原先的代理模式并独立阻断 Claude');
-
-  calls.length = 0;
-  await service.start('http://localhost:3000');
-  assert.deepEqual(calls.slice(0, 2), ['guard:false', 'tunnel:true'], '开启保护必须先解除阻断');
-  assert.equal(service.report().unprotectedBlock.active, false);
-  await service.stop();
-  await service.start('http://localhost:3000');
-  calls.length = 0;
-  await service.stop({ shutdown: true, kernelWillStop: true });
-  assert.deepEqual(calls, [], '退出由内核停止统一恢复，不先解除阻断和重载隧道');
-  await service.start('http://localhost:3000');
-  calls.length = 0;
-  await service.stop({ shutdown: true });
-  assert.deepEqual(calls, ['guard:false', 'tunnel:false'], '独立调用者仍负责释放隧道');
-});
-
-test('未保护阻断建立失败时如实报告原因，不阻止关闭保护', async t => {
-  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'checkcc-unprotected-block-fail-'));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
-  const kernel = {
-    report: async () => ({ state: 'running', tunEnabled: true, tunCaptured: true }),
-    verifyConnection: async () => ({ state: 'running', tunEnabled: true, tunCaptured: true }),
-    setTunnel: async () => {},
-    setUnprotectedGuard: async value => { if (value) throw new Error('TUN 需要更高权限'); },
-    connectionState: () => ({ strictEnabled: false }),
-    probeSelectedExit: async () => ({ ip: '203.0.113.9', countryCode: 'KR', timezone: 'Asia/Seoul' }),
-  };
-  const service = createProtectionService({
-    stateDir,
-    runtime: { policy: {}, enabled: false, clients: new Map(), load: async () => {}, restore: async () => ({ results: [] }), close: async () => ({ results: [] }) },
-    browserCloak: { sync: async () => ({ results: [], requestProbe: { state: 'verified' } }), close: async () => {} },
-    currentZone: async () => 'Asia/Seoul',
-    setZone: async () => {},
-    restoreTimezone: async () => {},
-    canTest: () => true,
-    network: () => kernel,
-    platform: 'linux',
-    gatewayRequest: async () => ({ cloak: { enabled: false } }),
-  });
-  service.detect = async () => ({ ip: '203.0.113.9', language: 'ko', locale: 'ko-KR' });
-  await service.start('http://localhost:3000');
-  const stopped = await service.stop();
-  assert.equal(stopped.phase, 'idle');
-  assert.equal(stopped.unprotectedBlock.active, false);
-  assert.match(stopped.unprotectedBlock.error, /更高权限/);
 });

@@ -26,10 +26,20 @@ final class Service: NSObject, TimezoneServiceProtocol {
             } catch { reply(false, error.localizedDescription) }
         }
     }
+    func configureHosts(_ blocked: Bool, domainsJSON: String, withReply reply: @escaping (Bool, String) -> Void) {
+        Self.operations.async {
+            guard self.authorized() else { reply(false, "Active console user required"); return }
+            do {
+                try configureGuardHosts(blocked: blocked, domainsJSON: domainsJSON)
+                reply(true, "Hosts guard applied; caller must verify system state")
+            } catch { reply(false, error.localizedDescription) }
+        }
+    }
     func uninstall(withReply reply: @escaping (Bool, String) -> Void) {
         Self.operations.async {
             guard self.authorized() else { reply(false, "Active console user required"); return }
             do {
+                try configureGuardHosts(blocked: false, domainsJSON: "[]")
                 try FileManager.default.removeItem(atPath: installedPlist)
                 try FileManager.default.removeItem(atPath: installedDaemon)
                 reply(true, "Timezone service removed")

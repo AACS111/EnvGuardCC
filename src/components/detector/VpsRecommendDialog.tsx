@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import type { LocaleCode } from "@/i18n/messages";
 import { VPS_PROVIDERS, VPS_DISCLAIMER, type VpsProvider } from "@/detection/vps-providers";
 import { isDialogBackdropEvent } from "./RepairDialog";
@@ -45,40 +45,6 @@ export function VpsRecommendDialog({ locale, onClose }: Props) {
   const zh = locale.startsWith("zh");
   const dialog = useRef<HTMLDialogElement>(null);
   const backdropPointerDown = useRef(false);
-  const [saving, setSaving] = useState(false);
-  const [notice, setNotice] = useState<{ message: string; failed?: boolean } | null>(null);
-
-  const exportScript = async () => {
-    if (saving) return;
-    setNotice(null);
-    const desktop = window.envGuardDesktop;
-    if (!desktop) {
-      const link = document.createElement("a");
-      link.href = "/install-node.sh";
-      link.download = "install-node.sh";
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setNotice({ message: zh ? "已请求下载，请查看浏览器下载列表。" : "Download requested. Check your browser’s downloads." });
-      return;
-    }
-    setSaving(true);
-    try {
-      if (!desktop.exportNodeSetupScript) {
-        setNotice({ message: zh ? "请更新桌面版后再导出脚本。" : "Update the desktop app to export the script.", failed: true });
-        return;
-      }
-      const { saved } = await desktop.exportNodeSetupScript();
-      setNotice({ message: saved
-        ? (zh ? "脚本已保存。" : "Script saved.")
-        : (zh ? "已取消保存。" : "Save canceled.") });
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      setNotice({ message: (zh ? "无法保存脚本。" : "Could not save the script.") + (detail ? ` ${detail}` : ""), failed: true });
-    } finally {
-      setSaving(false);
-    }
-  };
 
   useEffect(() => {
     const element = dialog.current;
@@ -106,26 +72,13 @@ export function VpsRecommendDialog({ locale, onClose }: Props) {
       <div>
         <h2 id="vps-title">{zh ? "自建节点推荐" : "Self-host a node"}</h2>
         <p id="vps-description" className="repair-caption">{zh
-          ? "想用自己的固定出口？选购厂商标称的 ISP IP 套餐，开通服务器后用脚本搭建自己的节点。"
-          : "Want your own fixed exit? Browse vendor-listed ISP IP plans, then use the setup script on your server."}</p>
+          ? "查看厂商标称的 ISP IP 套餐与匿名历史测评，选择适合自建节点的服务器。"
+          : "Compare vendor-listed ISP IP plans and anonymous historical test results for self-hosting."}</p>
       </div>
       <button type="button" className="repair-button repair-button--quiet" onClick={onClose} aria-label={zh ? "关闭厂商推荐" : "Close provider recommendations"}>×</button>
     </header>
     <div className="repair-dialog__body">
       <div className="vps-grid">{VPS_PROVIDERS.map((provider) => <ProviderCard key={provider.id} provider={provider} zh={zh} />)}</div>
-      <section className="vps-setup" aria-labelledby="vps-setup-title">
-        <div>
-          <h3 id="vps-setup-title">{zh ? "已有服务器？开始搭建" : "Already have a server? Set up your node"}</h3>
-          <p>{zh
-            ? "将脚本上传到 Debian 11+ 或 Ubuntu 22.04+ 服务器，以管理员权限运行下面的命令，再将生成的 YAML 导入 EnvGuardCC。"
-            : "Upload the script to a Debian 11+ or Ubuntu 22.04+ server, run the command as an administrator, then import the generated YAML into EnvGuardCC."}</p>
-          <code>sudo bash install-node.sh</code>
-        </div>
-        <button type="button" className="repair-button repair-button--primary" disabled={saving} onClick={() => void exportScript()}>
-          {saving ? (zh ? "正在保存…" : "Saving…") : (zh ? "导出搭建脚本" : "Download setup script")}
-        </button>
-        {notice && <p className="vps-export-notice" role={notice.failed ? "alert" : "status"}>{notice.message}</p>}
-      </section>
       <div className="vps-toolbar">
         <span className="vps-muted">{zh ? "历史采样时间" : "Historical sample time"}：<time dateTime={checkedAt}>{formattedAt} UTC</time></span>
         <span className="vps-muted">{zh ? "每个样本 20 次 ICMP · 不代表当前网络表现" : "20 ICMP probes per sample · not current network performance"}</span>

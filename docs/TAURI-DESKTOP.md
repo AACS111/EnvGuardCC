@@ -27,7 +27,7 @@ pnpm test:tauri
 - macOS 的 WKWebView 配置本地 HTTP 传输支持；窗口导航与原生能力继续由 Rust 的精确回环来源检查限制。
 - `desktop/backend.mjs` 使用 Node 启动助手、网关和仅监听回环地址的页面服务。发行版后台端口动态分配，通过 `__CHECKCC_PORTS__` 注入页面。保留 HTTP 页面以支持受控 Chrome/Edge 打开相同页面。
 - Rust/Node 通过 stdin/stdout 交换逐行 JSON：request/response 使用 id 关联；ready/failed/power 为后台事件。应用日志仅写 stderr。
-- 页面可调用 `envGuardDesktop.getSettings/updateSettings/resetClaude/exportNodeSetupScript`。导出脚本只允许在系统保存窗口选定位置后写入内置的 `install-node.sh`。权限动态绑定到 main 窗口的精确回环来源；不开放通用文件系统或进程启动方法。页面来源之外的 HTTP(S) 链接交给系统浏览器。
+- 页面可调用 `envGuardDesktop.getSettings/updateSettings/resetClaude`。权限动态绑定到 main 窗口的精确回环来源；不开放通用文件系统或进程启动方法。页面来源之外的 HTTP(S) 链接交给系统浏览器。
 - `frontendDist` 配置的 HTTP 地址会被 Tauri 归为 Local：main 窗口需授予对应本地桌面命令权限；测试或开发中的其他端口仍按精确 Remote URL 授权。Rust 命令继续复核窗口标签和实际来源，不开放其他插件命令。
 - Node 独立恢复原始配置，成功后才关闭网关和监听器。管道断开时尝试恢复，失败保留磁盘备份，下次启动继续恢复。
 
@@ -92,20 +92,20 @@ Tauri NSIS 安装器为 27.7 MiB。详细字节数保存在产物目录的 `taur
 
 待实机验收：macOS arm64 构建与系统集成、Windows 旧版就地升级/卸载、系统缺少 WebView2 的联网安装，以及登录启动和系统睡眠/解锁。这些项目不计入已通过的验证。
 
-## 内置网络内核
+## 外部代理与旧版本升级
 
-`pnpm dev:tauri` 和 `pnpm dev` 会按 `scripts/net-core/kernel-manifest.json` 自动准备当前平台的 Mihomo，缓存于 `node_modules/.checkcc-kernel`。每次启动前核验固定 SHA-256；缓存缺失或损坏时重新下载，未固定校验值的平台明确拒绝准备。离线开发可提前运行 `pnpm kernel:fetch` 准备缓存。显式设置 `CHECKCC_NET_CORE=0` 或 `CHECKCC_NET_CORE_BINARY` 时，开发启动器不自动下载。
+打开「设置 → 本地代理」选择自动跟随系统网络，或扫描常见回环端口并选用本机代理。也可手动保存 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:1080`。选项保存在应用状态目录的 `external-proxy.json`。
 
-`pnpm desktop:package` 将已校验的内核、后台依赖和 `third_party/mihomo` 来源/许可证一并放入桌面包；最终用户无需另装 Clash 或内核。更新内核时需更新清单版本、下载地址及经验证的校验值，不应在普通构建中自动更新版本。
+自动模式依次读取 `CHECKCC_PROXY`、代理环境变量和系统静态代理；均无配置时使用系统路由。显式代理失败会返回错误。出口检测经当前选择请求公开 IP 情报服务，受管浏览器使用相同代理地址。
 
-绑定内核不等于已验证系统 VPN 接管。普通开发默认不开 TUN；TUN 仍需要系统权限及可用的真实出口节点。正常退出、强制终止、特权宿主崩溃、DNS/路由恢复必须分别验收。
+Windows 和 macOS 上，Claude 等受保护站点需要启用代理客户端的虚拟网卡和自动路由，并启动环境防护。应用每 5 秒在后台核验实际 IPv4 出口路由：Windows 核对启用的 TUN 适配器；macOS 核对两个公网地址的选路均经过运行中的 `utun` 接口，仅存在网卡或开启系统代理不算就绪。路由核验为本机只读操作，不向这些地址发送探测请求。运行期间 TUN 路由失效或读取失败时，本地防误连恢复拦截并关闭防护；TUN 单独恢复不会自动放行，需重新启动防护。通过本机助手打开 Claude、启动受管浏览器或直接接入环境配置也执行相同准入检查。
 
-网络页现可独立开启/关闭系统接管，成功后保存意愿；环境保护会话由后台先核验隧道再应用配置。主内核与临时探测内核已启用随机控制器密钥；升级后应重新安装特权宿主以使用受保护运行包和新的配置验证逻辑。macOS 严格模式使用独立 PF 规则并保留崩溃后的阻断，普通模式和 Windows 不提供该能力。Windows UAC 授权代码已实现，但本轮未做 Windows 实机验收。详见[实现与验收记录](NETWORK-SAFETY-IMPLEMENTATION.md)。
+macOS 本地防误连沿用受管 hosts 区块，并与时区操作共用已签名的受限 XPC 系统服务。首次运行会请求一次管理员授权以安装或更新该服务；之后启动/关闭保护、退出恢复及重新打开应用均复用已安装服务，无需逐次输入密码。只有受信客户端签名或服务二进制发生变化、服务被删除或损坏时才需要重新授权；界面更新但服务未变化时也可继续复用。取消授权后后台不会反复弹窗，需显式重试。退出应用只恢复 EnvGuardCC 的 hosts 区块和原配置，不卸载服务；卸载服务前同样清除其受管区块。服务仅接受固定时区操作和经过校验的域名列表，固定写入 `/private/etc/hosts`，不接受任意文件路径、原始文件内容或 shell 命令。安装暂存文件保存在系统临时目录，不修改已签名应用包。
 
-内核通过独立 Node 守护进程启动：正常停止关闭控制管道；父进程被强制结束时，守护进程在管道 EOF 后先正常终止内核，1.5 秒后仍未退出则强制终止。特权宿主同时要求应用每 5 秒续约；失联 30 秒后回收内核。升级旧宿主时需重新安装/重启宿主，使心跳租约代码生效。停止操作必须确认退出；失败会报错并保留控制接口供重试，不再报告假成功。
+hosts 不提供整机流量强制隔离：自行指定远端 DNS 的代理、加密 DNS、已有连接等可能绕过它。需要覆盖所有应用的严格断网策略时，还需在第三方代理客户端配置相应规则。macOS 原生 Claude 客户端仍仅支持普通打开，不因此声明接口适配已经验证。
 
-打包版是 `windows_subsystem` 进程，没有控制台，后台 stderr 不能丢给继承管道：宿主把它追加到 `<配置目录>/logs/backend.log`（超过 8 MB 在下次启动时轮换为 `backend.log.1`），并通过 `CHECKCC_BACKEND_LOG` 让后台把带时间戳的日志写进同一文件。宿主自身也会记录启动、退出请求、配置恢复结果和后台退出码；后台停止时弹窗会给出退出码与日志路径，便于上报问题。
+概览的「一键开启虚拟网卡」默认尝试 `http://127.0.0.1:9090` 上的 Mihomo 控制接口。若客户端使用其他端口或配置了认证，可在启动 EnvGuardCC 前给当前进程设置 `CHECKCC_MIHOMO_CONTROLLER` 和 `CHECKCC_MIHOMO_SECRET`。控制地址仅支持本机 IP 回环。代理客户端需要有启动 TUN 的权限并已设置自动路由。控制接口不可用时，在代理客户端手动开启虚拟网卡即可。 [Mihomo 控制接口](https://wiki.metacubex.one/zh/config/general/)
 
-后台崩溃（未捕获异常、未处理的 Promise 拒绝、日志管道断裂）同样必须先恢复用户配置再退出：恢复最多等待 60 秒，超时强制退出并保留原始备份，避免 Claude 代理继续指向已经停止的端口。回归：`node --test scripts/check-tauri.mjs`（含“后台崩溃时先恢复配置再退出”与“日志管道 EPIPE 不退出后台”）。
+FlClash 用户可先在基本配置中启用仅本地的外部控制接口，再点击 EnvGuardCC 的「一键开启虚拟网卡」。Windows 和 macOS 均复用该接口，EnvGuardCC 通过接口变更内核运行状态，随后以所在平台的实际路由复检为准。使用其他代理客户端或未开放控制接口时，请在客户端中手动启用 TUN 和自动路由。
 
-隔离生命周期回归：`node --test scripts/check-kernel-vendor.cjs scripts/check-kernel-lifecycle.cjs`。真实内核测试不修改系统代理、不开 TUN；它们不能替代实机的 TUN、路由和 DNS 恢复验收。普通“关闭保护”仅关闭 TUN，内核继续提供节点诊断；需要完全退出内核时，从应用托盘退出应用。
+旧版用户在覆盖安装前，应关闭旧版的严格模式和保护并正常退出，然后用旧版源码的 `pnpm kernel:host:uninstall` 卸载曾安装的宿主。若旧版异常退出后访问仍被阻断，请先按对应旧版本的网络恢复文档处理它写入的规则与 hosts 条目。新版只管理自身环境配置与受管连接。

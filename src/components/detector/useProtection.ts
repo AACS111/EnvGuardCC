@@ -78,7 +78,7 @@ export function useProtection() {
       const next = await protectionRequest(action, data, controller.signal);
       if (alive.current && current === version.current) { setReport(next); setConnected(true); wasConnected.current = true; }
       return next;
-    } catch (failure) { if (current === version.current && alive.current) setError(failure instanceof Error ? failure.message : String(failure)); throw failure; }
+    } catch (failure) { if (action !== 'enable-tun' && current === version.current && alive.current) setError(failure instanceof Error ? failure.message : String(failure)); throw failure; }
     finally { if (current === version.current) { actionController.current = null; mutating.current = false; if (alive.current) setBusy(false); void refresh(); } }
   };
   return { report, connected, error, busy, refresh, act };

@@ -56,7 +56,7 @@ test("Windows system proxy, explicit override and direct mode resolve without ex
   const explicit = resolveProxy({ CHECKCC_PROXY: "http://user:secret@127.0.0.1:7891" }, "http://127.0.0.1:7890");
   assert.equal(explicit.url.origin, "http://127.0.0.1:7891");
   assert.equal(resolveProxy({ CHECKCC_PROXY: "direct" }, "http://127.0.0.1:7890"), null);
-  assert.throws(() => resolveProxy({ CHECKCC_PROXY: "socks5://127.0.0.1:7890" }, null), /HTTP/);
+  assert.equal(resolveProxy({ CHECKCC_PROXY: "socks5://127.0.0.1:7890" }, null).url.protocol, "socks5:");
 });
 
 test('运行中切换代理地址或直连时使用最新设置', t => {

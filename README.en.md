@@ -2,20 +2,20 @@
 
 A Claude runtime environment inspection and protection workspace with browser and client diagnostics, protection settings, and before-and-after comparisons.
 
-[中文](README.md) · [GitHub](https://github.com/AACS111/EnvGuardCC) · [Contact and support](#contact-and-support) · [Issues](https://github.com/AACS111/EnvGuardCC/issues)
+[中文](README.md) · [GitHub](https://github.com/AACS111/EnvGuardCC) · [Issues](https://github.com/AACS111/EnvGuardCC/issues)
 
 ## Download
 
-- [Apple Silicon Mac DMG](https://github.com/AACS111/EnvGuardCC/releases/download/v0.2.7/EnvGuardCC-0.2.7-arm64.dmg)
-- [Apple Silicon Mac ZIP](https://github.com/AACS111/EnvGuardCC/releases/download/v0.2.7/EnvGuardCC-macOS-arm64.zip)
-- [Windows x64 installer (.exe)](https://github.com/AACS111/EnvGuardCC/releases/download/v0.2.7/EnvGuardCC-Setup-0.2.7.exe)
-- [Windows x64 portable package (.zip)](https://github.com/AACS111/EnvGuardCC/releases/download/v0.2.7/EnvGuardCC-Windows-x64.zip)
-- [SHA-256 checksums](https://github.com/AACS111/EnvGuardCC/releases/download/v0.2.7/SHA256SUMS.txt) · [All releases](https://github.com/AACS111/EnvGuardCC/releases)
+- [Apple Silicon Mac DMG](https://github.com/AACS111/EnvGuardCC/releases/download/v0.3.1/EnvGuardCC-0.3.1-arm64.dmg)
+- [Apple Silicon Mac ZIP](https://github.com/AACS111/EnvGuardCC/releases/download/v0.3.1/EnvGuardCC-macOS-arm64.zip)
+- [Windows x64 installer (.exe)](https://github.com/AACS111/EnvGuardCC/releases/download/v0.3.1/EnvGuardCC-Setup-0.3.1.exe)
+- [Windows x64 portable package (.zip)](https://github.com/AACS111/EnvGuardCC/releases/download/v0.3.1/EnvGuardCC-Windows-x64.zip)
+- [SHA-256 checksums](https://github.com/AACS111/EnvGuardCC/releases/download/v0.3.1/SHA256SUMS.txt) · [All releases](https://github.com/AACS111/EnvGuardCC/releases)
 
 Run the installer directly, or extract the entire portable package and launch EnvGuardCC.exe with its accompanying files. Both packages include Node.js. Windows also needs system WebView2; the installer downloads it when missing, while portable users must install it first. The installer is not code-signed.
 
 
-> Version 0.2.7 uses Tauri 2 with the system WebView and bundled Node.js for smaller desktop packages.
+> Version 0.3.1 uses Tauri 2 with the system WebView and bundled Node.js for smaller desktop packages.
 
 ## Screenshots
 
@@ -39,18 +39,11 @@ Compare the baseline with current measurements and distinguish passed, failed, a
 
 ![EnvGuardCC protection comparison](docs/images/envguardcc-comparison.jpg)
 
-### Network
-
-Manage nodes, routing, transfer records and connection protection.
-
-![EnvGuardCC network (exit IP redacted)](docs/images/envguardcc-network.png)
-
 ## Features
 
 - Browser and Claude client diagnostics covering timezone, language, fonts, device signals, and network exit.
-- Exit IP, region, operator, and network type identification with explicit unknown states.
+- External local proxy discovery and manual loopback HTTP/HTTPS/SOCKS5 configuration, with exit IP, region, operator, and network type checks.
 - Protection controls, scheduled checks, and per-check configuration details.
-- Claude domains are blocked while protection is off, so Claude cannot be used in an unprotected state; enable protection to use it again.
 - Before-and-after comparisons that distinguish native passes, passes after protection, failures, and unknowns.
 - Configuration backups and restoration during normal shutdown, with retained backups and errors when restoration fails.
 - Windows x64 and Apple Silicon desktop packages, plus local web and source development modes.
@@ -103,11 +96,11 @@ Open the local URL printed by the terminal. Desktop mode uses port 3030 for its 
 
 ## Supported scope
 
-The bundled mihomo kernel accepts user-provided subscriptions or self-hosted nodes and provides a local HTTP/SOCKS proxy plus a separate system-capture switch. Another proxy client is not required. System capture is off on first launch; enabling TUN requires system authorization and saves that choice. Daily proxy use is independent of environment adaptation. Third-party proxy client configurations are not modified.
+Desktop accepts your system proxy or a user-supplied local HTTP, HTTPS, or SOCKS5 endpoint. Open Settings → Local proxy to scan common loopback ports, save a manual endpoint, and check the sampled IP, region, ASN, and response time.
 
-macOS now has optional strict connection protection: pin all outbound traffic to one node and use independent PF rules to block other paths, retaining the block after the kernel exits. Explicitly disable strict mode or use the recovery tool to restore networking. Enabling reconnects existing connections and blocks ordinary LAN traffic and unauthenticated local proxy access. Only checked system PF layouts are supported. Windows does not yet have a WFP system filter; ordinary proxy mode does not retain a crash-time block. These features do not guarantee Claude service eligibility or account outcomes.
+Windows and macOS require verified TUN routes and enabled environment protection before allowing managed access. Enable TUN and automatic routing in your external proxy client first. Route loss stops protection and restores local blocking; restoring TUN alone does not unblock access. Hosts-based blocking does not enforce isolation across every application, remote DNS configuration or existing connection.
 
-See the [implementation and verification record](docs/NETWORK-SAFETY-IMPLEMENTATION.md) for actual package, native TUN, blocking and recovery test coverage. Managed browsers and authorized timezone changes/restoration remain separate features; macOS Claude desktop is opened normally.
+
 
 Apple Silicon packages use ad-hoc signing and are not notarized. First launch may need approval in System Settings > Privacy & Security. Build outputs are written to `node_modules/.checkcc-dist`; see the [Mac verification record](docs/MACOS-STAGE4-RESULTS.md) for tested environments and remaining limits.
 
@@ -134,11 +127,11 @@ MIT. See [LICENSE](LICENSE).
 
 ### System timezone authorization
 
-On macOS 13+, the first protection activation requests system approval to bind its restricted timezone service. Subsequent changes and restoration reuse that service automatically. Source/ad-hoc builds are supported without end-user developer certificates. There is no connection or service-management panel. See [timezone service details](docs/timezone-service.md).
+On macOS 13+, hosts blocking and timezone changes share a restricted, signed XPC system service. Initial installation or a change to the trusted client/service requires administrator approval once; protection stop/start, restoration and application relaunch reuse the installed service. A missing or damaged service may require approval again. Source/ad-hoc builds are supported without end-user developer certificates. See [system service details](docs/timezone-service.md).
 
 ### Desktop startup and background operation
 
-Installed Windows and macOS apps offer launch-at-login and automatic protection switches in Protection configuration. Development previews do not register login items. Closing the window keeps protection running in the background; quitting from the tray or app menu restores configuration before exiting. On launch the tray icon and window appear first while the network kernel and "enable protection on startup" keep running in the background: the first start waits for the privileged host, brings up the TUN and verifies the exit, so the network page shows "Starting" until it finishes; quitting does not wait for these background steps.
+Installed Windows and macOS apps offer launch-at-login and automatic protection switches in Protection configuration. Development previews do not register login items. Closing the window keeps the background process running. Use the app or tray menu to quit and restore managed settings.
 
 ### Reset Claude Desktop
 
@@ -152,26 +145,7 @@ Tauri 2 desktop development requires Rust stable, Windows C++ Build Tools and Wi
 
 Publish a higher `v<version>` stable GitHub Release with the matching platform packages to make it discoverable. Drafts and prereleases are excluded. The app distinguishes missing packages, unsupported platforms and failed checks, and does not automatically install or restart. Quit normally and wait for configuration restoration before installing an update. Forks can set the backend environment variable `CHECKCC_UPDATE_REPOSITORY=owner/repository` to use their own public releases with the existing asset names.
 
-See the [0.2.7 release notes](docs/releases/v0.2.7.md).
-
-## Contact and Support
-
-<table>
-  <tr>
-    <th>WeChat contact</th>
-    <th>WeChat Pay</th>
-  </tr>
-  <tr>
-    <td align="center">
-      <a href="docs/images/wechat-contact.jpg"><img src="docs/images/wechat-contact.jpg" width="240" alt="Maintainer's WeChat contact QR code"></a><br>
-      Add the maintainer on WeChat to talk about EnvGuardCC or share feedback.
-    </td>
-    <td align="center">
-      <a href="docs/images/wechat-payment.jpg"><img src="docs/images/wechat-payment.jpg" width="240" alt="WeChat Pay QR code for supporting EnvGuardCC"></a><br>
-      Scan with WeChat Pay to support development and maintenance.
-    </td>
-  </tr>
-</table>
+See the [0.3.1 release notes](docs/releases/v0.3.1.md).
 
 ## Contributors
 
