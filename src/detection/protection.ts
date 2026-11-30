@@ -8,6 +8,7 @@ export type ProtectionReport = {
   systemTimezone?: string | null;
   systemTimezoneError?: string | null;
   systemTimezonePending?: boolean;
+  tun?: { state: 'checking' | 'ready' | 'missing' | 'error'; guardError?: string | null; guardPending?: boolean };
   desiredEnabled?: boolean;
   /** 保护关闭时的 Claude 阻断：active 表示已生效，error 表示未能建立及原因。 */
   history: { at: string; message: string }[]; lastTestAt: string | null; nextTestAt: string | null;
@@ -23,7 +24,7 @@ export async function protectionRequest(action?: string, data: object = {}, sign
   const abort = () => controller.abort(signal?.reason);
   signal?.addEventListener('abort', abort, { once: true });
   if (signal?.aborted) abort();
-  const timer = setTimeout(() => controller.abort(new DOMException('保护操作超时，请重试。', 'TimeoutError')), ['start', 'restart', 'stop', 'test', 'resume'].includes(action ?? '') ? 180000 : 5000);
+  const timer = setTimeout(() => controller.abort(new DOMException('保护操作超时，请重试。', 'TimeoutError')), ['start', 'restart', 'stop', 'test', 'resume'].includes(action ?? '') ? 180000 : action === 'enable-tun' ? 25000 : 5000);
   try {
     const response = await fetch(`${helperUrl}/protection`, {
       method: action ? 'POST' : 'GET',

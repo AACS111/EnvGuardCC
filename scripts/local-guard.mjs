@@ -528,13 +528,15 @@ export function createLocalGuard({
     }
   }
 
-  async function release({ quiet = false, force = false } = {}) {
-    if (gatekeeper) {
-      await gatekeeper.setBlocked(false);
-    }
+  async function release({ quiet = false, force = false, canUnblock = () => true } = {}) {
+    const unblock = async () => {
+      if (!canUnblock()) throw new Error('虚拟网卡状态已变化，请重新检测后再启动保护。');
+      await gatekeeper?.setBlocked(false);
+    };
     const existing = await currentHostsContent();
     const hostsHadBlock = hasHostsBlock(existing);
     if (!force && !hostsHadBlock && !active && lastTargets.length === 0) {
+      await unblock();
       lastError = null;
       return await inspect();
     }
@@ -550,6 +552,7 @@ export function createLocalGuard({
         await writePosixHosts(hostsPath, nextHosts);
       }
       if (hasHostsBlock(await currentHostsContent())) throw new Error('本机防误连 hosts 区块仍未清除。');
+      await unblock();
       active = false;
       lastTargets = [];
       lastError = null;
@@ -577,6 +580,7 @@ export function createLocalGuard({
     inspect,
     engage,
     release,
+    blockProxy: () => gatekeeper?.setBlocked(true),
     shutdown,
     isEnabled: () => true,
   };

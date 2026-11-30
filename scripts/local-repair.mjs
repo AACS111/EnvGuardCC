@@ -22,6 +22,7 @@ import { HELPER_PROTOCOL, assertCurrentHelper, shutdownHelper } from "./helper-c
 import { createTimezoneStatusReader } from "./timezone-status.mjs";
 import { createLocalGuard } from "./local-guard.mjs";
 import { createLocalGatekeeper } from "./local-gatekeeper.mjs";
+import { createWindowsTun } from "./windows-tun.mjs";
 import { GUARD_SITE_PRESETS, readGuardSitesSync, saveGuardSites } from "./guard-sites.mjs";
 
 const port = 3001;
@@ -104,8 +105,9 @@ const localGatekeeper = createLocalGatekeeper({
   resolveUpstream: selectProxy,
   takeoverSystemProxy: false,
 });
-const localGuard = createLocalGuard({ stateDir, gatekeeper: localGatekeeper });
-const protection = createProtectionService({ stateDir, runtime: environmentRuntime, browserCloak, currentZone, setZone, restoreTimezone: process.platform === "darwin" ? restoreSavedTimezone : undefined, canTest: () => !changing && !protectionChanging && !closing, detectExit: sampleExit, localGuard });
+let localGuard;
+let protection;
+const tun = process.platform === 'win32' ? createWindowsTun() : null;
 async function readBackup() {
   try {
     const value = JSON.parse(await readFile(backupFile, "utf8"));
@@ -250,6 +252,7 @@ async function handleRequest(req, res) {
     if (process.platform === "darwin" && operation?.action !== "open") return send(409, { error: "Mac 客户端仅支持显式普通打开，不支持托管启动。" });
     const protectionState = protection.report();
     if (process.platform !== "darwin" && (!protectionState.enabled || !["active", "partial"].includes(protectionState.phase))) return send(409, { error: "请先开启保护，再启动 Claude。" });
+    if (tun && tun.status().state !== 'ready') return send(409, { error: '请先开启虚拟网卡并确认路由，再启动 Claude。' });
     changing = true;
     try {
       const body = operation;
@@ -269,6 +272,13 @@ async function handleRequest(req, res) {
     if (!req.headers["content-type"]?.startsWith("application/json")) return send(415, { error: "必须使用 JSON。" });
     try {
       const body = await parseBody(req);
+      if (body.action === 'enable-tun') {
+        if (!tun) return send(400, { error: '一键开启虚拟网卡仅支持 Windows。' });
+        if (changing || protectionChanging) return send(409, { error: '配置正在执行，请稍后重试。' });
+        changing = true;
+        try { await tun.enable(); return send(200, protection.report()); }
+        finally { changing = false; }
+      }
       if (body.action === "observe") return send(200, protection.observe(body));
       if (body.action === "monitor") return send(200, await protection.monitor(body.enabled, body.intervalMs));
       if (body.action === 'startup') {
@@ -421,6 +431,7 @@ async function handleRequest(req, res) {
     try {
       const body = await parseBody(req);
       if (req.url === "/browser-cloak") {
+        if (body.launch === true && tun && tun.status().state !== 'ready') return send(409, { error: '请先开启虚拟网卡并确认路由，再打开受管浏览器。' });
         if (body.launch === true && !protection.report().enabled && localGuard.isEnabled()) {
           return send(409, { error: "已开启本地防误连：请先启动环境防护后再打开受管浏览器。" });
         }
@@ -501,7 +512,9 @@ const server = http.createServer((req, res) => {
 server.requestTimeout = 120000;
 server.headersTimeout = 10000;
 server.on("error", (error) => { if (error.code !== "EADDRINUSE") console.error(`[repair] ${error.code}: ${error.message}`); });
-export async function startRepairHelper(listenPort = port, { readTimezone = readSystemTimezone } = {}) {
+export async function startRepairHelper(listenPort = port, { readTimezone = readSystemTimezone, createGuard = createLocalGuard } = {}) {
+  localGuard = createGuard({ stateDir, gatekeeper: localGatekeeper });
+  protection = createProtectionService({ stateDir, runtime: environmentRuntime, browserCloak, currentZone, setZone, restoreTimezone: process.platform === "darwin" ? restoreSavedTimezone : undefined, canTest: () => !changing && !protectionChanging && !closing, detectExit: sampleExit, localGuard, tun });
   timezoneReader = readTimezone;
   try {
     // Never silently abandon an active routing configuration from an older version.
@@ -511,8 +524,18 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
     await new Promise((resolve, reject) => { server.once("error", reject); server.listen(listenPort, "127.0.0.1", resolve); });
     await protection.recover();
+    if (tun) await localGatekeeper.setBlocked(true);
     await localGatekeeper.start();
-    if (protection.report().enabled) {
+    if (tun) {
+      void protection.armGuard().catch(() => {});
+      const checkTun = () => {
+        if (!closing) void protection.checkTun().catch(error => console.error('虚拟网卡检测：', error.message));
+      };
+      checkTun();
+      const timer = setInterval(checkTun, 5000);
+      timer.unref();
+      server.once('close', () => clearInterval(timer));
+    } else if (protection.report().enabled) {
       await localGatekeeper.setBlocked(false).catch(() => {});
     }
     await legacyClaudeProxy.restore();

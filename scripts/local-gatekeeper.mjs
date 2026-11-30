@@ -198,7 +198,8 @@ export function createLocalGatekeeper({
   const backupFile = backupPathFor(stateDir);
   let server = null;
   let stopping = null;
-  const tunnels = new Set();
+  const tunnels = new Map();
+  const requests = new Map();
   let listenPort = null;
   let blocked = true;
   let watchdog = null;
@@ -390,17 +391,17 @@ export function createLocalGatekeeper({
 
   function handleConnect(req, clientSocket, head) {
     clientSocket.on('error', () => {});
-    tunnels.add(clientSocket);
-    clientSocket.once('close', () => tunnels.delete(clientSocket));
     const target = parseAuthority(req.url);
     if (!target) {
       clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
       return;
     }
     if (blocked && isBlockedHost(target.host, resolveSuffixes())) {
-      clientSocket.end('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nBlocked by EnvGuardCC local guard (protection is off).');
+      clientSocket.end('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nBlocked by EnvGuardCC local guard.');
       return;
     }
+    tunnels.set(clientSocket, target.host);
+    clientSocket.once('close', () => tunnels.delete(clientSocket));
     const upstream = getUpstream();
     const connectPromise = upstream
       ? (upstream.url.protocol === 'socks5:'
@@ -439,9 +440,11 @@ export function createLocalGatekeeper({
     }
     if (blocked && isBlockedHost(targetUrl.hostname, resolveSuffixes())) {
       res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' });
-      res.end('Blocked by EnvGuardCC local guard (protection is off).');
+      res.end('Blocked by EnvGuardCC local guard.');
       return;
     }
+    requests.set(res, targetUrl.hostname);
+    res.once('close', () => requests.delete(res));
     const upstream = getUpstream();
     const headers = { ...req.headers };
     delete headers['proxy-connection'];
@@ -515,6 +518,11 @@ export function createLocalGatekeeper({
 
   async function setBlocked(nextBlocked) {
     blocked = Boolean(nextBlocked);
+    if (blocked && (tunnels.size || requests.size)) {
+      const suffixes = resolveSuffixes();
+      for (const [socket, host] of tunnels) if (isBlockedHost(host, suffixes)) socket.destroy();
+      for (const [response, host] of requests) if (isBlockedHost(host, suffixes)) response.destroy();
+    }
     if (blocked && server && !systemProxyActive) {
       await applySystemProxyTakeover().catch(() => {});
     } else if (server && systemProxyActive) {
@@ -533,7 +541,7 @@ export function createLocalGatekeeper({
       if (!active) return;
       const closed = new Promise(resolve => active.close(resolve));
       active.closeAllConnections?.();
-      for (const socket of tunnels) socket.destroy();
+      for (const socket of tunnels.keys()) socket.destroy();
       await closed;
     })().finally(() => { stopping = null; });
     return stopping;

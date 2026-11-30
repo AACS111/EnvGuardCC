@@ -39,18 +39,46 @@ export function targetFromExit(exit) {
   };
 }
 
-export function createProtectionService({ stateDir, runtime, browserCloak, currentZone, setZone, restoreTimezone, canTest, detectExit, localGuard, platform = process.platform, gatewayRequest = gateway }) {
+export function createProtectionService({ stateDir, runtime, browserCloak, currentZone, setZone, restoreTimezone, canTest, detectExit, localGuard, tun, platform = process.platform, gatewayRequest = gateway }) {
   const profileFile = path.join(stateDir, 'region-profile.json');
   const timezoneBackup = path.join(stateDir, 'timezone-backup.json');
   const policyFile = path.join(stateDir, 'environment-policy.json');
   const gateway = gatewayRequest;
   let browserIssues = [];
+  let guardError = null;
+  let guardPending = true;
+  let tunnelStop;
+  const tunReady = () => tun?.status().state === 'ready';
+  const requireTun = async () => {
+    const { state } = await tun.refresh();
+    if (state !== 'ready') throw new Error(state === 'error' ? '无法确认虚拟网卡路由，请检查 Windows 网络状态。' : '请先在代理客户端开启虚拟网卡并启用自动路由。');
+  };
+  const releaseGuard = async (options) => {
+    try { await localGuard?.release(options); guardError = null; }
+    catch (error) { throw new Error('本地防误连放行失败：' + error.message, { cause: error }); }
+  };
+  const engageGuard = async () => {
+    guardPending = true;
+    try { await localGuard?.engage(); guardError = null; }
+    catch (error) { guardError = error.message; throw error; }
+    finally { guardPending = false; }
+  };
   const browserErrors = report => [...report.results.filter(result => result.state !== "verified").map(result => result.detail), ...(report.requestProbe?.state !== "verified" ? [report.requestProbe?.detail || "浏览器实际请求尚未验证。"] : [])];
   const session = new ProtectionSession({
     stateDir, canTest,
+    tunStatus: tun && (() => ({ ...tun.status(), guardError, guardPending })),
     beforeActivate: async () => {
-      try { await localGuard?.release(); }
-      catch (error) { throw new Error('本地防误连放行失败：' + error.message, { cause: error }); }
+      if (tun) await requireTun();
+      else await releaseGuard();
+    },
+    afterApply: async ({ signal } = {}) => {
+      if (!tun) return;
+      await requireTun();
+      signal?.throwIfAborted();
+      await releaseGuard({ canUnblock: () => tunReady() && !signal?.aborted });
+    },
+    beforeRestore: async ({ shutdown = false }) => {
+      if (tun && !shutdown) await engageGuard();
     },
     detect: async () => {
       const exit = detectExit ? await detectExit() : (await collectNetworkDiagnostics(new URL(process.env.CHECKCC_UPSTREAM || 'https://api.anthropic.com'), { signalId: 'country', proxy: selectedProxy({ stateDir }) })).exit;
@@ -117,7 +145,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       if (localGuard) {
         if (shutdown) {
           await attempt('本地防误连释放', () => localGuard.release());
-        } else if (localGuard.isEnabled()) {
+        } else if (!tun && localGuard.isEnabled()) {
           await attempt('本地防误连启用', () => localGuard.engage());
         }
       }
@@ -136,6 +164,18 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       return job;
     },
   });
+  session.armGuard = () => session.serialize(engageGuard);
+  session.checkTun = async () => {
+    if (!tun) return;
+    await tun.refresh();
+    if (tunReady() || !session.state.enabled) return;
+    if (!tunnelStop) {
+      const blocked = localGuard?.blockProxy?.();
+      session.event('虚拟网卡路由不可用，已停止放行并关闭环境防护');
+      tunnelStop = Promise.all([session.stop(), blocked]).finally(() => { tunnelStop = undefined; });
+    }
+    await tunnelStop;
+  };
   session.refreshBrowser = report => {
     const remaining = session.report().issues.filter(issue => !browserIssues.includes(issue));
     browserIssues = browserErrors(report);

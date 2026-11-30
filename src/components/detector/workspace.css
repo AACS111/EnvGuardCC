@@ -182,6 +182,13 @@
 .workspace-alert__action { flex: 0 0 auto; padding: 2px 8px; border: 1px solid currentColor; border-radius: 6px; color: inherit; background: transparent; font-size: var(--workspace-body); font-weight: 600; cursor: pointer; }
 .workspace-alert__action:hover { background: rgb(0 0 0 / 0.05); }
 .workspace-alert__action:focus-visible { outline: 2px solid var(--repair-focus); outline-offset: 2px; }
+.workspace-tun-alert { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; }
+.workspace-tun-alert::before { align-self: start; background: currentColor; }
+@media (max-width: 540px) {
+  .workspace-tun-alert { grid-template-columns: auto minmax(0, 1fr); }
+  .workspace-tun-alert > button { grid-column: 2; justify-self: start; }
+}
+@media (pointer: coarse) { .workspace-tun-alert > button { min-height: 44px; } }
 .workspace-field-warning { color: var(--repair-danger); font-weight: 600; }
 .workspace-notices-restore { display: flex; justify-content: flex-end; margin: -4px 0 8px; }
 .workspace-notices-restore__button { padding: 0; border: 0; color: var(--repair-muted); background: transparent; font-size: var(--workspace-body); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }

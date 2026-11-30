@@ -34,6 +34,20 @@ const workspace = (phase, props = {}) => {
 };
 const button = (phase, props = {}) => workspace(phase, props).match(/<button[^>]*class="repair-button workspace-power"[^>]*>[^<]*<\/button>/)[0];
 
+test('左侧工作台保留自建节点推荐入口', () => {
+  const sidebar = workspace('idle').match(/<aside class="workspace-sidebar">([\s\S]+?)<\/aside>/)?.[1];
+  assert.equal(sidebar?.includes('自建节点推荐'), true);
+});
+
+test('虚拟网卡未就绪时显示一键开启横幅并阻止启动防护', () => {
+  const report = { phase: 'idle', enabled: false, tun: { state: 'missing' }, issues: [], history: [] };
+  const html = workspace('idle', { report });
+  assert.match(html, /role="alert"><strong>虚拟网卡未开启或尚未接管路由/);
+  assert.match(html, /一键开启虚拟网卡/);
+  assert.match(button('idle', { report }), /\bdisabled\b/);
+  assert.doesNotMatch(workspace('idle', { report: { ...report, tun: { state: 'ready' } } }), /一键开启虚拟网卡/);
+});
+
 test('侧栏提供更新入口与当前版本，未检查时不宣称已是最新或可更新', () => {
   const html = workspace('idle');
   assert.match(html, /class="workspace-text-link workspace-update__button" aria-haspopup="dialog"/);
@@ -226,7 +240,8 @@ test('保护操作等待配置锁，重复浏览器同步共享进行中的结�
   process.env.CHECKCC_GATEWAY_URL = 'http://127.0.0.1:' + gateway.address().port;
   process.env.CHECKCC_STATE_DIR = stateDir;
   const { startRepairHelper } = await import(pathToFileURL(path.join(root, 'scripts/local-repair.mjs')));
-  const helper = await startRepairHelper(0);
+  const createGuard = ({ gatekeeper }) => ({ engage: async () => {}, release: async () => {}, shutdown: gatekeeper.stop, isEnabled: () => true });
+  const helper = await startRepairHelper(0, { createGuard });
   let held;
   t.after(async () => {
     held?.end(); releaseGateway?.();

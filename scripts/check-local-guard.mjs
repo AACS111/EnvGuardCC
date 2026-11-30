@@ -251,6 +251,11 @@ test('ProtectionService 生命周期联动：启动放行、关闭自动阻断�
   const events = [];
   let blocked = true;
   let releaseError;
+  let tunReady = false;
+  const tun = {
+    status: () => ({ state: tunReady ? 'ready' : 'missing' }),
+    refresh: async () => tun.status(),
+  };
   const localGuard = {
     isEnabled: () => true,
     engage: async () => {
@@ -283,10 +288,13 @@ test('ProtectionService 生命周期联动：启动放行、关闭自动阻断�
     },
   };
   const browserCloak = {
-    sync: async () => ({
-      results: [{ target: 'web', state: 'verified', detail: 'ok' }],
-      requestProbe: { state: 'verified', detail: 'ok' },
-    }),
+    sync: async () => {
+      events.push('browser:apply');
+      return {
+        results: [{ target: 'web', state: 'verified', detail: 'ok' }],
+        requestProbe: { state: 'verified', detail: 'ok' },
+      };
+    },
     close: async () => {},
   };
 
@@ -295,6 +303,7 @@ test('ProtectionService 生命周期联动：启动放行、关闭自动阻断�
     runtime,
     browserCloak,
     localGuard,
+    tun,
     platform: 'win32',
     currentZone: async () => zone,
     setZone: async (next) => { zone = next; return next; },
@@ -306,19 +315,39 @@ test('ProtectionService 生命周期联动：启动放行、关闭自动阻断�
     gatewayRequest: async (endpoint) => (endpoint === '/__checkcc/status' ? { cloak: { enabled: false } } : { ok: true }),
   });
 
+  await assert.rejects(service.start('http://localhost:3000'), /虚拟网卡/);
+  assert.equal(service.report().enabled, false);
+  assert.equal(service.report().tun.state, 'missing');
+  assert.equal(blocked, true);
+  assert.ok(!events.includes('guard:release'));
+
+  tunReady = true;
   releaseError = new Error('hosts 写入失败');
   await assert.rejects(service.start('http://localhost:3000'), /本地防误连放行失败.*hosts/);
   assert.equal(service.report().enabled, false);
   assert.equal(blocked, true);
   releaseError = undefined;
+  events.length = 0;
   await service.start('http://localhost:3000');
   assert.equal(blocked, false);
-  assert.deepEqual(events, ['guard:release']);
+  assert.deepEqual(events, ['browser:apply', 'guard:release']);
 
+  tunReady = false;
+  await service.checkTun();
+  assert.equal(blocked, true);
+  assert.equal(service.report().enabled, false);
+  assert.equal(service.report().tun.state, 'missing');
+
+  tunReady = true;
+  await service.checkTun();
+  assert.equal(blocked, true, 'TUN 单独恢复时仍不得放行');
+  await service.start('http://localhost:3000');
+
+  events.length = 0;
   await service.stop('http://localhost:3000');
   assert.equal(blocked, true);
   assert.ok(events.includes('browser:close'));
-  assert.equal(events[events.length - 1], 'guard:engage');
+  assert.equal(events[0], 'guard:engage');
 
   await service.start('http://localhost:3000');
   events.length = 0;

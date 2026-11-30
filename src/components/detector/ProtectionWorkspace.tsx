@@ -4,6 +4,7 @@ import { DocumentationDialog } from './DocumentationDialog';
 import { AppUpdateNotice } from './AppUpdateNotice';
 import { WorkspaceIcon, type WorkspaceIconName } from './WorkspaceIcon';
 import { WorkspaceSettingsDialog } from './WorkspaceSettingsDialog';
+import { VpsRecommendDialog } from './VpsRecommendDialog';
 import { BrowserCloakStatus } from './BrowserCloakStatus';
 import { ProtectionFlow } from './ProtectionFlow';
 import type { BrowserCloakExecution } from '@/detection/environment-runtime';
@@ -16,7 +17,7 @@ import { EnvironmentIcon } from './EnvironmentIcon';
 import { ScoreMeter } from './ScoreMeter';
 import { exitNetworkType } from '@/detection/network-type';
 import { proxyPort } from '@/detection/external-proxy';
-import { useState, useSyncExternalStore } from 'react';
+import { useRef, useState, useSyncExternalStore } from 'react';
 import type { SignalView } from '@/detection/client-engine';
 import { windowsTimezoneFor, type ExitGeo, type ExitTarget } from '@/detection/exit-geo';
 import type { ProtectionReport } from '@/detection/protection';
@@ -31,12 +32,47 @@ type Props = {
   browser: SignalView[]; claude: SignalView[]; signals: SignalView[]; cards: ReactNode;
   filter: string; search: string; onFilter: (value: string) => void; onSearch: (value: string) => void;
   onToggle: () => void; onStop: () => void; onMonitor: (enabled: boolean, intervalMs: number) => void; onRefresh: () => void; onRepair?: () => void; onSelect: (id: string) => void;
+  onEnableTun: () => Promise<unknown>;
   proxyAddress: string | null;
   onProxyAddress: (address: string | null) => void;
   onProxyChanged: () => void;
   browserCloak?: BrowserCloakExecution | null; linkingBrowser?: boolean; onLinkBrowser?: () => void; onOpenBrowserPicker?: () => void;
 };
 type WorkspaceNotice = { id: string; message: string; tone: 'info' | 'warning' | 'error'; action?: { label: string; onClick: () => void } };
+
+function TunAlert({ tun, busy, text, onEnable, onReady }: {
+  tun: NonNullable<ProtectionReport['tun']>; busy: boolean;
+  text: (cn: string, en: string) => string; onEnable: () => Promise<unknown>; onReady: () => void;
+}) {
+  const [enabling, setEnabling] = useState(false);
+  const [failure, setFailure] = useState('');
+  const checking = tun.state === 'checking';
+  const title = enabling ? text('正在开启虚拟网卡并复检', 'Enabling TUN and checking routes')
+    : checking ? text('正在检查虚拟网卡路由', 'Checking TUN routing')
+    : tun.state === 'missing' ? text('虚拟网卡未开启或尚未接管路由', 'TUN is off or does not have an active route')
+      : tun.state === 'error' ? text('无法确认虚拟网卡路由', 'Could not verify TUN routing')
+        : text('本地防误连拦截未完整生效', 'Local blocking is incomplete');
+  const enable = async () => {
+    setFailure('');
+    setEnabling(true);
+    try { await onEnable(); onReady(); }
+    catch (error) { setFailure(error instanceof Error ? error.message : String(error)); }
+    finally { setEnabling(false); }
+  };
+  const tone = checking || enabling ? 'info' : 'error';
+  return <div className="workspace-notices" data-tone={tone}>
+    <div className="workspace-alert workspace-tun-alert" data-tone={tone}>
+      <p role={tone === 'info' ? 'status' : 'alert'}>
+        <strong>{title}</strong><br />
+        {tun.guardError ? text(`本机拦截设置失败：${tun.guardError}`, `Local blocking could not be configured: ${tun.guardError}`)
+          : text('Claude 等受保护站点需要虚拟网卡和环境防护同时开启。', 'Protected sites such as Claude require both TUN and environment protection.')}
+        {failure && <><br />{failure}</>}
+      </p>
+      {!checking && tun.state !== 'ready' && <button type="button" className="workspace-alert__action" disabled={busy || enabling} aria-busy={enabling} onClick={() => void enable()}>{enabling ? text('正在开启并复检…', 'Enabling and checking…') : text('一键开启虚拟网卡', 'Enable TUN')}</button>}
+    </div>
+  </div>;
+}
+
 const NOTICE_DISMISS_KEY = 'envguardcc.dismissed-workspace-notices';
 const REPOSITORY = 'https://github.com/AACS111/EnvGuardCC';
 const EMPTY_DISMISSED: string[] = [];
@@ -107,10 +143,14 @@ export function ProtectionWorkspace(props: Props) {
   const [tab, setTab] = useState('basic');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [docsOpen, setDocsOpen] = useState(false);
+  const [vpsOpen, setVpsOpen] = useState(false);
   const [onlyChanges, setOnlyChanges] = useState(true);
   const [compareSide, setCompareSide] = useState<'browser' | 'claude'>('browser');
+  const powerButton = useRef<HTMLButtonElement>(null);
   const compact = useSyncExternalStore(subscribeNavigation, compactNavigation, () => false);
   const protectionEnabled = Boolean(report?.enabled);
+  const tun = connected ? report?.tun : undefined;
+  const tunUnavailable = Boolean(tun && tun.state !== 'ready');
   const turnOff = stopping || (!starting && (protectionEnabled || report?.phase === 'restore_failed'));
   const action = starting ? text('启动中', 'Starting') : stopping ? text('重试关闭', 'Retry stop') : turnOff ? text('关闭环境防护', 'Stop environment protection') : text('启动环境防护', 'Start environment protection');
   const tabs = [['basic', text('概览', 'Overview')], ['tests', text('测试项目', 'Test items')], ['compare', text('保护对比', 'Comparison')]];
@@ -174,7 +214,7 @@ export function ProtectionWorkspace(props: Props) {
   ] as (WorkspaceNotice | null)[]).filter((item): item is WorkspaceNotice => item !== null && !(item.tone === 'warning' && dismissedNotices.includes(item.id)));
   const noticeTone = noticeItems.some((item) => item.tone === 'error') ? 'error' : noticeItems.some((item) => item.tone === 'warning') ? 'warning' : 'info';
 
-  const flowHasError = Boolean(error || !connected || report?.phase === 'restore_failed' || report?.phase === 'restart_required' || timezoneMismatch);
+  const flowHasError = Boolean(error || !connected || tunUnavailable || tun?.guardError || report?.phase === 'restore_failed' || report?.phase === 'restart_required' || timezoneMismatch);
   const flowTone = flowHasError ? 'danger' : protectionEnabled ? 'ok' : 'muted';
   const flowStatusTitle = !connected
     ? text('本机服务未连接', 'Local service disconnected')
@@ -182,12 +222,13 @@ export function ProtectionWorkspace(props: Props) {
       ? text('正在启动环境防护…', 'Starting environment protection…')
       : stopping
         ? text('正在关闭并恢复配置…', 'Stopping and restoring settings…')
-        : protectionEnabled
+        : protectionEnabled && !tunUnavailable
           ? (timezoneMismatch ? text('防护已开启 · 时区待对齐', 'Protection on · timezone mismatch') : text('环境防护已开启', 'Environment protection active'))
-          : text('环境防护未开启 · 防误连拦截中', 'Protection off · local guard active');
-  const flowStatusSubtitle = protectionEnabled
+          : tun ? text('尚未满足站点放行条件', 'Site access requirements not met') : text('环境防护未开启 · 防误连拦截中', 'Protection off · local guard active');
+  const flowStatusSubtitle = protectionEnabled && !tunUnavailable
     ? text('已同步目标环境与当前网络出口，可随时查看检测结果', 'Target environment and current network exit are synced')
-    : text('未开启防护时阻止 Claude 误连，开启后自动放行并适配环境', 'Blocks unguarded Claude access while off; enables and adapts when on');
+    : tun ? text('虚拟网卡和环境防护均就绪后，才会放行 Claude 等受保护站点。', 'Protected sites such as Claude require both an active TUN and environment protection.')
+      : text('未开启防护时阻止 Claude 误连，开启后自动放行并适配环境', 'Blocks unguarded Claude access while off; enables and adapts when on');
   const exitLabel = report?.target?.countryName ?? geo?.countryName ?? null;
 
   return <section className="protection-workspace">
@@ -197,7 +238,7 @@ export function ProtectionWorkspace(props: Props) {
         <button type="button" className="repair-button workspace-mobile-settings" aria-label={text('设置', 'Settings')} aria-haspopup="dialog" onClick={() => setSettingsOpen(true)}><WorkspaceIcon name="settings" /></button>
         <span className="workspace-connection" data-connected={connected}><span aria-hidden="true" />{connected ? text('本机服务已连接', 'Local service connected') : text('本机服务未连接', 'Local service disconnected')}</span>
         <button type="button" className="repair-button repair-button--primary" disabled={busy || checking} aria-busy={checking} onClick={props.onRefresh}>{checking ? text('检测中…', 'Checking…') : text('检测', 'Check')}</button>
-        <button type="button" className="repair-button workspace-power" data-enabled={protectionEnabled} onClick={turnOff ? props.onStop : props.onToggle} aria-busy={stopping || starting} aria-label={text('环境防护：', 'Environment protection: ') + action}>{action}</button>
+        <button ref={powerButton} type="button" className="repair-button workspace-power" data-enabled={protectionEnabled} onClick={turnOff ? props.onStop : props.onToggle} disabled={tunUnavailable && !turnOff && !starting} aria-busy={stopping || starting} aria-label={text('环境防护：', 'Environment protection: ') + action}>{action}</button>
       </div>
     </header>
     <aside className="workspace-sidebar">
@@ -209,6 +250,7 @@ export function ProtectionWorkspace(props: Props) {
         }}><WorkspaceIcon name={id as WorkspaceIconName} /><span className="workspace-tab-label">{label}</span>{id === 'tests' && <span className="workspace-nav-count">{signals.length}</span>}</button>)}
       </div>
       <div className="workspace-side-footer">
+        <button type="button" className="workspace-text-link" aria-haspopup="dialog" onClick={() => setVpsOpen(true)}><WorkspaceIcon name="server" />{text('自建节点推荐', 'Self-host a node')}</button>
         <AppUpdateNotice locale={locale} connected={connected} />
         <button type="button" className="workspace-text-link" aria-haspopup="dialog" onClick={() => setSettingsOpen(true)}><WorkspaceIcon name="settings" />{text('设置', 'Settings')}</button>
         <div className="workspace-side-links">
@@ -220,6 +262,7 @@ export function ProtectionWorkspace(props: Props) {
     </aside>
     <div className="workspace-main">
       <div className="workspace-content">
+        {tun && (tunUnavailable || tun.guardError) && <TunAlert tun={tun} busy={busy} text={text} onEnable={props.onEnableTun} onReady={() => requestAnimationFrame(() => powerButton.current?.focus())} />}
         <header className="workspace-page-heading">
           <div>
             <h1>{tabs.find(([id]) => id === tab)?.[1]}</h1>
@@ -229,7 +272,8 @@ export function ProtectionWorkspace(props: Props) {
           <ProtectionFlow
             locale={locale}
             connected={connected}
-            protectionEnabled={protectionEnabled}
+            protectionEnabled={protectionEnabled && !tunUnavailable}
+            guardUnverified={Boolean(tun?.guardPending || tun?.guardError || tun?.state === 'checking')}
             starting={starting}
             stopping={stopping}
             timezoneMismatch={timezoneMismatch}
@@ -317,5 +361,6 @@ export function ProtectionWorkspace(props: Props) {
     </div>
     {settingsOpen && <WorkspaceSettingsDialog locale={locale} onClose={() => setSettingsOpen(false)} report={report} connected={connected} busy={busy} onMonitor={props.onMonitor} onProxyAddress={props.onProxyAddress} onProxyChanged={props.onProxyChanged} dismissedNoticeCount={dismissedNotices.length} onRestoreNotices={restoreDismissedNotices} />}
     {docsOpen && <DocumentationDialog locale={locale} onClose={() => setDocsOpen(false)} />}
+    {vpsOpen && <VpsRecommendDialog locale={locale} onClose={() => setVpsOpen(false)} />}
   </section>;
 }

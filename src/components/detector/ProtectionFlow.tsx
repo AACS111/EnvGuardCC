@@ -113,6 +113,7 @@ export type ProtectionFlowProps = {
   locale: LocaleCode;
   connected: boolean;
   protectionEnabled: boolean;
+  guardUnverified?: boolean;
   starting: boolean;
   stopping: boolean;
   timezoneMismatch: boolean;
@@ -154,6 +155,10 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
   const motion = useSyncExternalStore(subscribeMotion, canAnimate, () => false);
   const transitioning = starting || stopping;
   const active = protectionEnabled && connected && !stopping;
+  const guardUnknown = !connected || props.guardUnverified;
+  const guardBadge = guardUnknown ? text('未确认', 'Unverified') : active ? text('已放行', 'Allowed') : text('拦截中', 'Blocking');
+  const guardLabel = guardUnknown ? text('本地拦截状态待确认', 'Local blocking status is unverified')
+    : active ? text('受保护通道已就绪', 'Protected session ready') : text('Claude 直连已阻断', 'Direct Claude access blocked');
 
   // 实时时钟（客户端每秒更新；服务端渲染占位，避免 hydration mismatch）
   const [clockText, setClockText] = useState<string>('--:--:--');
@@ -609,20 +614,20 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
           <button
             type="button"
             className="gflow-card gflow-card--accent"
-            title={active ? text('点击查看本次保护对比', 'Select to view protection comparison') : text('环境防护未开启时自动阻断 Claude 直连，防止暴露本机环境', 'Automatically blocks direct Claude access while protection is off')}
+            title={guardLabel}
             onClick={onOpenCompare}
           >
             <span className="gflow-card__top">
               <span>{text('本地防误连', 'Local guard')}</span>
-              <span className="gflow-guard-badge">{active ? text('已放行', 'Allowed') : text('拦截中', 'Blocking')}</span>
+              <span className="gflow-guard-badge">{guardBadge}</span>
             </span>
-            <strong>{active ? text('受保护通道已就绪', 'Protected session ready') : text('Claude 直连已阻断', 'Direct Claude access blocked')}</strong>
+            <strong>{guardLabel}</strong>
           </button>
         </div>
       </div>
 
       <span className="eflow-sr-only">
-        {active ? text('环境防护链路已激活', 'Protection pipeline active') : text('防误连拦截', 'Guard blocking')}
+        {active && !guardUnknown ? text('环境防护链路已激活', 'Protection pipeline active') : guardLabel}
       </span>
     </div>
   );

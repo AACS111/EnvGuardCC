@@ -36,7 +36,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test:protection": "node --test scripts/check-protection-session.mjs scripts/check-protection-controls.cjs scripts/check-protection-reconnect.mjs scripts/check-local-guard.mjs",
+    "test:protection": "node --test scripts/check-protection-session.mjs scripts/check-protection-controls.cjs scripts/check-protection-reconnect.mjs scripts/check-local-guard.mjs scripts/check-windows-tun.mjs",
     "desktop:package": "node scripts/package-desktop.mjs",
     "desktop:installer": "node scripts/package-desktop.mjs && node scripts/build-installer.mjs",
     "license:generator": "node tools/license-generator/server.mjs --open",

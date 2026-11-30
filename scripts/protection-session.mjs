@@ -8,8 +8,8 @@ const AUTO_ADAPT_LIMIT = 5;
 
 // One durable baseline per activation. Re-adaptation must never replace it.
 export class ProtectionSession {
-  constructor({ stateDir, snapshot, apply, restore, detect, test, intervalMs = 60000, canTest = () => true, beforeActivate = async () => {}, beforeTest = async () => {}, afterStop = async () => {} }) {
-    Object.assign(this, { snapshot, apply, restore, detect, test, intervalMs, canTest, beforeActivate, beforeTest, afterStop });
+  constructor({ stateDir, snapshot, apply, restore, detect, test, intervalMs = 60000, canTest = () => true, beforeActivate = async () => {}, afterApply = async () => {}, beforeRestore = async () => {}, beforeTest = async () => {}, afterStop = async () => {}, tunStatus }) {
+    Object.assign(this, { snapshot, apply, restore, detect, test, intervalMs, canTest, beforeActivate, afterApply, beforeRestore, beforeTest, afterStop, tunStatus });
     this.file = path.join(stateDir, 'protection-session.json');
     this.preferenceFile = path.join(stateDir, 'protection-preference.json');
     this.desiredEnabled = false;
@@ -28,7 +28,7 @@ export class ProtectionSession {
     this.applying = null;
     this.autoAdapts = [];
   }
-  report() { return structuredClone({ ...this.state, desiredEnabled: this.desiredEnabled, intervalMs: this.intervalMs, testing: this.testing }); }
+  report() { return structuredClone({ ...this.state, desiredEnabled: this.desiredEnabled, intervalMs: this.intervalMs, testing: this.testing, ...(this.tunStatus ? { tun: this.tunStatus() } : {}) }); }
   async savePreference(enabled, { monitoring = this.state.monitoring, intervalMs = this.intervalMs } = {}) {
     await mkdir(path.dirname(this.preferenceFile), { recursive: true });
     await writeFile(this.preferenceFile + '.tmp', JSON.stringify({ enabled, monitoring, intervalMs }), { mode: 0o600 });
@@ -127,6 +127,8 @@ export class ProtectionSession {
       this.state.target = target;
       this.state.issues = await this.apply(target, origin, { signal });
       signal.throwIfAborted();
+      await this.afterApply({ signal });
+      signal.throwIfAborted();
       await this.savePreference(true);
       this.state.enabled = true;
       this.state.runId = null; this.state.score = null; this.state.alarm = false; this.state.testError = null; this.state.testState = 'pending';
@@ -162,7 +164,10 @@ export class ProtectionSession {
         this.state.phase = 'starting';
         this.state.runId = null; this.state.score = null; this.state.alarm = false;
         this.state.testState = 'pending'; this.state.testError = null;
-        if (wasEnabled) this.state.issues = await this.apply(target, origin);
+        if (wasEnabled) {
+          this.state.issues = await this.apply(target, origin);
+          await this.afterApply();
+        }
         this.state.target = target;
         this.state.phase = this.state.issues.length ? 'partial' : 'active';
         if (background) void this.performTest(target);
@@ -301,6 +306,9 @@ export class ProtectionSession {
     });
   }
   async restorePending(options = {}) {
+    let guardError;
+    try { await this.beforeRestore(options); }
+    catch (error) { guardError = error.message; }
     // 等自动重适配的 apply 落盘，避免恢复与重新适配交叉（关闭后配置又被写回去）。
     if (this.applying) await this.applying.catch(() => {});
     this.applying = null;
@@ -308,12 +316,17 @@ export class ProtectionSession {
     this.state.runId = null; this.state.testError = null; this.state.testState = 'pending';
     clearInterval(this.timer); this.timer = null;
     if (!this.pending) {
-      try { await this.afterStop(options); this.state.phase = 'idle'; this.state.issues = []; }
+      try {
+        await this.afterStop(options);
+        if (guardError) throw new Error(guardError);
+        this.state.phase = 'idle'; this.state.issues = [];
+      }
       catch (error) { this.state.phase = 'restore_failed'; this.state.issues = [error.message]; }
       return;
     }
     try {
       const issues = await this.restore(this.pending.baseline, this.pending.origin, options).catch(error => [error.message]);
+      if (guardError) issues.push(guardError);
       // 时区/浏览器恢复失败不应阻止网络恢复；保留备份供下一次重试。
       try { await this.afterStop({ ...options, baseline: this.pending.baseline }); }
       catch (error) { issues.push(error.message); }
