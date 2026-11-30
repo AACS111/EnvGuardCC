@@ -72,6 +72,11 @@ async function backendFixture(t) {
   const fixture = await mkdtemp(path.join(tmpdir(), 'envguardcc-backend-'));
   t.after(() => rm(fixture, { recursive: true, force: true }));
   for (const directory of ['desktop', 'scripts', 'src/detection', 'src/i18n', 'src/regions']) await cp(path.join(root, directory), path.join(fixture, directory), { recursive: true });
+  const helperSource = path.join(fixture, 'scripts/local-repair.mjs');
+  await writeFile(helperSource, (await readFile(helperSource, 'utf8')).replace(
+    'import { createLocalGuard } from "./local-guard.mjs";',
+    'import { createTestGuard as createLocalGuard } from "./test-fixtures/local-guard.mjs";',
+  ));
   await symlink(path.join(root, 'node_modules'), path.join(fixture, 'node_modules'), 'junction');
   await mkdir(path.join(fixture, 'out')); await writeFile(path.join(fixture, 'out/index.html'), '<head></head>');
   const userData = path.join(fixture, 'data'); await mkdir(userData);

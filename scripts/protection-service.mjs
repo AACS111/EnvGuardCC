@@ -51,7 +51,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   const tunReady = () => tun?.status().state === 'ready';
   const requireTun = async () => {
     const { state } = await tun.refresh();
-    if (state !== 'ready') throw new Error(state === 'error' ? '无法确认虚拟网卡路由，请检查 Windows 网络状态。' : '请先在代理客户端开启虚拟网卡并启用自动路由。');
+    if (state !== 'ready') throw new Error(state === 'error' ? '无法确认虚拟网卡路由，请检查系统网络状态。' : '请先在代理客户端开启虚拟网卡并启用自动路由。');
   };
   const releaseGuard = async (options) => {
     try { await localGuard?.release(options); guardError = null; }

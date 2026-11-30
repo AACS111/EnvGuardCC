@@ -244,7 +244,7 @@ test('本地防误连始终默认开启，并与门卫和 hosts 联动', async (
   assert.equal(await readFile(hostsFile, 'utf8'), '127.0.0.1 localhost\n');
 });
 
-test('ProtectionService 生命周期联动：启动放行、关闭自动阻断并关受管浏览器、退出彻底释放', async (t) => {
+for (const platform of ['win32', 'darwin']) test(`${platform} ProtectionService 生命周期联动：启动放行、关闭自动阻断并关受管浏览器、退出彻底释放`, async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-guard-lifecycle-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -271,7 +271,7 @@ test('ProtectionService 生命周期联动：启动放行、关闭自动阻断�
     },
   };
 
-  let zone = 'China Standard Time';
+  let zone = platform === 'darwin' ? 'Asia/Shanghai' : 'China Standard Time';
   const runtime = {
     policy: {},
     enabled: false,
@@ -304,7 +304,7 @@ test('ProtectionService 生命周期联动：启动放行、关闭自动阻断�
     browserCloak,
     localGuard,
     tun,
-    platform: 'win32',
+    platform,
     currentZone: async () => zone,
     setZone: async (next) => { zone = next; return next; },
     canTest: () => true,
@@ -354,6 +354,35 @@ test('ProtectionService 生命周期联动：启动放行、关闭自动阻断�
   await service.stop({ shutdown: true });
   assert.equal(blocked, false);
   assert.equal(events[events.length - 1], 'guard:release');
+});
+
+test('macOS 系统 hosts 经受限服务启停，不再逐次执行临时提权', async () => {
+  const original = '127.0.0.1 localhost\n192.0.2.1 user.example\n';
+  let hosts = original, available = true, blocked = true;
+  const calls = [];
+  const guard = createLocalGuard({
+    platform: 'darwin',
+    readText: async file => { assert.equal(file, '/etc/hosts'); return hosts; },
+    configureMacGuard: async (engage, domains) => {
+      calls.push([engage, domains]);
+      if (!available) return false;
+      hosts = engage ? applyHostsBlock(hosts, domains) : stripHostsBlock(hosts);
+      return true;
+    },
+    gatekeeper: { setBlocked: async value => { blocked = value; } },
+  });
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await guard.engage()).active, true);
+    assert.equal(blocked, true);
+    assert.equal((await guard.release()).active, false);
+    assert.equal(blocked, false);
+    assert.equal(hosts, original);
+  }
+  assert.deepEqual(calls.filter(([engage]) => !engage), Array(3).fill([false, []]));
+  await guard.engage(); available = false;
+  await assert.rejects(guard.release(), /未包含.*系统服务/);
+  assert.equal(blocked, true);
+  assert.equal(hasHostsBlock(hosts), true, '服务不可用不得误报已放行');
 });
 
 test('Windows 提权工作进程仅首次启动弹窗一次，后续反复启停保护与退出均复用同一会话', async (t) => {

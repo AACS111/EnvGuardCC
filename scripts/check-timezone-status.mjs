@@ -63,7 +63,9 @@ test('HTTP request handler survives timezone and unexpected report failures', as
   process.env.CHECKCC_STATE_DIR = stateDir;
   let unexpected = false;
   const { startRepairHelper } = await import('./local-repair.mjs');
+  const { createTestGuard } = await import('./test-fixtures/local-guard.mjs');
   const helper = await startRepairHelper(0, {
+    createGuard: createTestGuard,
     readTimezone: async () => { throw new Error('injected timezone failure'); },
   });
   t.after(async () => {

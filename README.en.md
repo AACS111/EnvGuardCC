@@ -6,16 +6,16 @@ A Claude runtime environment inspection and protection workspace with browser an
 
 ## Download
 
-- [Apple Silicon Mac DMG](https://github.com/AACS111/EnvGuardCC/releases/download/v0.2.7/EnvGuardCC-0.2.7-arm64.dmg)
-- [Apple Silicon Mac ZIP](https://github.com/AACS111/EnvGuardCC/releases/download/v0.2.7/EnvGuardCC-macOS-arm64.zip)
-- [Windows x64 installer (.exe)](https://github.com/AACS111/EnvGuardCC/releases/download/v0.2.7/EnvGuardCC-Setup-0.2.7.exe)
-- [Windows x64 portable package (.zip)](https://github.com/AACS111/EnvGuardCC/releases/download/v0.2.7/EnvGuardCC-Windows-x64.zip)
-- [SHA-256 checksums](https://github.com/AACS111/EnvGuardCC/releases/download/v0.2.7/SHA256SUMS.txt) · [All releases](https://github.com/AACS111/EnvGuardCC/releases)
+- [Apple Silicon Mac DMG](https://github.com/AACS111/EnvGuardCC/releases/download/v0.3.1/EnvGuardCC-0.3.1-arm64.dmg)
+- [Apple Silicon Mac ZIP](https://github.com/AACS111/EnvGuardCC/releases/download/v0.3.1/EnvGuardCC-macOS-arm64.zip)
+- [Windows x64 installer (.exe)](https://github.com/AACS111/EnvGuardCC/releases/download/v0.3.1/EnvGuardCC-Setup-0.3.1.exe)
+- [Windows x64 portable package (.zip)](https://github.com/AACS111/EnvGuardCC/releases/download/v0.3.1/EnvGuardCC-Windows-x64.zip)
+- [SHA-256 checksums](https://github.com/AACS111/EnvGuardCC/releases/download/v0.3.1/SHA256SUMS.txt) · [All releases](https://github.com/AACS111/EnvGuardCC/releases)
 
 Run the installer directly, or extract the entire portable package and launch EnvGuardCC.exe with its accompanying files. Both packages include Node.js. Windows also needs system WebView2; the installer downloads it when missing, while portable users must install it first. The installer is not code-signed.
 
 
-> Version 0.2.7 uses Tauri 2 with the system WebView and bundled Node.js for smaller desktop packages.
+> Version 0.3.1 uses Tauri 2 with the system WebView and bundled Node.js for smaller desktop packages.
 
 ## Screenshots
 
@@ -98,6 +98,8 @@ Open the local URL printed by the terminal. Desktop mode uses port 3030 for its 
 
 Desktop accepts your system proxy or a user-supplied local HTTP, HTTPS, or SOCKS5 endpoint. Open Settings → Local proxy to scan common loopback ports, save a manual endpoint, and check the sampled IP, region, ASN, and response time.
 
+Windows and macOS require verified TUN routes and enabled environment protection before allowing managed access. Enable TUN and automatic routing in your external proxy client first. Route loss stops protection and restores local blocking; restoring TUN alone does not unblock access. Hosts-based blocking does not enforce isolation across every application, remote DNS configuration or existing connection.
+
 
 
 Apple Silicon packages use ad-hoc signing and are not notarized. First launch may need approval in System Settings > Privacy & Security. Build outputs are written to `node_modules/.checkcc-dist`; see the [Mac verification record](docs/MACOS-STAGE4-RESULTS.md) for tested environments and remaining limits.
@@ -125,7 +127,7 @@ MIT. See [LICENSE](LICENSE).
 
 ### System timezone authorization
 
-On macOS 13+, the first protection activation requests system approval to bind its restricted timezone service. Subsequent changes and restoration reuse that service automatically. Source/ad-hoc builds are supported without end-user developer certificates. There is no connection or service-management panel. See [timezone service details](docs/timezone-service.md).
+On macOS 13+, hosts blocking and timezone changes share a restricted, signed XPC system service. Initial installation or a change to the trusted client/service requires administrator approval once; protection stop/start, restoration and application relaunch reuse the installed service. A missing or damaged service may require approval again. Source/ad-hoc builds are supported without end-user developer certificates. See [system service details](docs/timezone-service.md).
 
 ### Desktop startup and background operation
 
@@ -143,7 +145,7 @@ Tauri 2 desktop development requires Rust stable, Windows C++ Build Tools and Wi
 
 Publish a higher `v<version>` stable GitHub Release with the matching platform packages to make it discoverable. Drafts and prereleases are excluded. The app distinguishes missing packages, unsupported platforms and failed checks, and does not automatically install or restart. Quit normally and wait for configuration restoration before installing an update. Forks can set the backend environment variable `CHECKCC_UPDATE_REPOSITORY=owner/repository` to use their own public releases with the existing asset names.
 
-See the [0.2.7 release notes](docs/releases/v0.2.7.md).
+See the [0.3.1 release notes](docs/releases/v0.3.1.md).
 
 ## Contributors
 

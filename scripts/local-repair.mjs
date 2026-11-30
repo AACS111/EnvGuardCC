@@ -5,7 +5,7 @@ import { mkdir, readFile, rename, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createProtectionService } from "./protection-service.mjs";
-import { EnvironmentRuntime } from "./environment-runtime.mjs";
+import { EnvironmentRuntime, validatePolicy } from "./environment-runtime.mjs";
 import { BrowserCloakController } from "./browser-cloak.mjs";
 import { detectInstalledBrowsers, loadBrowserPreference, pickBrowser, saveBrowserPreference } from "./browser-catalog.mjs";
 import { readSystemTimezone, readAutomaticTimezone, setSystemTimezone, validIanaTimezone, sameTimezone, timezoneSupported } from "./system-timezone.mjs";
@@ -23,6 +23,7 @@ import { createTimezoneStatusReader } from "./timezone-status.mjs";
 import { createLocalGuard } from "./local-guard.mjs";
 import { createLocalGatekeeper } from "./local-gatekeeper.mjs";
 import { createWindowsTun } from "./windows-tun.mjs";
+import { createMacTun } from "./macos-tun.mjs";
 import { GUARD_SITE_PRESETS, readGuardSitesSync, saveGuardSites } from "./guard-sites.mjs";
 
 const port = 3001;
@@ -107,7 +108,8 @@ const localGatekeeper = createLocalGatekeeper({
 });
 let localGuard;
 let protection;
-const tun = process.platform === 'win32' ? createWindowsTun() : null;
+let tun;
+const createPlatformTun = () => process.platform === 'win32' ? createWindowsTun() : process.platform === 'darwin' ? createMacTun() : null;
 async function readBackup() {
   try {
     const value = JSON.parse(await readFile(backupFile, "utf8"));
@@ -251,10 +253,10 @@ async function handleRequest(req, res) {
     const operation = await parseBody(req).catch(() => null);
     if (process.platform === "darwin" && operation?.action !== "open") return send(409, { error: "Mac 客户端仅支持显式普通打开，不支持托管启动。" });
     const protectionState = protection.report();
-    if (process.platform !== "darwin" && (!protectionState.enabled || !["active", "partial"].includes(protectionState.phase))) return send(409, { error: "请先开启保护，再启动 Claude。" });
-    if (tun && tun.status().state !== 'ready') return send(409, { error: '请先开启虚拟网卡并确认路由，再启动 Claude。' });
+    if (!protectionState.enabled || !["active", "partial"].includes(protectionState.phase)) return send(409, { error: "请先开启保护，再启动 Claude。" });
     changing = true;
     try {
+      if (tun && (await tun.refresh()).state !== 'ready') return send(409, { error: '请先开启虚拟网卡并确认路由，再启动 Claude。' });
       const body = operation;
       if (!body || (process.platform === "darwin" ? body.action !== "open" : body.action !== "launch")) return send(400, { error: "无效启动操作。" });
       return send(200, await desktopLauncher.launch(protectionState.target));
@@ -273,7 +275,7 @@ async function handleRequest(req, res) {
     try {
       const body = await parseBody(req);
       if (body.action === 'enable-tun') {
-        if (!tun) return send(400, { error: '一键开启虚拟网卡仅支持 Windows。' });
+        if (!tun) return send(400, { error: '当前平台不支持一键开启虚拟网卡。' });
         if (changing || protectionChanging) return send(409, { error: '配置正在执行，请稍后重试。' });
         changing = true;
         try { await tun.enable(); return send(200, protection.report()); }
@@ -431,13 +433,18 @@ async function handleRequest(req, res) {
     try {
       const body = await parseBody(req);
       if (req.url === "/browser-cloak") {
-        if (body.launch === true && tun && tun.status().state !== 'ready') return send(409, { error: '请先开启虚拟网卡并确认路由，再打开受管浏览器。' });
+        if (body.launch === true && tun && (await tun.refresh()).state !== 'ready') return send(409, { error: '请先开启虚拟网卡并确认路由，再打开受管浏览器。' });
         if (body.launch === true && !protection.report().enabled && localGuard.isEnabled()) {
           return send(409, { error: "已开启本地防误连：请先启动环境防护后再打开受管浏览器。" });
         }
         const report = await browserCloak.sync(origin, { launch: body.launch === true, force: body.force === true });
         protection.refreshBrowser(report);
         return send(200, report);
+      }
+      if (req.url === '/environment' && tun) {
+        validatePolicy(body.policy);
+        if (!protection.report().enabled) return send(409, { error: '请先启动环境防护后再接入浏览器。' });
+        if ((await tun.refresh()).state !== 'ready') return send(409, { error: '请先开启虚拟网卡并确认路由，再接入浏览器。' });
       }
       browserCloak.detach();
       const targets = protection.report().enabled ? ([...environmentRuntime.clients.keys()].length ? [...environmentRuntime.clients.keys()] : ["web"]) : undefined;
@@ -512,7 +519,8 @@ const server = http.createServer((req, res) => {
 server.requestTimeout = 120000;
 server.headersTimeout = 10000;
 server.on("error", (error) => { if (error.code !== "EADDRINUSE") console.error(`[repair] ${error.code}: ${error.message}`); });
-export async function startRepairHelper(listenPort = port, { readTimezone = readSystemTimezone, createGuard = createLocalGuard } = {}) {
+export async function startRepairHelper(listenPort = port, { readTimezone = readSystemTimezone, createGuard = createLocalGuard, createTun = createPlatformTun } = {}) {
+  tun = createTun();
   localGuard = createGuard({ stateDir, gatekeeper: localGatekeeper });
   protection = createProtectionService({ stateDir, runtime: environmentRuntime, browserCloak, currentZone, setZone, restoreTimezone: process.platform === "darwin" ? restoreSavedTimezone : undefined, canTest: () => !changing && !protectionChanging && !closing, detectExit: sampleExit, localGuard, tun });
   timezoneReader = readTimezone;

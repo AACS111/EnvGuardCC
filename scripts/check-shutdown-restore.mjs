@@ -166,7 +166,8 @@ test('真实助手可复用退出后仍接受 POST，并能再次完成恢复', 
   } finally {
     if (previousState === undefined) delete process.env.CHECKCC_STATE_DIR; else process.env.CHECKCC_STATE_DIR = previousState;
   }
-  helper = await startRepairHelper(0);
+  const { createTestGuard } = await import('./test-fixtures/local-guard.mjs');
+  helper = await startRepairHelper(0, { createGuard: createTestGuard });
   const headers = { Origin: 'http://localhost:3000', 'X-CheckCC-Client': 'repair-ui', 'Content-Type': 'application/json' };
   const session = await (await fetch(`${helper.url}/session`, { headers })).json();
   const restore = async token => {

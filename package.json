@@ -1,7 +1,7 @@
 {
   "name": "envguardcc",
   "productName": "EnvGuardCC",
-  "version": "0.2.7",
+  "version": "0.3.1",
   "description": "Claude environment checker and account-risk analysis tool.",
   "license": "MIT",
   "homepage": "https://github.com/AACS111/EnvGuardCC",
@@ -36,7 +36,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test:protection": "node --test scripts/check-protection-session.mjs scripts/check-protection-controls.cjs scripts/check-protection-reconnect.mjs scripts/check-local-guard.mjs scripts/check-windows-tun.mjs",
+    "test:protection": "node --test scripts/check-protection-session.mjs scripts/check-protection-controls.cjs scripts/check-protection-reconnect.mjs scripts/check-local-guard.mjs scripts/check-windows-tun.mjs scripts/check-macos-tun.mjs",
     "desktop:package": "node scripts/package-desktop.mjs",
     "desktop:installer": "node scripts/package-desktop.mjs && node scripts/build-installer.mjs",
     "license:generator": "node tools/license-generator/server.mjs --open",

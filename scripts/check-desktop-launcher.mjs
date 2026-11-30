@@ -207,7 +207,8 @@ test('本机启动接口要求会话认证和已开启保护，保护关闭时�
   process.env.CHECKCC_STATE_DIR = stateDir;
   process.env.CHECKCC_PROXY = 'direct';
   const { startRepairHelper } = await import('./local-repair.mjs');
-  const helper = await startRepairHelper(0);
+  const { createTestGuard } = await import('./test-fixtures/local-guard.mjs');
+  const helper = await startRepairHelper(0, { createGuard: createTestGuard });
   t.after(async () => {
     await helper.closeRuntime();
     helper.server.closeAllConnections();

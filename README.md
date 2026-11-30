@@ -23,14 +23,14 @@
 
 ## 下载安装
 
-当前版本 **0.2.7**。请查看 [0.2.7 发布说明](docs/releases/v0.2.7.md)或浏览 [全部版本](https://github.com/AACS111/EnvGuardCC/releases)。
+当前版本 **0.3.1**。请查看 [0.3.1 发布说明](docs/releases/v0.3.1.md)或浏览 [全部版本](https://github.com/AACS111/EnvGuardCC/releases)。
 
 | 平台                  | 安装包                                                                                                    | 其他形式                                                                                              |
 | --------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| Windows x64           | [EXE 安装器](https://github.com/AACS111/EnvGuardCC/releases/download/v0.2.7/EnvGuardCC-Setup-0.2.7.exe)   | [便携 ZIP](https://github.com/AACS111/EnvGuardCC/releases/download/v0.2.7/EnvGuardCC-Windows-x64.zip) |
-| macOS · Apple Silicon | [DMG 安装镜像](https://github.com/AACS111/EnvGuardCC/releases/download/v0.2.7/EnvGuardCC-0.2.7-arm64.dmg) | [应用 ZIP](https://github.com/AACS111/EnvGuardCC/releases/download/v0.2.7/EnvGuardCC-macOS-arm64.zip) |
+| Windows x64           | [EXE 安装器](https://github.com/AACS111/EnvGuardCC/releases/download/v0.3.1/EnvGuardCC-Setup-0.3.1.exe)   | [便携 ZIP](https://github.com/AACS111/EnvGuardCC/releases/download/v0.3.1/EnvGuardCC-Windows-x64.zip) |
+| macOS · Apple Silicon | [DMG 安装镜像](https://github.com/AACS111/EnvGuardCC/releases/download/v0.3.1/EnvGuardCC-0.3.1-arm64.dmg) | [应用 ZIP](https://github.com/AACS111/EnvGuardCC/releases/download/v0.3.1/EnvGuardCC-macOS-arm64.zip) |
 
-[SHA-256 校验值](https://github.com/AACS111/EnvGuardCC/releases/download/v0.2.7/SHA256SUMS.txt)
+[SHA-256 校验值](https://github.com/AACS111/EnvGuardCC/releases/download/v0.3.1/SHA256SUMS.txt)
 
 - **Windows**：运行安装器，或完整解压便携包后运行 `EnvGuardCC.exe`，保留同目录文件。需要系统 WebView2；安装器会在缺失时联网安装，便携版需自行准备。安装包尚未进行代码签名。
 - **macOS**：打开 DMG，将应用拖入 Applications，再从“应用程序”启动。当前采用 ad-hoc 签名，尚未进行 Developer ID 签名和公证；首次打开可能需要在“系统设置 → 隐私与安全性”中允许。
@@ -42,7 +42,7 @@
 2. **选择连接方式**：打开「设置 → 本地代理」，可自动跟随系统网络、扫描并选用本机代理，或手动保存回环地址。
 3. **检查出口**：在「设置 → 出口监测」查看实际出口和探测用时。概览显示当前代理端口。不支持的出口地区会阻止环境防护启动。
 4. **运行检测**：点击顶栏“检测”，先在“概览”查看浏览器与客户端得分，再到“测试项目”检查异常与未判定项。
-5. **按需开启环境防护**：点击“启动环境防护”，按系统提示完成所需授权；使用“启动保护浏览器”打开受管浏览器访问 Claude。
+5. **开启虚拟网卡与环境防护**：先在代理客户端开启 TUN 和自动路由，等待路由核验通过，再点击“启动环境防护”；使用“启动保护浏览器”访问 Claude。macOS 首次安装或更新系统服务时授权一次，后续启停与恢复复用。
 6. **检查效果并退出**：在“保护对比”查看实测变化。关闭环境防护会尝试恢复原始环境配置；要结束后台运行，请从托盘或应用菜单退出。
 
 
@@ -113,13 +113,13 @@
 | 项目                              | Windows x64                | macOS Apple Silicon              |
 | --------------------------------- | -------------------------- | -------------------------------- |
 | Tauri 桌面包与本地工作台          | 提供                       | 提供                             |
-| 严格连接保护                      | 尚未实现 WFP 系统断流      | 可选，限兼容的系统 PF 布局       |
-| 系统时区适配与恢复                | 依赖系统权限               | macOS 13+ 使用授权时区辅助服务   |
+| TUN 与环境防护准入                | 核验实际路由后放行         | 核验运行中的 utun 出口路由后放行 |
+| 系统时区适配与恢复                | 依赖系统权限               | macOS 13+ 复用受限系统服务       |
 | Claude 桌面端启动                 | 能力以本机检测为准         | 普通打开，不等同于受管浏览器保护 |
 
-平台构建成功不代表所有原生功能均已验收。当前 Mac 实测范围为 Apple Silicon、macOS 27.0，不据此声明 Intel 或更旧系统支持。实际场景与尚未验证的项目见[连接保护实现记录](docs/NETWORK-SAFETY-IMPLEMENTATION.md)和 [macOS 阶段四结果](docs/MACOS-STAGE4-RESULTS.md)。
+平台构建成功不代表所有原生功能均已验收。本版已在 macOS 14.4 / Apple Silicon 运行自动回归及构建检查，不据此声明 Intel 或其他系统版本已实测。首次管理员授权后的反复启停、登录启动、睡眠唤醒与旧版升级仍需实机验收，范围见 [Tauri 桌面开发](docs/TAURI-DESKTOP.md)。
 
-- **网络异常处置**：默认仅阻断 Claude 域名，其他直连和代理出口不受影响；断开后的 5 分钟内每 5 秒自动复检，网络一恢复就立即解除，不需要手动点「复检」。选择“阻断全部网络”才使用严格断流能力，受平台支持范围限制。
+- **网络异常处置**：TUN 路由失效会恢复本地防误连并关闭防护；恢复路由后需要重新启动防护。hosts 不能覆盖独立远端 DNS、加密 DNS 和已有连接等情况，不代表整机流量强制隔离。
 
 ## 常见问题
 
@@ -217,7 +217,7 @@ pnpm desktop:installer
 | [网络兼容性](docs/NETWORK-COMPATIBILITY.md)               | 网络场景与兼容性说明。               |
 | [时区服务](docs/timezone-service.md)                      | macOS 时区辅助服务、授权及恢复。     |
 | [环境操作](docs/environment-actions.md)                   | 环境检测与操作说明。                 |
-| [0.2.7 发布说明](docs/releases/v0.2.7.md)                 | 当前发布版本的变更记录。             |
+| [0.3.1 发布说明](docs/releases/v0.3.1.md)                 | 当前发布版本的变更记录。             |
 
 ## Contributors
 

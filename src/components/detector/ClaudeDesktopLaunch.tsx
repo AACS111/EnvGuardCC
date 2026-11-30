@@ -49,7 +49,7 @@ export function ClaudeDesktopLaunch({ locale, connected, protectionEnabled }: { 
     return () => { alive.current = false; invalidate(); clearTimeout(first); clearInterval(timer); };
   }, [connected, refresh, invalidate]);
   const launch = async () => {
-    if (pending.current || !connected || (!protectionEnabled && !standard)) return;
+    if (pending.current || !connected || !protectionEnabled) return;
     const version = ++epoch.current;
     pending.current = true; setLaunching(true); setError('');
     try {
@@ -64,7 +64,7 @@ export function ClaudeDesktopLaunch({ locale, connected, protectionEnabled }: { 
   const count = (status?.gateway?.requests ?? 0) + (status?.gateway?.tunnels ?? 0);
   const last = status?.gateway?.lastConnection;
   const detail = !connected ? text('请先连接本机服务。', 'Connect the local service first.')
-    : !protectionEnabled && !standard ? text('请先开启保护。', 'Enable protection first.')
+    : !protectionEnabled ? text('请先开启虚拟网卡和环境防护。', 'Enable TUN and environment protection first.')
     : starting ? text('正在启动 Claude 桌面客户端…', 'Starting Claude desktop…')
     : running ? count ? text(`客户端运行中，EnvGuardCC 已转发 ${count} 条连接。`, `Client running. EnvGuardCC forwarded ${count} connections.`) : text('客户端进程已启动，尚未收到网关连接。', 'Client process started. No gateway connection received yet.')
     : status?.state === 'opened' ? text('已请求普通打开；客户端保护及网络路径尚未验证。', 'Open requested; client protection and routing are unverified.')
@@ -73,7 +73,7 @@ export function ClaudeDesktopLaunch({ locale, connected, protectionEnabled }: { 
   const failure = error || readError || status?.error || (running && last?.state === 'failed' ? text('最近一次连接失败：', 'Last connection failed: ') + last.error : '');
   const title = [detail, failure, standard ? text('普通打开已安装的 Claude，不注入代理或修改个人资料。', 'Open installed Claude normally without changing its profile or proxy.') : text('通过 EnvGuardCC 代理启动，使用独立配置，首次可能需要登录。退出 EnvGuardCC 后代理连接关闭。', 'Starts through the EnvGuardCC proxy with a separate profile; initial sign-in may be needed. Quitting EnvGuardCC closes the proxy.')].filter(Boolean).join('\n');
   return <>
-    <button type="button" className="repair-button repair-button--quiet" disabled={!connected || (!protectionEnabled && !standard) || starting || running} aria-busy={starting} aria-describedby="claude-launch-status" title={title} onClick={() => void launch()}>{starting ? text('启动中…', 'Starting…') : running ? text('Claude已启动', 'Claude started') : standard ? text('普通打开 Claude', 'Open Claude normally') : text('Claude启动', 'Launch Claude')}</button>
+    <button type="button" className="repair-button repair-button--quiet" disabled={!connected || !protectionEnabled || starting || running} aria-busy={starting} aria-describedby="claude-launch-status" title={title} onClick={() => void launch()}>{starting ? text('启动中…', 'Starting…') : running ? text('Claude已启动', 'Claude started') : standard ? text('普通打开 Claude', 'Open Claude normally') : text('Claude启动', 'Launch Claude')}</button>
     <span id="claude-launch-status" className="sr-only" role="status">{detail}</span>
     {failure && connected && <span className="workspace-state min-w-0 wrap-anywhere" role="alert">{failure}</span>}
   </>;

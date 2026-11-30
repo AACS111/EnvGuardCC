@@ -14,6 +14,7 @@ import { promisify } from 'node:util';
 import { windowsClaudeTargets } from './windows-claude-targets.mjs';
 import { windowsSystemExecutable } from './windows-timezone.mjs';
 import { readGuardSitesSync, resolveGuardHostsDomains } from './guard-sites.mjs';
+import { applyHostsGuardWithService } from './timezone-service.mjs';
 
 const execFileAsync = promisify(execFile);
 const WORKER_SCRIPT = fileURLToPath(new URL('./local-guard-worker.mjs', import.meta.url));
@@ -393,30 +394,11 @@ async function runWindowsGuardScript(scriptContent, { exec = execFileAsync } = {
   }
 }
 
-async function writeHostsPosix(hostsPath, content, { exec = execFileAsync } = {}) {
+async function writeHostsPosix(hostsPath, content) {
   try {
     await writeFile(hostsPath, content, 'utf8');
   } catch (error) {
     if (error.code !== 'EACCES' && error.code !== 'EPERM') throw error;
-    if (process.platform === 'darwin') {
-      const tempFile = path.join(tmpdir(), `envguard-hosts-${randomUUID()}`);
-      await writeFile(tempFile, content, 'utf8');
-      try {
-        const escaped = (v) => v.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-        const cmd = `cp "${escaped(tempFile)}" "${escaped(hostsPath)}" && dscacheutil -flushcache`;
-        await exec('/usr/bin/osascript', ['-e', `do shell script "${escaped(cmd)}" with administrator privileges`], {
-          timeout: 60000,
-        });
-      } catch (authError) {
-        if (/canceled|cancelled|-128/i.test(String(authError.stderr || authError.message))) {
-          throw new Error('已取消系统授权，本地防误连规则未变更。');
-        }
-        throw authError;
-      } finally {
-        await rm(tempFile, { force: true }).catch(() => {});
-      }
-      return;
-    }
     throw new Error(`需要管理员权限才能写入 ${hostsPath}。`);
   }
 }
@@ -429,6 +411,7 @@ export function createLocalGuard({
   runWindowsScript = null,
   windowsWorker = null,
   writePosixHosts = writeHostsPosix,
+  configureMacGuard = applyHostsGuardWithService,
   readText = (file) => readFile(file, 'utf8'),
   resolveDomains = () => (stateDir ? resolveGuardHostsDomains(readGuardSitesSync(stateDir)) : [...GUARD_DOMAINS]),
   gatekeeper = null,
@@ -436,6 +419,12 @@ export function createLocalGuard({
   let active = false;
   let lastError = null;
   let lastTargets = [];
+  const useMacService = platform === 'darwin' && hostsPath === defaultHostsPath('darwin') && writePosixHosts === writeHostsPosix;
+  async function applyMacGuard(blocked) {
+    if (!await configureMacGuard(blocked, blocked ? resolveDomains() : [])) {
+      throw new Error('当前构建未包含本地防误连系统服务，请升级或重新构建桌面版。');
+    }
+  }
   const workerClient = platform === 'win32' && !runWindowsScript
     ? (windowsWorker ?? createWindowsGuardWorkerClient({ stateDir, hostsPath }))
     : null;
@@ -516,6 +505,8 @@ export function createLocalGuard({
           programs,
           hostsContent: nextHosts,
         });
+      } else if (useMacService) {
+        await applyMacGuard(true);
       } else {
         await writePosixHosts(hostsPath, nextHosts);
       }
@@ -548,6 +539,8 @@ export function createLocalGuard({
           programs: [],
           hostsContent: nextHosts,
         });
+      } else if (useMacService) {
+        await applyMacGuard(false);
       } else {
         await writePosixHosts(hostsPath, nextHosts);
       }

@@ -265,7 +265,8 @@ test("本机助手自动启动后，执行请求需要本机来源、会话令�
   process.env.CHECKCC_STATE_DIR = helperState;
   const { startRepairHelper } = await import("./local-repair.mjs");
   if (originalState === undefined) delete process.env.CHECKCC_STATE_DIR; else process.env.CHECKCC_STATE_DIR = originalState;
-  const helper = await startRepairHelper(0);
+  const { createTestGuard } = await import('./test-fixtures/local-guard.mjs');
+  const helper = await startRepairHelper(0, { createGuard: createTestGuard });
   const headers = { Origin: "http://localhost:3000", "X-CheckCC-Client": "repair-ui", "Content-Type": "application/json" };
   try {
     const blocked = await fetch(`${helper.url}/session`, { headers: { ...headers, Origin: "https://example.com" } });
