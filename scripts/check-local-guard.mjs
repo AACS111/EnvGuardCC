@@ -252,18 +252,23 @@ for (const platform of ['win32', 'darwin']) test(`${platform} ProtectionService 
   let blocked = true;
   let releaseError;
   let tunReady = false;
+  let exitError;
+  let exitIp = '198.51.100.10';
+  let exitChecks = 0;
   const tun = {
     status: () => ({ state: tunReady ? 'ready' : 'missing' }),
     refresh: async () => tun.status(),
   };
   const localGuard = {
     isEnabled: () => true,
+    blockProxy: async () => { blocked = true; },
     engage: async () => {
       blocked = true;
       events.push('guard:engage');
       return { enabled: true, active: true };
     },
-    release: async () => {
+    release: async ({ canUnblock } = {}) => {
+      if (canUnblock) assert.equal(canUnblock(), true);
       if (releaseError) throw releaseError;
       blocked = false;
       events.push('guard:release');
@@ -308,11 +313,15 @@ for (const platform of ['win32', 'darwin']) test(`${platform} ProtectionService 
     currentZone: async () => zone,
     setZone: async (next) => { zone = next; return next; },
     canTest: () => true,
-    detectExit: async () => ({
-      primary: { ip: '198.51.100.10', countryCode: 'US', city: 'Los Angeles', timezone: 'America/Los_Angeles', hosting: false },
-      consistentCountry: true,
-    }),
-    gatewayRequest: async (endpoint) => (endpoint === '/__checkcc/status' ? { cloak: { enabled: false } } : { ok: true }),
+    detectExit: async () => {
+      exitChecks++;
+      if (exitError) throw exitError;
+      return {
+        primary: { ip: exitIp, countryCode: 'US', city: 'Los Angeles', timezone: 'America/Los_Angeles', hosting: false },
+        consistentCountry: true,
+      };
+    },
+    gatewayRequest: async endpoint => endpoint === '/__checkcc/simulation' ? { state: 'passed' } : { cloak: { enabled: false } },
   });
 
   await assert.rejects(service.start('http://localhost:3000'), /虚拟网卡/);
@@ -331,23 +340,60 @@ for (const platform of ['win32', 'darwin']) test(`${platform} ProtectionService 
   await service.start('http://localhost:3000');
   assert.equal(blocked, false);
   assert.deepEqual(events, ['browser:apply', 'guard:release']);
+  const initialChecks = exitChecks;
 
   tunReady = false;
-  await service.checkTun();
+  await Promise.all([service.checkTun(), service.checkTun()]);
   assert.equal(blocked, true);
   assert.equal(service.report().enabled, false);
   assert.equal(service.report().tun.state, 'missing');
+  assert.equal(service.report().desiredEnabled, true);
+  assert.equal(JSON.parse(await readFile(service.preferenceFile, 'utf8')).enabled, true);
+  await service.checkTun();
+  assert.equal(exitChecks, initialChecks);
 
   tunReady = true;
+  exitError = new Error('出口暂不可用');
+  await assert.rejects(service.checkTun(), /出口暂不可用/);
+  assert.equal(blocked, true, '仅路由就绪时仍须等出口识别和配置应用成功');
+  assert.equal(service.report().enabled, false);
+
+  exitError = undefined;
+  exitIp = '198.51.100.11';
+  events.length = 0;
+  await Promise.all([service.checkTun(), service.checkTun()]);
+  assert.equal(service.report().enabled, true);
+  assert.equal(service.report().target.ip, exitIp);
+  assert.equal(blocked, false);
+  assert.deepEqual(events, ['browser:apply', 'guard:release']);
   await service.checkTun();
-  assert.equal(blocked, true, 'TUN 单独恢复时仍不得放行');
-  await service.start('http://localhost:3000');
+  assert.equal(exitChecks, initialChecks + 2, '并发和后续路由检查不会重复开启保护');
 
   events.length = 0;
   await service.stop('http://localhost:3000');
   assert.equal(blocked, true);
   assert.ok(events.includes('browser:close'));
   assert.equal(events[0], 'guard:engage');
+
+  await service.start('http://localhost:3000');
+  tunReady = false;
+  await service.checkTun();
+  await service.stop();
+  tunReady = true;
+  await service.checkTun();
+  assert.equal(service.report().enabled, false);
+  assert.equal(service.report().desiredEnabled, false);
+  assert.equal(JSON.parse(await readFile(service.preferenceFile, 'utf8')).enabled, false);
+  assert.equal(blocked, true, '手动关闭后，路由恢复也不会放行');
+
+  await service.start('http://localhost:3000');
+  tunReady = false;
+  await service.checkTun();
+  await service.stop({ shutdown: true });
+  tunReady = true;
+  await service.checkTun();
+  assert.equal(service.report().desiredEnabled, true);
+  assert.equal(service.report().enabled, false, '退出保留开启意愿，但取消退出前的断线恢复');
 
   await service.start('http://localhost:3000');
   events.length = 0;

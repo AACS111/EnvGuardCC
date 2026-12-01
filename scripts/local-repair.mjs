@@ -536,8 +536,13 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
     await localGatekeeper.start();
     if (tun) {
       void protection.armGuard().catch(() => {});
+      const runRecovery = async resume => {
+        protectionChanging++;
+        try { return await resume(); }
+        finally { protectionChanging--; }
+      };
       const checkTun = () => {
-        if (!closing) void protection.checkTun().catch(error => console.error('虚拟网卡检测：', error.message));
+        if (!closing) void protection.checkTun(runRecovery).catch(error => console.error('虚拟网卡检测：', error.message));
       };
       checkTun();
       const timer = setInterval(checkTun, 5000);
