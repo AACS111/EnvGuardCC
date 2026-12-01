@@ -47,7 +47,8 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   let browserIssues = [];
   let guardError = null;
   let guardPending = true;
-  let tunnelStop;
+  let tunnelCheck;
+  let tunnelRecoveryVersion;
   const tunReady = () => tun?.status().state === 'ready';
   const requireTun = async () => {
     const { state } = await tun.refresh();
@@ -165,16 +166,30 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     },
   });
   session.armGuard = () => session.serialize(engageGuard);
-  session.checkTun = async () => {
+  session.checkTun = async (runRecovery = resume => resume()) => {
     if (!tun) return;
-    await tun.refresh();
-    if (tunReady() || !session.state.enabled) return;
-    if (!tunnelStop) {
-      const blocked = localGuard?.blockProxy?.();
-      session.event('虚拟网卡路由不可用，已停止放行并关闭环境防护');
-      tunnelStop = Promise.all([session.stop(), blocked]).finally(() => { tunnelStop = undefined; });
-    }
-    await tunnelStop;
+    tunnelCheck ??= (async () => {
+      await tun.refresh();
+      if (!tunReady()) {
+        if (!session.state.enabled) return;
+        const blocked = localGuard?.blockProxy?.();
+        if (!session.desiredEnabled) return blocked;
+        session.event('虚拟网卡路由不可用，已停止放行，等待路由恢复');
+        const suspended = session.stop({ preserveIntent: true });
+        // 之后的手动关闭、重启或退出会让本次自动恢复失效。
+        tunnelRecoveryVersion = session.intentVersion;
+        await Promise.all([suspended, blocked]);
+        return;
+      }
+      if (tunnelRecoveryVersion !== session.intentVersion || !session.desiredEnabled ||
+          session.state.phase !== 'idle' || session.operationCount || !session.canTest()) return;
+      const resumed = await runRecovery(() => session.resume(session.origin, { background: true }));
+      if (resumed.enabled) {
+        tunnelRecoveryVersion = undefined;
+        session.event('虚拟网卡路由已恢复，已自动开启环境防护');
+      }
+    })().finally(() => { tunnelCheck = undefined; });
+    return tunnelCheck;
   };
   session.refreshBrowser = report => {
     const remaining = session.report().issues.filter(issue => !browserIssues.includes(issue));

@@ -345,12 +345,13 @@ export class ProtectionSession {
   }
 
   stop(options = {}) {
+    const clearIntent = !options.shutdown && !options.preserveIntent;
     this.intentVersion++;
     this.cancelActiveWork();
-    if (!options.shutdown) this.desiredEnabled = false;
+    if (clearIntent) this.desiredEnabled = false;
     clearInterval(this.timer); this.timer = null; this.state.nextTestAt = null;
     return this.serialize(async () => {
-      if (!options.shutdown) await this.savePreference(false);
+      if (clearIntent) await this.savePreference(false);
       await this.restorePending(options); return this.report();
     });
   }
