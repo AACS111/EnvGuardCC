@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -10,6 +10,7 @@ import {
   GUARD_DOMAINS,
   GUARD_END_MARKER,
   GUARD_START_MARKER,
+  QUIC_FIREWALL_RULE_PREFIX,
   applyHostsBlock,
   buildWindowsFirewallScript,
   createLocalGuard,
@@ -17,7 +18,7 @@ import {
   hasHostsBlock,
   stripHostsBlock,
 } from './local-guard.mjs';
-import { createGuardWorkerServer } from './local-guard-worker.mjs';
+import { buildFirewallOnlyScript, createGuardWorkerServer } from './local-guard-worker.mjs';
 import {
   DEFAULT_GATEKEEPER_PORT,
   backupPathFor,
@@ -29,12 +30,14 @@ import { restoreFromBackupFile } from './gatekeeper-watchdog.mjs';
 import { selectedProxy } from './gateway-proxy.mjs';
 import { createProtectionService } from './protection-service.mjs';
 import {
+  DEFAULT_GUARD_SITES,
   normalizeGuardSites,
   readGuardSitesSync,
   resolveGuardHostsDomains,
   resolveGuardSuffixes,
   saveGuardSites,
 } from './guard-sites.mjs';
+import { windowsClaudeTargets } from './windows-claude-targets.mjs';
 
 test('hosts 受管区块写入幂等、保留原内容且可精确清除', () => {
   const original = '# system hosts\r\n127.0.0.1 localhost\r\n';
@@ -81,15 +84,79 @@ test('门卫退出主动关闭浏览器尚未断开的 CONNECT 隧道', { timeou
   await closed;
 });
 
-test('门卫域名匹配精准命中 Claude 域名并放行其他网站', () => {
+test('门卫域名匹配精准命中 Claude 域名（含静态资源与 MCP 辅助域名）并放行其他网站', () => {
   assert.equal(isBlockedHost('claude.ai'), true);
   assert.equal(isBlockedHost('www.claude.ai'), true);
   assert.equal(isBlockedHost('api.anthropic.com'), true);
   assert.equal(isBlockedHost('console.anthropic.com.'), true);
   assert.equal(isBlockedHost('sub.claude.com'), true);
+  assert.equal(isBlockedHost('claudeusercontent.com'), true);
+  assert.equal(isBlockedHost('bridge.claudeusercontent.com'), true);
+  assert.equal(isBlockedHost('claudemcpcontent.com'), true);
+  assert.equal(isBlockedHost('app.claudemcpcontent.com'), true);
   assert.equal(isBlockedHost('google.com'), false);
   assert.equal(isBlockedHost('github.com'), false);
   assert.equal(isBlockedHost('notclaude.ai'), false);
+
+  const defaultHosts = resolveGuardHostsDomains(DEFAULT_GUARD_SITES);
+  for (const domain of [
+    'a.claude.com',
+    'assets.claude.ai',
+    'downloads.claude.ai',
+    'bridge.claudeusercontent.com',
+    'www.claudeusercontent.com',
+    's-cdn.anthropic.com',
+    'assets-proxy.anthropic.com',
+    'o1158394.ingest.us.sentry.io',
+  ]) {
+    assert.ok(defaultHosts.includes(domain), `guard-sites hostsDomains should include ${domain}`);
+    assert.ok(GUARD_DOMAINS.includes(domain), `GUARD_DOMAINS should include ${domain}`);
+  }
+});
+
+test('windowsClaudeTargets 同时识别 MSIX、Squirrel 与 Claude-Data 内嵌 claude.exe，并忽略缺失目录', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-win-targets-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const local = path.join(dir, 'AppData', 'Local');
+  const squirrelExe = path.join(local, 'AnthropicClaude', 'app-1.2.3', 'Claude.exe');
+  const embeddedV1 = path.join(local, 'Claude-Data', 'Claude_pzs8sxrjxfjjc', 'claude-code', '2.0.10', 'claude.exe');
+  const embeddedV2 = path.join(local, 'Claude-Data', 'Claude_pzs8sxrjxfjjc', 'claude-code', '2.0.11', 'claude.exe');
+  const embeddedNestedHash = path.join(local, 'Claude-Data', 'Claude_pzs8sxrjxfjjc', 'claude-code', '2.1.334', '1e0f0968ccce', 'claude.exe');
+  const emptyPkgDir = path.join(local, 'Claude-Data', 'OtherPkg');
+  await mkdir(path.dirname(squirrelExe), { recursive: true });
+  await mkdir(path.dirname(embeddedV1), { recursive: true });
+  await mkdir(path.dirname(embeddedV2), { recursive: true });
+  await mkdir(path.dirname(embeddedNestedHash), { recursive: true });
+  await mkdir(emptyPkgDir, { recursive: true });
+  await writeFile(squirrelExe, 'stub');
+  await writeFile(embeddedV1, 'stub');
+  await writeFile(embeddedV2, 'stub');
+  await writeFile(embeddedNestedHash, 'stub');
+
+  const msixExe = 'C:\\Program Files\\WindowsApps\\Claude_1.0.0\\app\\Claude.exe';
+  const result = await windowsClaudeTargets({
+    env: { LOCALAPPDATA: local },
+    home: dir,
+    exec: async () => ({
+      stdout: JSON.stringify([{ package: 'Claude_pzs8sxrjxfjjc', exe: msixExe }]),
+    }),
+  });
+  assert.deepEqual(result.packages, ['Claude_pzs8sxrjxfjjc']);
+  assert.ok(result.programs.includes(msixExe));
+  assert.ok(result.programs.includes(squirrelExe));
+  assert.ok(result.programs.includes(embeddedV1));
+  assert.ok(result.programs.includes(embeddedV2));
+  assert.ok(result.programs.includes(embeddedNestedHash));
+
+  // 缺失 Claude-Data 与 AnthropicClaude 目录时应平稳忽略 ENOENT
+  const emptyLocal = path.join(dir, 'EmptyLocal');
+  const minimal = await windowsClaudeTargets({
+    env: { LOCALAPPDATA: emptyLocal },
+    home: dir,
+    exec: async () => ({ stdout: '[]' }),
+  });
+  assert.deepEqual(minimal, { packages: [], programs: [] });
 });
 
 test('受保护站点支持勾选 Codex/OpenAI、Google/Gemini 与自定义域名，且锁定 Claude', async (t) => {
@@ -682,4 +749,186 @@ test('门卫漂移检测：系统代理被改写为死端口时自动修复，�
   assert.equal(regProxyServer, expectedHostPort);
   assert.equal(repairEvents.length, 1);
   assert.equal(gatekeeper.status().lastDriftRepair?.deadProxy, '127.0.0.1:52733');
+});
+
+test('开启保护时生成 Claude 与受管浏览器的 UDP 443 (QUIC) 阻断脚本，关闭或退出时完整清理', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-quic-guard-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const hostsFile = path.join(dir, 'hosts');
+  await writeFile(hostsFile, '127.0.0.1 localhost\n', 'utf8');
+
+  const msixExe = 'C:\\Program Files\\WindowsApps\\Claude_1.0.0\\app\\Claude.exe';
+  const squirrelExe = 'C:\\Users\\demo\\AppData\\Local\\AnthropicClaude\\app-1.0.0\\Claude.exe';
+  const embeddedCodeExe = 'C:\\Users\\demo\\AppData\\Local\\Claude-Data\\Claude_pzs8sxrjxfjjc\\claude-code\\2.0.0\\claude.exe';
+  const browserExe = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
+
+  // 1. 纯脚本生成校验：保护放行态 (release + quicPrograms) 仅阻断 UDP 443 并先清理旧规则
+  const protectScript = buildWindowsFirewallScript({
+    action: 'release',
+    programs: [],
+    quicPrograms: [msixExe, squirrelExe, embeddedCodeExe, browserExe, 'c:\\program files\\google\\chrome\\application\\chrome.exe'],
+    hostsPath: hostsFile,
+    hostsContent: '127.0.0.1 localhost\n',
+  });
+  assert.ok(protectScript.includes('Get-NetFirewallRule -DisplayName "EnvGuardCC-LocalGuard-*"'));
+  assert.ok(protectScript.includes('Get-NetFirewallRule -DisplayName "EnvGuardCC-QuicGuard-*"'));
+  assert.ok(protectScript.includes(`New-NetFirewallRule -DisplayName '${QUIC_FIREWALL_RULE_PREFIX}UDP443-1' -Direction Outbound -Action Block -Protocol UDP -RemotePort 443 -Program 'C:\\Program Files\\WindowsApps\\Claude_1.0.0\\app\\Claude.exe'`));
+  assert.ok(protectScript.includes(`New-NetFirewallRule -DisplayName '${QUIC_FIREWALL_RULE_PREFIX}UDP443-4' -Direction Outbound -Action Block -Protocol UDP -RemotePort 443 -Program 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'`));
+  assert.equal(protectScript.includes(`${QUIC_FIREWALL_RULE_PREFIX}UDP443-5`), false, '相同路径应忽略大小写与斜杠去重');
+  assert.equal(protectScript.includes('EnvGuardCC-LocalGuard-Claude-'), false);
+
+  const workerOnly = buildFirewallOnlyScript({ action: 'release', programs: [], quicPrograms: [browserExe] });
+  assert.ok(workerOnly.includes('Get-NetFirewallRule -DisplayName "EnvGuardCC-QuicGuard-*"'));
+  assert.ok(workerOnly.includes('-Protocol UDP -RemotePort 443'));
+
+  // 关闭保护与退出清理均不生成 QUIC 阻断规则，只保留 Remove-NetFirewallRule
+  const engageScript = buildWindowsFirewallScript({ action: 'engage', programs: [msixExe], hostsPath: hostsFile, hostsContent: applyHostsBlock('') });
+  assert.ok(engageScript.includes('Get-NetFirewallRule -DisplayName "EnvGuardCC-QuicGuard-*"'));
+  assert.equal(engageScript.includes(QUIC_FIREWALL_RULE_PREFIX + 'UDP443'), false);
+
+  const shutdownScript = buildFirewallOnlyScript({ action: 'release', programs: [], quicPrograms: [] });
+  assert.ok(shutdownScript.includes('Get-NetFirewallRule -DisplayName "EnvGuardCC-QuicGuard-*"'));
+  assert.equal(shutdownScript.includes('New-NetFirewallRule'), false);
+
+  // 2. 通过 Worker 串联 engage -> release({ blockQuic: true }) -> engage -> release({ blockQuic: true }) -> shutdown
+  const workerCalls = [];
+  const worker = createGuardWorkerServer({
+    token: 'c'.repeat(64),
+    hostsPath: hostsFile,
+    parentPid: null,
+    runFirewall: async (op) => { workerCalls.push(op); },
+  });
+  const { port } = await worker.listen(0);
+  t.after(() => worker.close().catch(() => {}));
+
+  const workerClient = createWindowsGuardWorkerClient({
+    stateDir: dir,
+    hostsPath: hostsFile,
+    checkElevated: async () => false,
+  });
+  // Inject active worker session by routing spawn through local worker server
+  const fakeExecClient = createWindowsGuardWorkerClient({
+    stateDir: dir,
+    hostsPath: hostsFile,
+    checkElevated: async () => false,
+    exec: async (_exe, args) => {
+      const encodedIdx = args.indexOf('-EncodedCommand');
+      let decoded = Buffer.from(args[encodedIdx + 1], 'base64').toString('utf16le');
+      const innerMatch = decoded.match(/'-EncodedCommand','([A-Za-z0-9+/=]+)'/);
+      if (innerMatch) decoded = Buffer.from(innerMatch[1], 'base64').toString('utf16le');
+      const configMatch = decoded.match(/"([^"]+guard-worker-[^"]+\.config\.json)"/);
+      const config = JSON.parse(await readFile(configMatch[1], 'utf8'));
+      const srv = createGuardWorkerServer({
+        token: config.token,
+        hostsPath: config.hostsPath,
+        parentPid: null,
+        runFirewall: async (op) => { workerCalls.push(op); },
+      });
+      const listened = await srv.listen(0);
+      t.after(() => srv.close().catch(() => {}));
+      await writeFile(config.infoFile, JSON.stringify({ port: listened.port, pid: process.pid }), 'utf8');
+      return { stdout: '', stderr: '' };
+    },
+  });
+  void workerClient;
+  void port;
+
+  const guard = createLocalGuard({
+    stateDir: dir,
+    platform: 'win32',
+    hostsPath: hostsFile,
+    findTargets: async () => ({ programs: [msixExe, squirrelExe, embeddedCodeExe] }),
+    findBrowserTarget: async () => browserExe,
+    windowsWorker: fakeExecClient,
+  });
+
+  await guard.engage();
+  assert.equal(workerCalls.at(-1).action, 'engage');
+  assert.deepEqual(workerCalls.at(-1).quicPrograms, []);
+
+  // 开启保护放行：下发 4 条 UDP 443 阻断规则
+  const protectedState = await guard.release({ blockQuic: true });
+  assert.equal(protectedState.quicBlockedPrograms, 4);
+  assert.equal(workerCalls.at(-1).action, 'release');
+  assert.equal(workerCalls.at(-1).quicPrograms.length, 4);
+  assert.ok(workerCalls.at(-1).quicPrograms.includes('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'));
+
+  // 关闭保护回到拦截态：清理 QUIC 规则并切回全阻断
+  await guard.engage();
+  assert.equal(workerCalls.at(-1).action, 'engage');
+  assert.deepEqual(workerCalls.at(-1).quicPrograms, []);
+
+  // 再次开启保护放行后直接退出应用：必须清理全部 EnvGuardCC-QuicGuard-* 规则，绝不残留
+  await guard.release({ blockQuic: true });
+  assert.equal(workerCalls.at(-1).quicPrograms.length, 4);
+  await guard.shutdown();
+  assert.equal(workerCalls.at(-1).action, 'release');
+  assert.deepEqual(workerCalls.at(-1).quicPrograms, []);
+
+  // 3. 验证 ProtectionService 在 Windows 启动保护时传入 blockQuic: true，退出时不传 blockQuic
+  const releaseArgs = [];
+  const service = createProtectionService({
+    stateDir: dir,
+    runtime: { policy: {}, enabled: false, clients: new Map(), load: async () => {}, restore: async () => ({ results: [] }), close: async () => ({ results: [] }) },
+    browserCloak: { sync: async () => ({ results: [], requestProbe: { state: 'verified' } }), close: async () => {} },
+    localGuard: {
+      isEnabled: () => true,
+      engage: async () => {},
+      release: async (opts = {}) => { releaseArgs.push(opts); },
+      blockProxy: async () => {},
+    },
+    tun: { status: () => ({ state: 'ready' }), refresh: async () => ({ state: 'ready' }) },
+    platform: 'win32',
+    currentZone: async () => 'Pacific Standard Time',
+    setZone: async () => {},
+    canTest: () => true,
+    detectExit: async () => ({ primary: { ip: '198.51.100.10', countryCode: 'US', timezone: 'America/Los_Angeles', hosting: false }, consistentCountry: true }),
+    gatewayRequest: async () => ({ cloak: { enabled: false } }),
+  });
+  await service.start('http://localhost:3000');
+  assert.equal(releaseArgs.at(-1)?.blockQuic, true);
+  await service.stop({ shutdown: true });
+  assert.equal(Boolean(releaseArgs.at(-1)?.blockQuic), false);
+});
+
+test('Windows 启动时未成功写入系统规则（如取消 UAC）或仅门卫拦截时，关闭应用不触发额外 UAC 授权', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-no-exit-uac-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const hostsFile = path.join(dir, 'hosts');
+  await writeFile(hostsFile, '127.0.0.1 localhost\r\n', 'utf8');
+
+  let workerApplyCalls = 0;
+  let gateBlocked = false;
+  let gateStopped = false;
+  const fakeGatekeeper = {
+    status: () => ({ running: !gateStopped, blocked: gateBlocked }),
+    setBlocked: async (next) => { gateBlocked = next; },
+    stop: async () => { gateStopped = true; },
+  };
+  const fakeWorker = {
+    apply: async () => {
+      workerApplyCalls++;
+      throw new Error('已取消系统授权，本地防误连规则未变更。');
+    },
+    shutdown: async () => {},
+  };
+
+  const guard = createLocalGuard({
+    stateDir: dir,
+    platform: 'win32',
+    hostsPath: hostsFile,
+    findTargets: async () => ({ programs: ['C:\\Program Files\\WindowsApps\\Claude_1.0.0\\app\\Claude.exe'] }),
+    windowsWorker: fakeWorker,
+    gatekeeper: fakeGatekeeper,
+  });
+
+  // engage 失败（例如用户取消了 UAC）：gatekeeper 已拦截，但系统 hosts/防火墙从未写入
+  await assert.rejects(() => guard.engage(), /已取消系统授权/);
+  assert.equal(workerApplyCalls, 1);
+
+  // 关闭应用：只应停止纯用户态 gatekeeper，绝不再触发 worker.apply（即不再弹 UAC）
+  await guard.shutdown();
+  assert.equal(workerApplyCalls, 1);
+  assert.equal(gateBlocked, false);
+  assert.equal(gateStopped, true);
 });

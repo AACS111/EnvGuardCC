@@ -7,6 +7,7 @@ import { selectedProxy } from './gateway-proxy.mjs';
 import { createDesktopGateway } from './desktop-gateway.mjs';
 import { stopManagedProcess } from './managed-process.mjs';
 import { DesktopLocale, desktopLocale } from './desktop-locale.mjs';
+import { localeEnvFor } from './claude-locale-settings.mjs';
 import { applicationResources } from './application-paths.mjs';
 
 export class DesktopLauncher {
@@ -55,7 +56,8 @@ export class DesktopLauncher {
       await new Promise((resolve, reject) => { relay.server.once('error', reject); relay.server.listen(0, '127.0.0.1', resolve); });
       this.relay = relay;
       this.gatewayUrl = `http://127.0.0.1:${relay.server.address().port}`;
-      const env = { ...process.env, HTTP_PROXY: this.gatewayUrl, HTTPS_PROXY: this.gatewayUrl, ALL_PROXY: this.gatewayUrl, http_proxy: this.gatewayUrl, https_proxy: this.gatewayUrl, all_proxy: this.gatewayUrl, NO_PROXY: 'localhost,127.0.0.1,::1', no_proxy: 'localhost,127.0.0.1,::1', NODE_USE_ENV_PROXY: '1' };
+      const localeEnv = this.localeProfile.locale ? localeEnvFor(this.localeProfile.locale) : {};
+      const env = { ...process.env, ...localeEnv, HTTP_PROXY: this.gatewayUrl, HTTPS_PROXY: this.gatewayUrl, ALL_PROXY: this.gatewayUrl, http_proxy: this.gatewayUrl, https_proxy: this.gatewayUrl, all_proxy: this.gatewayUrl, NO_PROXY: 'localhost,127.0.0.1,::1', no_proxy: 'localhost,127.0.0.1,::1', NODE_USE_ENV_PROXY: '1' };
       delete env.ELECTRON_RUN_AS_NODE;
       // Claude rejects Chromium network/debug switches. Its renderer uses the system proxy;
       // proxy environment variables remain available to compatible Node subprocesses.

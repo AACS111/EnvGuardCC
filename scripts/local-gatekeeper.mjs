@@ -12,7 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { connectSocksProxy } from './socks-proxy.mjs';
 import { restoreFromBackupFile } from './gatekeeper-watchdog.mjs';
-import { readGuardSitesSync, resolveGuardSuffixes } from './guard-sites.mjs';
+import { DEFAULT_GUARD_SITES, readGuardSitesSync, resolveGuardSuffixes } from './guard-sites.mjs';
 
 const WIN_INET_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 const WATCHDOG_SCRIPT = fileURLToPath(new URL('./gatekeeper-watchdog.mjs', import.meta.url));
@@ -20,11 +20,7 @@ const WATCHDOG_SCRIPT = fileURLToPath(new URL('./gatekeeper-watchdog.mjs', impor
 export const DEFAULT_GATEKEEPER_PORT = 17839;
 export const DEFAULT_DRIFT_CHECK_INTERVAL_MS = 15000;
 
-export const GATEKEEPER_BLOCK_SUFFIXES = Object.freeze([
-  'claude.ai',
-  'claude.com',
-  'anthropic.com',
-]);
+export const GATEKEEPER_BLOCK_SUFFIXES = Object.freeze(resolveGuardSuffixes(DEFAULT_GUARD_SITES));
 
 export function backupPathFor(stateDir) {
   return path.join(stateDir, 'gatekeeper-backup.json');

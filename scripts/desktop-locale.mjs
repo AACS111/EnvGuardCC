@@ -60,16 +60,13 @@ export class DesktopLocale {
     if (backup.version !== 1 || typeof backup.hadLocale !== 'boolean') throw new Error('Claude 语言原始备份无效，已保留原文件。');
     const preferences = await readOptional(this.preferences) ?? {};
     if (!backup.preferences) backup.preferences = { hadIntl: Object.hasOwn(preferences, 'intl'), intl: Object.fromEntries(['accept_languages', 'selected_languages'].map(key => [key, { had: Object.hasOwn(preferences.intl ?? {}, key), value: preferences.intl?.[key] ?? null }])) };
-    backup.localStorage ??= await readLocalLocale(this.storage);
     // Save the original once, before the first modification. A region switch must not replace it.
     await save(this.backup, backup);
     await save(this.file, { ...config, locale });
     const languages = [...new Set([locale, locale.split('-')[0], 'en'])].join(',');
     await save(this.preferences, { ...preferences, intl: { ...preferences.intl, accept_languages: languages, selected_languages: languages } });
-    await localLocale(this.storage, async db => {
-      // A fresh profile follows --lang; only replace an existing explicit web-language choice.
-      if (db && await db.get(localeKey) !== undefined) await db.put(localeKey, Buffer.concat([Buffer.from([1]), Buffer.from(locale)]));
-    });
+    // Keep Local Storage/leveldb (spa:locale) untouched so explicit in-app language choices are respected;
+    // first launch still defaults to --lang=<ipLocale> while HTTP Accept-Language and OS locale match the exit IP.
     const actual = await readOptional(this.file);
     if (actual?.locale !== locale) throw new Error('Claude 桌面语言写入后核对失败。');
     this.locale = locale;

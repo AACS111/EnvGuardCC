@@ -21,18 +21,32 @@ export const GUARD_SITE_PRESETS = Object.freeze([
       zh: '内置核心目标，未开启保护时始终拦截，受管浏览器始终适配。',
       en: 'Core target; always blocked while protection is off and adapted in the managed browser.',
     }),
-    suffixes: Object.freeze(['claude.ai', 'claude.com', 'anthropic.com']),
+    suffixes: Object.freeze([
+      'claude.ai',
+      'claude.com',
+      'anthropic.com',
+      'claudeusercontent.com',
+      'claudemcpcontent.com',
+    ]),
     hostsDomains: Object.freeze([
       'claude.ai',
       'www.claude.ai',
+      'assets.claude.ai',
+      'downloads.claude.ai',
       'claude.com',
       'www.claude.com',
+      'a.claude.com',
       'anthropic.com',
       'www.anthropic.com',
       'api.anthropic.com',
       'console.anthropic.com',
       'auth.anthropic.com',
       'statsig.anthropic.com',
+      's-cdn.anthropic.com',
+      'assets-proxy.anthropic.com',
+      'bridge.claudeusercontent.com',
+      'www.claudeusercontent.com',
+      'o1158394.ingest.us.sentry.io',
     ]),
   }),
   Object.freeze({
@@ -202,3 +216,12 @@ export function resolveGuardHostsDomains(config) {
   for (const domain of normalized.customDomains) domains.add(domain);
   return [...domains];
 }
+
+export {
+  DEFAULT_CLASH_TARGET_GROUP,
+  CLASH_OVERRIDE_DOMAINS,
+  validateClashTargetGroup,
+  normalizeClashTargetGroup,
+  buildClashOverrideRules,
+} from '../src/detection/clash-override.mjs';
+
