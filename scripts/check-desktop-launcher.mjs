@@ -104,13 +104,19 @@ async function launcherFixture(t, spawnBehavior) {
 test('桌面语言跟随出口，关闭时只还原语言，保留客户端其它新设置', async t => {
   const { launcher, stateDir, config } = await launcherFixture(t);
   const profile = new DesktopLocale(stateDir);
+  const originalLang = process.env.LANG;
   await mkdir(path.dirname(profile.file), { recursive: true });
   await writeFile(profile.file, JSON.stringify({ locale: 'zh-Hans', theme: 'light' }));
   await writeFile(profile.preferences, JSON.stringify({ intl: { accept_languages: 'zh-CN,zh', another: true } }));
   assert.equal((await launcher.launch({ locale: 'ko-KR' })).locale, 'ko-KR');
   assert.ok(config().args.includes('--lang=ko-KR'));
+  assert.equal(config().options.env.LANG, 'ko_KR.UTF-8');
+  assert.equal(config().options.env.LC_ALL, 'ko_KR.UTF-8');
+  assert.equal(config().options.env.LANGUAGE, 'ko_KR:ko');
+  assert.equal(process.env.LANG, originalLang);
   assert.equal(JSON.parse(await readFile(profile.file, 'utf8')).locale, 'ko-KR');
   assert.equal(JSON.parse(await readFile(profile.preferences, 'utf8')).intl.accept_languages, 'ko-KR,ko,en');
+  assert.equal(JSON.parse(await readFile(profile.preferences, 'utf8')).intl.selected_languages, 'ko-KR,ko,en');
   await writeFile(profile.file, JSON.stringify({ locale: 'ko-KR', theme: 'dark', newSetting: true }));
   await launcher.close();
   assert.deepEqual(JSON.parse(await readFile(profile.file, 'utf8')), { locale: 'zh-Hans', theme: 'dark', newSetting: true });
@@ -128,7 +134,7 @@ test('语言切换保留第一次的原始备份，原本无语言字段时恢�
   assert.ok(!Object.hasOwn(JSON.parse(await readFile(profile.file, 'utf8')), 'locale'));
 });
 
-test('登录页的 spa:locale 跟随出口，并精确还原且保留其它网页数据', async t => {
+test('保留用户在应用内显式选择的 spa:locale，同时系统与 Accept-Language 跟随出口并可恢复', async t => {
   const { stateDir } = await launcherFixture(t);
   const profile = new DesktopLocale(stateDir);
   const key = Buffer.concat([Buffer.from('_https://claude.ai\0'), Buffer.from([1]), Buffer.from('spa:locale')]);
@@ -139,9 +145,11 @@ test('登录页的 spa:locale 跟随出口，并精确还原且保留其它网�
   await db.put(Buffer.from('unrelated-preference'), Buffer.from('keep-original'));
   await db.close();
   await profile.apply('ko-KR');
+  assert.equal(JSON.parse(await readFile(profile.preferences, 'utf8')).intl.accept_languages, 'ko-KR,ko,en');
+  assert.equal(JSON.parse(await readFile(profile.preferences, 'utf8')).intl.selected_languages, 'ko-KR,ko,en');
   db = new ClassicLevel(profile.storage, { keyEncoding: 'buffer', valueEncoding: 'buffer' });
   await db.open();
-  assert.deepEqual(await db.get(key), Buffer.concat([Buffer.from([1]), Buffer.from('ko-KR')]));
+  assert.deepEqual(await db.get(key), original);
   await db.put(Buffer.from('another-new-setting'), Buffer.from('keep-new'));
   await db.close();
   await profile.restore();

@@ -11,33 +11,20 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { windowsSystemExecutable } from './windows-timezone.mjs';
-import { FIREWALL_RULE_PREFIX, LEGACY_FIREWALL_GROUP, stripHostsBlock, hasHostsBlock } from './local-guard.mjs';
+import { buildWindowsFirewallRules, stripHostsBlock, hasHostsBlock } from './local-guard.mjs';
 
 const execFileAsync = promisify(execFile);
 const MAX_BODY_BYTES = 512 * 1024;
 const PARENT_POLL_MS = 2000;
 
-function psSingleQuote(value) {
-  return `'${String(value).replace(/'/g, "''")}'`;
+function sanitizePrograms(list) {
+  return Array.isArray(list)
+    ? list.filter((item) => typeof item === 'string' && item.length > 0 && item.length < 512 && !/[\r\n\0]/.test(item))
+    : [];
 }
 
-export function buildFirewallOnlyScript({ action, programs = [] }) {
-  const lines = [
-    '$ErrorActionPreference = "Stop"',
-    'Get-NetFirewallRule -DisplayName "EnvGuardCC-LocalGuard-*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue',
-    `Get-NetFirewallRule -Group '${LEGACY_FIREWALL_GROUP}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule`,
-  ];
-  if (action === 'engage') {
-    programs.forEach((program, index) => {
-      if (typeof program !== 'string' || !program || /[\r\n\0]/.test(program)) return;
-      const name = `${FIREWALL_RULE_PREFIX}Claude-${index + 1}`;
-      lines.push(
-        `New-NetFirewallRule -DisplayName ${psSingleQuote(name)} -Direction Outbound -Action Block -Program ${psSingleQuote(program)} -Profile Any -Description "EnvGuardCC Local Guard: block Claude outbound while protection is off" | Out-Null`
-      );
-    });
-  }
-  lines.push('ipconfig /flushdns | Out-Null');
-  return lines.join('\r\n') + '\r\n';
+export function buildFirewallOnlyScript({ action, programs = [], quicPrograms = [] }) {
+  return ['$ErrorActionPreference = "Stop"', ...buildWindowsFirewallRules({ action, programs, quicPrograms })].join('\r\n') + '\r\n';
 }
 
 function isProcessAlive(pid) {
@@ -75,9 +62,9 @@ export function createGuardWorkerServer({
   parentPid = null,
   readText = (file) => readFile(file, 'utf8'),
   writeText = (file, content) => writeFile(file, content, 'utf8'),
-  runFirewall = async ({ action, programs }) => {
+  runFirewall = async ({ action, programs, quicPrograms = [] }) => {
     const psExe = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
-    const script = buildFirewallOnlyScript({ action, programs });
+    const script = buildFirewallOnlyScript({ action, programs, quicPrograms });
     const encoded = Buffer.from(script, 'utf16le').toString('base64');
     await execFileAsync(psExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
       windowsHide: true,
@@ -105,18 +92,21 @@ export function createGuardWorkerServer({
     return next;
   };
 
-  async function applyOperation({ action, hostsContent, programs = [] }) {
+  async function applyOperation({ action, hostsContent, programs = [], quicPrograms = [] }) {
     if (action !== 'engage' && action !== 'release') {
       throw new Error('不支持的防误连操作。');
     }
     if (typeof hostsContent !== 'string' || Buffer.byteLength(hostsContent) > MAX_BODY_BYTES) {
       throw new Error('hosts 内容无效或超出大小限制。');
     }
-    const safePrograms = Array.isArray(programs)
-      ? programs.filter((item) => typeof item === 'string' && item.length > 0 && item.length < 512 && !/[\r\n\0]/.test(item))
-      : [];
+    const safePrograms = sanitizePrograms(programs);
+    const safeQuicPrograms = sanitizePrograms(quicPrograms);
     await writeText(hostsPath, hostsContent);
-    await runFirewall({ action, programs: action === 'engage' ? safePrograms : [] });
+    await runFirewall({
+      action,
+      programs: action === 'engage' ? safePrograms : [],
+      quicPrograms: action === 'release' ? safeQuicPrograms : [],
+    });
   }
 
   async function releaseAllSafe() {
@@ -134,7 +124,7 @@ export function createGuardWorkerServer({
       // 尽量清理，不阻塞防火墙清理
     }
     try {
-      await runFirewall({ action: 'release', programs: [] });
+      await runFirewall({ action: 'release', programs: [], quicPrograms: [] });
     } catch {
       // 忽略清理异常
     }

@@ -13,7 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { windowsClaudeTargets } from './windows-claude-targets.mjs';
 import { windowsSystemExecutable } from './windows-timezone.mjs';
-import { readGuardSitesSync, resolveGuardHostsDomains } from './guard-sites.mjs';
+import { DEFAULT_GUARD_SITES, readGuardSitesSync, resolveGuardHostsDomains } from './guard-sites.mjs';
+import { detectInstalledBrowsers, loadBrowserPreference, pickBrowser } from './browser-catalog.mjs';
 
 const execFileAsync = promisify(execFile);
 const WORKER_SCRIPT = fileURLToPath(new URL('./local-guard-worker.mjs', import.meta.url));
@@ -21,23 +22,13 @@ const WORKER_SCRIPT = fileURLToPath(new URL('./local-guard-worker.mjs', import.m
 export const GUARD_START_MARKER = '# >>> EnvGuardCC Local Guard START';
 export const GUARD_END_MARKER = '# <<< EnvGuardCC Local Guard END';
 export const FIREWALL_RULE_PREFIX = 'EnvGuardCC-LocalGuard-';
+export const QUIC_FIREWALL_RULE_PREFIX = 'EnvGuardCC-QuicGuard-';
 export const LEGACY_FIREWALL_GROUP = 'EnvGuardCC-Claude-Guard-*';
 
 const localHostsBlock = /^# >>> EnvGuardCC Local Guard START[ \t]*\r?\n(?:(?!^# [<>]{3} EnvGuardCC )[^\n]*\n)*^# <<< EnvGuardCC Local Guard END[ \t]*(?:\r?\n|$)/gm;
 const legacyHostsBlock = /^# >>> EnvGuardCC fail-closed \(([\w-]+)\) >>>[ \t]*\r?\n(?:(?!^# [<>]{3} EnvGuardCC )[^\n]*\n)*^# <<< EnvGuardCC fail-closed \(\1\) <<<[ \t]*(?:\r?\n|$)/gm;
 
-export const GUARD_DOMAINS = Object.freeze([
-  'claude.ai',
-  'www.claude.ai',
-  'claude.com',
-  'www.claude.com',
-  'anthropic.com',
-  'www.anthropic.com',
-  'api.anthropic.com',
-  'console.anthropic.com',
-  'auth.anthropic.com',
-  'statsig.anthropic.com',
-]);
+export const GUARD_DOMAINS = Object.freeze(resolveGuardHostsDomains(DEFAULT_GUARD_SITES));
 
 export function defaultHostsPath(platform = process.platform, env = process.env) {
   if (platform === 'win32') {
@@ -103,26 +94,59 @@ function psSingleQuote(value) {
   return `'${String(value).replace(/'/g, "''")}'`;
 }
 
-export function buildWindowsFirewallScript({ action, programs = [], hostsPath, hostsContent }) {
+function normalizeProgramList(programs, platform = process.platform) {
+  if (!Array.isArray(programs)) return [];
+  const seen = new Set();
+  const result = [];
+  for (const item of programs) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length >= 512 || /[\r\n\0]/.test(trimmed)) continue;
+    const isWindowsPath = platform === 'win32' || /^[a-z]:[\\/]|^\\\\/i.test(trimmed);
+    const normalized = isWindowsPath ? path.win32.normalize(trimmed) : trimmed;
+    const key = isWindowsPath ? normalized.toLowerCase() : normalized;
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(normalized);
+    }
+  }
+  return result;
+}
+
+export function buildWindowsFirewallRules({ action, programs = [], quicPrograms = [] }) {
+  const lines = [
+    'Get-NetFirewallRule -DisplayName "EnvGuardCC-LocalGuard-*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue',
+    'Get-NetFirewallRule -DisplayName "EnvGuardCC-QuicGuard-*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue',
+    `Get-NetFirewallRule -Group '${LEGACY_FIREWALL_GROUP}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule`,
+  ];
+  if (action === 'engage') {
+    normalizeProgramList(programs, 'win32').forEach((program, index) => {
+      const name = `${FIREWALL_RULE_PREFIX}Claude-${index + 1}`;
+      lines.push(
+        `New-NetFirewallRule -DisplayName ${psSingleQuote(name)} -Direction Outbound -Action Block -Program ${psSingleQuote(program)} -Profile Any -Description "EnvGuardCC Local Guard: block Claude outbound while protection is off" | Out-Null`
+      );
+    });
+  } else if (action === 'release') {
+    normalizeProgramList(quicPrograms, 'win32').forEach((program, index) => {
+      const name = `${QUIC_FIREWALL_RULE_PREFIX}UDP443-${index + 1}`;
+      lines.push(
+        `New-NetFirewallRule -DisplayName ${psSingleQuote(name)} -Direction Outbound -Action Block -Protocol UDP -RemotePort 443 -Program ${psSingleQuote(program)} -Profile Any -Description "EnvGuardCC Quic Guard: block outbound UDP 443 (QUIC) while protection is active" | Out-Null`
+      );
+    });
+  }
+  lines.push('ipconfig /flushdns | Out-Null');
+  return lines;
+}
+
+export function buildWindowsFirewallScript({ action, programs = [], quicPrograms = [], hostsPath, hostsContent }) {
   const lines = [
     '$ErrorActionPreference = "Stop"',
     `$hostsPath = ${psSingleQuote(hostsPath)}`,
     `$hostsB64 = ${psSingleQuote(Buffer.from(hostsContent, 'utf8').toString('base64'))}`,
     '$bytes = [Convert]::FromBase64String($hostsB64)',
     '[System.IO.File]::WriteAllBytes($hostsPath, $bytes)',
-    'Get-NetFirewallRule -DisplayName "EnvGuardCC-LocalGuard-*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue',
-    `Get-NetFirewallRule -Group '${LEGACY_FIREWALL_GROUP}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule`,
+    ...buildWindowsFirewallRules({ action, programs, quicPrograms }),
   ];
-  if (action === 'engage') {
-    programs.forEach((program, index) => {
-      if (!program || /[\r\n\0]/.test(program)) return;
-      const name = `${FIREWALL_RULE_PREFIX}Claude-${index + 1}`;
-      lines.push(
-        `New-NetFirewallRule -DisplayName ${psSingleQuote(name)} -Direction Outbound -Action Block -Program ${psSingleQuote(program)} -Profile Any -Description "EnvGuardCC Local Guard: block Claude outbound while protection is off" | Out-Null`
-      );
-    });
-  }
-  lines.push('ipconfig /flushdns | Out-Null');
   return lines.join('\r\n') + '\r\n';
 }
 
@@ -320,9 +344,9 @@ export function createWindowsGuardWorkerClient({
     return starting;
   }
 
-  async function apply({ action, programs = [], hostsContent }) {
+  async function apply({ action, programs = [], quicPrograms = [], hostsContent }) {
     if (await isElevated()) {
-      const script = buildWindowsFirewallScript({ action, programs, hostsPath, hostsContent });
+      const script = buildWindowsFirewallScript({ action, programs, quicPrograms, hostsPath, hostsContent });
       await runWindowsGuardScriptDirect(script, { exec });
       return;
     }
@@ -332,7 +356,7 @@ export function createWindowsGuardWorkerClient({
       method: 'POST',
       urlPath: '/apply',
       headers: { 'X-EnvGuard-Worker-Token': current.token },
-      body: { action, programs, hostsContent },
+      body: { action, programs, quicPrograms, hostsContent },
       timeoutMs: 45000,
     });
     if (!response.ok) {
@@ -426,6 +450,14 @@ export function createLocalGuard({
   platform = process.platform,
   hostsPath = defaultHostsPath(platform),
   findTargets = windowsClaudeTargets,
+  findBrowserTarget = async () => {
+    if (!stateDir || platform !== 'win32') return null;
+    const choice = pickBrowser(
+      await detectInstalledBrowsers({ platform }),
+      await loadBrowserPreference(stateDir),
+    );
+    return choice?.path ?? null;
+  },
   runWindowsScript = null,
   windowsWorker = null,
   writePosixHosts = writeHostsPosix,
@@ -436,15 +468,36 @@ export function createLocalGuard({
   let active = false;
   let lastError = null;
   let lastTargets = [];
+  let lastQuicTargets = [];
+  let windowsRulesApplied = false;
   const workerClient = platform === 'win32' && !runWindowsScript
     ? (windowsWorker ?? createWindowsGuardWorkerClient({ stateDir, hostsPath }))
     : null;
 
-  async function applyWindowsGuard({ action, programs = [], hostsContent }) {
+  async function resolveQuicPrograms() {
+    const candidates = [];
+    try {
+      const found = await findTargets();
+      if (Array.isArray(found?.programs)) candidates.push(...found.programs);
+    } catch {
+      // Claude 目标探测失败时不阻塞浏览器 QUIC 拦截规则
+    }
+    try {
+      const browserPath = await findBrowserTarget?.();
+      if (typeof browserPath === 'string' && browserPath) candidates.push(browserPath);
+      else if (Array.isArray(browserPath)) candidates.push(...browserPath);
+    } catch {
+      // 浏览器目标探测失败时不阻塞 Claude QUIC 拦截规则
+    }
+    return normalizeProgramList(candidates, platform);
+  }
+
+  async function applyWindowsGuard({ action, programs = [], quicPrograms = [], hostsContent }) {
     if (runWindowsScript) {
       const script = buildWindowsFirewallScript({
         action,
         programs,
+        quicPrograms,
         hostsPath,
         hostsContent,
       });
@@ -452,12 +505,13 @@ export function createLocalGuard({
       return;
     }
     if (workerClient) {
-      await workerClient.apply({ action, programs, hostsContent });
+      await workerClient.apply({ action, programs, quicPrograms, hostsContent });
       return;
     }
     const script = buildWindowsFirewallScript({
       action,
       programs,
+      quicPrograms,
       hostsPath,
       hostsContent,
     });
@@ -489,6 +543,7 @@ export function createLocalGuard({
       supportsFirewall: platform === 'win32',
       supportsHosts: platform === 'win32' || platform === 'darwin' || platform === 'linux',
       blockedPrograms: lastTargets.length,
+      quicBlockedPrograms: lastQuicTargets.length,
       domains: resolveDomains().length,
       gatekeeper: gatekeeperStatus,
       lastError,
@@ -506,16 +561,19 @@ export function createLocalGuard({
         let programs = [];
         try {
           const found = await findTargets();
-          programs = found.programs ?? [];
+          programs = normalizeProgramList(found.programs ?? [], platform);
         } catch {
           programs = [];
         }
-        lastTargets = programs;
         await applyWindowsGuard({
           action: 'engage',
           programs,
+          quicPrograms: [],
           hostsContent: nextHosts,
         });
+        lastTargets = programs;
+        lastQuicTargets = [];
+        windowsRulesApplied = true;
       } else {
         await writePosixHosts(hostsPath, nextHosts);
       }
@@ -528,26 +586,38 @@ export function createLocalGuard({
     }
   }
 
-  async function release({ quiet = false, force = false, canUnblock = () => true } = {}) {
+  async function release({ quiet = false, force = false, canUnblock = () => true, blockQuic = false } = {}) {
     const unblock = async () => {
       if (!canUnblock()) throw new Error('虚拟网卡状态已变化，请重新检测后再启动保护。');
       await gatekeeper?.setBlocked(false);
     };
     const existing = await currentHostsContent();
     const hostsHadBlock = hasHostsBlock(existing);
-    if (!force && !hostsHadBlock && !active && lastTargets.length === 0) {
+    const shouldApplyQuic = platform === 'win32' && blockQuic === true;
+    const needsSystemCleanup = platform === 'win32'
+      ? (hostsHadBlock || windowsRulesApplied || lastTargets.length > 0 || lastQuicTargets.length > 0 || shouldApplyQuic)
+      : (hostsHadBlock || active);
+    if (!force && !needsSystemCleanup) {
       await unblock();
+      active = false;
       lastError = null;
       return await inspect();
+    }
+    if (shouldApplyQuic && !canUnblock()) {
+      throw new Error('虚拟网卡状态已变化，请重新检测后再启动保护。');
     }
     const nextHosts = stripHostsBlock(existing);
     try {
       if (platform === 'win32') {
+        const quicPrograms = shouldApplyQuic ? await resolveQuicPrograms() : [];
         await applyWindowsGuard({
           action: 'release',
           programs: [],
+          quicPrograms,
           hostsContent: nextHosts,
         });
+        lastQuicTargets = quicPrograms;
+        windowsRulesApplied = quicPrograms.length > 0;
       } else {
         await writePosixHosts(hostsPath, nextHosts);
       }
@@ -580,6 +650,7 @@ export function createLocalGuard({
     inspect,
     engage,
     release,
+    syncQuicGuard: ({ canUnblock = () => true } = {}) => release({ force: true, canUnblock, blockQuic: true }),
     blockProxy: () => gatekeeper?.setBlocked(true),
     shutdown,
     isEnabled: () => true,

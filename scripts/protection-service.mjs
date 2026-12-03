@@ -39,7 +39,7 @@ export function targetFromExit(exit) {
   };
 }
 
-export function createProtectionService({ stateDir, runtime, browserCloak, currentZone, setZone, restoreTimezone, canTest, detectExit, localGuard, tun, platform = process.platform, gatewayRequest = gateway }) {
+export function createProtectionService({ stateDir, runtime, browserCloak, currentZone, setZone, restoreTimezone, canTest, detectExit, localGuard, tun, claudeLocaleSettings, platform = process.platform, gatewayRequest = gateway }) {
   const profileFile = path.join(stateDir, 'region-profile.json');
   const timezoneBackup = path.join(stateDir, 'timezone-backup.json');
   const policyFile = path.join(stateDir, 'environment-policy.json');
@@ -47,21 +47,28 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   let browserIssues = [];
   let guardError = null;
   let guardPending = true;
-  let tunnelStop;
+  let engagePromise = null;
+  let tunnelCheck;
+  let tunnelRecoveryVersion;
+  let recoveryRunner = resume => resume();
   const tunReady = () => tun?.status().state === 'ready';
   const requireTun = async () => {
-    const { state } = await tun.refresh();
-    if (state !== 'ready') throw new Error(state === 'error' ? '无法确认虚拟网卡路由，请检查 Windows 网络状态。' : '请先在代理客户端开启虚拟网卡并启用自动路由。');
+    const { state, error } = await tun.refresh();
+    if (state !== 'ready') throw new Error(state === 'error' ? `无法确认虚拟网卡路由，请检查 Windows 网络状态${error ? `（${error}）` : ''}。` : '请先在代理客户端开启虚拟网卡并启用自动路由。');
   };
   const releaseGuard = async (options) => {
     try { await localGuard?.release(options); guardError = null; }
     catch (error) { throw new Error('本地防误连放行失败：' + error.message, { cause: error }); }
   };
-  const engageGuard = async () => {
+  const engageGuard = () => {
+    if (engagePromise) return engagePromise;
     guardPending = true;
-    try { await localGuard?.engage(); guardError = null; }
-    catch (error) { guardError = error.message; throw error; }
-    finally { guardPending = false; }
+    engagePromise = (async () => {
+      try { await localGuard?.engage(); guardError = null; }
+      catch (error) { guardError = error.message; throw error; }
+      finally { guardPending = false; engagePromise = null; }
+    })();
+    return engagePromise;
   };
   const browserErrors = report => [...report.results.filter(result => result.state !== "verified").map(result => result.detail), ...(report.requestProbe?.state !== "verified" ? [report.requestProbe?.detail || "浏览器实际请求尚未验证。"] : [])];
   const session = new ProtectionSession({
@@ -69,13 +76,16 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     tunStatus: tun && (() => ({ ...tun.status(), guardError, guardPending })),
     beforeActivate: async () => {
       if (tun) await requireTun();
-      else await releaseGuard();
+      else await releaseGuard({ blockQuic: platform === 'win32' });
     },
     afterApply: async ({ signal } = {}) => {
       if (!tun) return;
       await requireTun();
       signal?.throwIfAborted();
-      await releaseGuard({ canUnblock: () => tunReady() && !signal?.aborted });
+      await releaseGuard({
+        canUnblock: () => tunReady() && !signal?.aborted,
+        blockQuic: platform === 'win32',
+      });
     },
     beforeRestore: async ({ shutdown = false }) => {
       if (tun && !shutdown) await engageGuard();
@@ -105,6 +115,10 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
           const actual = await currentZone();
           if (!sameTimezone(actual, zone)) issues.push(`系统时区未应用：当前 ${actual || '未知'}，目标 ${zone}。`);
         } catch (error) { issues.push('系统时区适配失败：' + error.message); }
+      }
+      if (claudeLocaleSettings && (target.locale || target.language)) {
+        try { await claudeLocaleSettings.apply(target.locale || target.language); }
+        catch (error) { issues.push('Claude Code 语言同步失败：' + error.message); }
       }
       // Prepare the policy and update connected clients. A new browser is only
       // launched through the user's explicit browser entry point.
@@ -142,6 +156,9 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
         await saveFile(profileFile, baseline.profile);
         await gateway('/__checkcc/cloak', { enabled: baseline.gatewayEnabled }, origin);
       });
+      if (claudeLocaleSettings) {
+        await attempt('Claude Code 语言恢复', () => claudeLocaleSettings.restore());
+      }
       if (localGuard) {
         if (shutdown) {
           await attempt('本地防误连释放', () => localGuard.release());
@@ -165,16 +182,82 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     },
   });
   session.armGuard = () => session.serialize(engageGuard);
-  session.checkTun = async () => {
-    if (!tun) return;
-    await tun.refresh();
-    if (tunReady() || !session.state.enabled) return;
-    if (!tunnelStop) {
-      const blocked = localGuard?.blockProxy?.();
-      session.event('虚拟网卡路由不可用，已停止放行并关闭环境防护');
-      tunnelStop = Promise.all([session.stop(), blocked]).finally(() => { tunnelStop = undefined; });
+  const handleTunMissing = async () => {
+    if (!session.state.enabled) return;
+    const engaged = engageGuard().catch(() => {});
+    const blocked = localGuard?.blockProxy?.();
+    if (!session.desiredEnabled) {
+      await Promise.all([engaged, blocked]);
+      return;
     }
-    await tunnelStop;
+    session.event('虚拟网卡路由不可用，已停止放行，等待路由恢复');
+    const suspended = session.stop({ preserveIntent: true });
+    // 之后的手动关闭、重启或退出会让本次自动恢复失效。
+    tunnelRecoveryVersion = session.intentVersion;
+    await Promise.all([engaged, blocked, suspended]);
+  };
+  let stopped = false;
+  let tunnelRecheckPending = false;
+  const stopTunSubscription = tun?.subscribe?.(({ state }) => {
+    // 严格防误杀：仅确认 TUN 断开/路由消失 (state === 'missing') 时立刻合上防误连；
+    // 单次探测超时或抖动 (state === 'error') 不中断保护连接。
+    if (stopped) return;
+    if (state === 'missing') {
+      if (session.state.enabled) {
+        void engageGuard().catch(() => {});
+        void localGuard?.blockProxy?.();
+      }
+      void session.checkTun(recoveryRunner).catch(() => {});
+    } else if (state === 'ready' && (tunnelCheck || (tunnelRecoveryVersion === session.intentVersion && session.desiredEnabled))) {
+      void session.checkTun(recoveryRunner).catch(() => {});
+    }
+  }) ?? null;
+  session.setTunRecoveryRunner = fn => {
+    if (typeof fn === 'function') recoveryRunner = fn;
+  };
+  session.stopTunWatch = () => {
+    stopped = true;
+    tunnelRecheckPending = false;
+    stopTunSubscription?.();
+    tun?.stopWatch?.();
+  };
+  session.checkTun = async (runRecovery = recoveryRunner) => {
+    if (!tun || stopped) return;
+    if (typeof runRecovery === 'function') recoveryRunner = runRecovery;
+    if (tunnelCheck) {
+      tunnelRecheckPending = true;
+      return tunnelCheck;
+    }
+    tunnelCheck = (async () => {
+      await tun.refresh();
+      const { state } = tun.status();
+      if (state === 'missing') {
+        await handleTunMissing();
+        return;
+      }
+      if (state !== 'ready') {
+        // state === 'error' / 'checking'：普通探测超时或抖动，不触发误杀断网阻断。
+        return;
+      }
+      if (session.operationCount > 0) {
+        await session.serialize(async () => {});
+      }
+      if (stopped || tun.status().state !== 'ready') return;
+      if (tunnelRecoveryVersion !== session.intentVersion || !session.desiredEnabled ||
+          session.state.phase !== 'idle' || session.operationCount || !session.canTest()) return;
+      const resumed = await recoveryRunner(() => session.resume(session.origin, { background: true }));
+      if (resumed.enabled) {
+        tunnelRecoveryVersion = undefined;
+        session.event('虚拟网卡路由已恢复，已自动开启环境防护');
+      }
+    })().finally(() => {
+      tunnelCheck = undefined;
+      if (tunnelRecheckPending && !stopped) {
+        tunnelRecheckPending = false;
+        void session.checkTun(recoveryRunner).catch(() => {});
+      }
+    });
+    return tunnelCheck;
   };
   session.refreshBrowser = report => {
     const remaining = session.report().issues.filter(issue => !browserIssues.includes(issue));

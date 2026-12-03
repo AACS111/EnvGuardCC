@@ -17,6 +17,7 @@ import { scanLocalProxies } from './local-proxy-discovery.mjs';
 import { collectNetworkDiagnostics } from './gateway-diagnostics.mjs';
 import { readExitHistory, recordExit } from './exit-history.mjs';
 import { createClaudeProxySettings } from './claude-proxy-settings.mjs';
+import { createClaudeLocaleSettings } from './claude-locale-settings.mjs';
 import { DesktopLauncher } from "./desktop-launcher.mjs";
 import { HELPER_PROTOCOL, assertCurrentHelper, shutdownHelper } from "./helper-connection.mjs";
 import { createTimezoneStatusReader } from "./timezone-status.mjs";
@@ -24,6 +25,7 @@ import { createLocalGuard } from "./local-guard.mjs";
 import { createLocalGatekeeper } from "./local-gatekeeper.mjs";
 import { createWindowsTun } from "./windows-tun.mjs";
 import { GUARD_SITE_PRESETS, readGuardSitesSync, saveGuardSites } from "./guard-sites.mjs";
+import { detectUnmanagedClaudeDesktop, createUnmanagedClaudeStatusReader } from "./unmanaged-claude-detector.mjs";
 
 const port = 3001;
 const localOrigin = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
@@ -53,6 +55,7 @@ const backupFile = path.join(stateDir, "timezone-backup.json");
 const profileFile = path.join(stateDir, "region-profile.json");
 const selectProxy = () => selectedProxy({ stateDir });
 const legacyClaudeProxy = createClaudeProxySettings({ stateDir });
+const claudeLocaleSettings = createClaudeLocaleSettings({ stateDir });
 const desktopLauncher = new DesktopLauncher({ stateDir, resolveProxy: selectProxy });
 let changing = false;
 let protectionChanging = 0;
@@ -81,6 +84,10 @@ const browserCloak = new BrowserCloakController(environmentRuntime, { gatewayUrl
 let timezoneReader = readSystemTimezone;
 const currentZone = () => timezoneReader();
 const timezoneStatus = createTimezoneStatusReader(currentZone);
+const unmanagedClaudeStatus = createUnmanagedClaudeStatusReader(() => detectUnmanagedClaudeDesktop({
+  stateDir,
+  managedPids: desktopLauncher.child?.pid ? [desktopLauncher.child.pid] : [],
+}));
 const setZone = async zone => {
   if (process.platform === "darwin") {
     const current = await currentZone();
@@ -199,9 +206,11 @@ async function closeRuntime({ reusable = false } = {}) {
     const attempt = async operation => { try { return await operation(); } catch (error) { issues.push(error.message); } };
     await attempt(() => browserCloak.close());
     await attempt(() => desktopLauncher.close());
+    protection.stopTunWatch?.();
     const protectionReport = await attempt(() => protection.stop({ shutdown: true }));
     await attempt(() => localGuard.shutdown());
     await attempt(() => legacyClaudeProxy.restore());
+    await attempt(() => claudeLocaleSettings.restore());
     if (protectionReport?.phase === "restore_failed") issues.push(...protectionReport.issues);
     const runtimeReport = await attempt(() => environmentRuntime.close());
     for (const result of runtimeReport?.results ?? []) if (result.state !== "restored") issues.push(result.detail);
@@ -257,7 +266,9 @@ async function handleRequest(req, res) {
     try {
       const body = operation;
       if (!body || (process.platform === "darwin" ? body.action !== "open" : body.action !== "launch")) return send(400, { error: "无效启动操作。" });
-      return send(200, await desktopLauncher.launch(protectionState.target));
+      const launched = await desktopLauncher.launch(protectionState.target);
+      unmanagedClaudeStatus.invalidate();
+      return send(200, launched);
     } catch (error) { return send(400, { error: error.message }); }
     finally { changing = false; }
   }
@@ -265,6 +276,7 @@ async function handleRequest(req, res) {
     if (req.method === "GET") {
       const report = protection.report();
       if (timezoneSupported(process.platform)) Object.assign(report, changing || protectionChanging ? timezoneStatus.invalidate() : timezoneStatus());
+      if (process.platform === "win32") report.unmanagedClaudeDesktop = await unmanagedClaudeStatus.read();
       return send(200, report);
     }
     if (req.method !== "POST") return send(405, { error: "仅支持 GET/POST。" });
@@ -332,6 +344,9 @@ async function handleRequest(req, res) {
       const preference = await loadBrowserPreference(stateDir);
       const browsers = await detectInstalledBrowsers();
       const active = pickBrowser(browsers, preference);
+      if (protection.report().enabled && (!tun || tun.status().state === "ready")) {
+        await localGuard?.syncQuicGuard?.({ canUnblock: () => !tun || tun.status().state === "ready" }).catch(() => {});
+      }
       return send(200, { browsers, ...preference, active: active ? { id: active.id, name: active.name, path: active.path } : null });
     } catch (error) { return send(500, { error: error.message }); }
   }
@@ -344,6 +359,9 @@ async function handleRequest(req, res) {
       browserCloak.invalidate();
       const browsers = await detectInstalledBrowsers();
       const active = pickBrowser(browsers, preference);
+      if (protection.report().enabled && (!tun || tun.status().state === "ready")) {
+        await localGuard?.syncQuicGuard?.({ canUnblock: () => !tun || tun.status().state === "ready" }).catch(() => {});
+      }
       return send(200, { browsers, ...preference, active: active ? { id: active.id, name: active.name, path: active.path } : null });
     } catch (error) { return send(400, { error: error.message }); }
   }
@@ -514,7 +532,7 @@ server.headersTimeout = 10000;
 server.on("error", (error) => { if (error.code !== "EADDRINUSE") console.error(`[repair] ${error.code}: ${error.message}`); });
 export async function startRepairHelper(listenPort = port, { readTimezone = readSystemTimezone, createGuard = createLocalGuard } = {}) {
   localGuard = createGuard({ stateDir, gatekeeper: localGatekeeper });
-  protection = createProtectionService({ stateDir, runtime: environmentRuntime, browserCloak, currentZone, setZone, restoreTimezone: process.platform === "darwin" ? restoreSavedTimezone : undefined, canTest: () => !changing && !protectionChanging && !closing, detectExit: sampleExit, localGuard, tun });
+  protection = createProtectionService({ stateDir, runtime: environmentRuntime, browserCloak, currentZone, setZone, restoreTimezone: process.platform === "darwin" ? restoreSavedTimezone : undefined, canTest: () => !changing && !protectionChanging && !closing, detectExit: sampleExit, localGuard, tun, claudeLocaleSettings });
   timezoneReader = readTimezone;
   try {
     // Never silently abandon an active routing configuration from an older version.
@@ -523,22 +541,35 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
       if (legacy.applied) throw new Error('旧版代理联动尚未恢复，请先使用旧版应用恢复原始代理配置，再启动当前版本。');
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
     await new Promise((resolve, reject) => { server.once("error", reject); server.listen(listenPort, "127.0.0.1", resolve); });
+    unmanagedClaudeStatus.invalidate();
     await protection.recover();
     if (tun) await localGatekeeper.setBlocked(true);
     await localGatekeeper.start();
     if (tun) {
       void protection.armGuard().catch(() => {});
+      const runRecovery = async resume => {
+        protectionChanging++;
+        try { return await resume(); }
+        finally { protectionChanging--; }
+      };
+      protection.setTunRecoveryRunner?.(runRecovery);
       const checkTun = () => {
-        if (!closing) void protection.checkTun().catch(error => console.error('虚拟网卡检测：', error.message));
+        if (!closing) void protection.checkTun(runRecovery).catch(error => console.error('虚拟网卡检测：', error.message));
       };
       checkTun();
+      const stopTunWatch = tun.startWatch?.({ intervalMs: 250 });
       const timer = setInterval(checkTun, 5000);
       timer.unref();
-      server.once('close', () => clearInterval(timer));
+      server.once('close', () => {
+        clearInterval(timer);
+        stopTunWatch?.();
+        protection.stopTunWatch?.();
+      });
     } else if (protection.report().enabled) {
       await localGatekeeper.setBlocked(false).catch(() => {});
     }
     await legacyClaudeProxy.restore();
+    if (!protection.report().enabled) await claudeLocaleSettings.restore();
     await desktopLauncher.localeProfile.restore();
     initializing = false;
     return { server, url: `http://127.0.0.1:${server.address().port}`, closeRuntime };

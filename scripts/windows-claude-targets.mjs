@@ -28,6 +28,34 @@ export async function windowsClaudeTargets({ env = process.env, home = homedir()
   const versions = entries.filter(entry => entry.isDirectory() && /^app-\d[\w.-]*$/.test(entry.name))
     .sort((a, b) => b.name.localeCompare(a.name, 'en', { numeric: true }));
   candidates.push(...versions.map(entry => path.join(squirrel, entry.name, 'Claude.exe')));
+  // MSIX / Store Claude Desktop also extracts embedded Claude Code binaries under
+  // %LOCALAPPDATA%\Claude-Data\<pkgDir>\claude-code\<version>\claude.exe.
+  const claudeData = path.join(local, 'Claude-Data');
+  let dataDirs = [];
+  try { dataDirs = await list(claudeData, { withFileTypes: true }); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  for (const pkgDir of dataDirs) {
+    if (!pkgDir.isDirectory()) continue;
+    const codeDir = path.join(claudeData, pkgDir.name, 'claude-code');
+    let codeVersions = [];
+    try { codeVersions = await list(codeDir, { withFileTypes: true }); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const sortedCodeVersions = codeVersions
+      .filter(entry => entry.isDirectory())
+      .sort((a, b) => b.name.localeCompare(a.name, 'en', { numeric: true }));
+    for (const versionEntry of sortedCodeVersions) {
+      const versionDir = path.join(codeDir, versionEntry.name);
+      candidates.push(path.join(versionDir, 'claude.exe'));
+      let nested = [];
+      try { nested = await list(versionDir, { withFileTypes: true }); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      for (const child of nested) {
+        if (child.isDirectory()) {
+          candidates.push(path.join(versionDir, child.name, 'claude.exe'));
+        }
+      }
+    }
+  }
   for (const candidate of candidates) {
     try { await exists(candidate); programs.push(candidate); }
     catch (error) { if (candidate === env.CHECKCC_DESKTOP_PATH || error.code !== 'ENOENT') throw error; }

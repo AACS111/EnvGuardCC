@@ -126,6 +126,10 @@ async function dispatch(method, params) {
         previewToken,
         categories: plan.categories,
         skippedSymlinks: plan.skippedSymlinks || [],
+        manualReminders: plan.manualReminders || [],
+        msixPackage: plan.msixPackage || { installed: false, packageFamilyName: null, packageFullName: null },
+        msixResetAvailable: Boolean(plan.msixResetAvailable),
+        wslDistros: plan.wslDistros || [],
         hasTargets: plan.hasTargets,
         platform: plan.platform,
       };
@@ -139,7 +143,7 @@ async function dispatch(method, params) {
   try {
     const confirmedInUi = Boolean(params && typeof params === 'object' && params.confirmed === true);
     const scope = params && typeof params === 'object' && params.scope ? params.scope : undefined;
-    if (scope && !scope.browser && !scope.claudeDesktop && !scope.claudeCode) {
+    if (scope && !scope.browser && !scope.claudeDesktop && !scope.claudeCode && !scope.resetMsixApp && !scope.wslClaudeCode) {
       return { error: '请至少勾选一项要清理的内容。' };
     }
     let expectedPlan;
@@ -152,7 +156,11 @@ async function dispatch(method, params) {
         browser: scope ? scope.browser !== false : true,
         claudeDesktop: scope ? scope.claudeDesktop !== false : true,
         claudeCode: scope ? scope.claudeCode !== false : true,
+        resetMsixApp: Boolean(scope?.resetMsixApp),
+        wslClaudeCode: Boolean(scope?.wslClaudeCode),
       };
+      const msixSelected = effectiveScope.resetMsixApp && Boolean(cached.msixPackage?.installed);
+      const selectedWslDistros = effectiveScope.wslClaudeCode ? (cached.wslDistros || []) : [];
       expectedPlan = {
         scope: effectiveScope,
         paths: [
@@ -165,9 +173,19 @@ async function dispatch(method, params) {
           ...(effectiveScope.claudeDesktop ? cached.categories.claudeDesktop.credentials : []),
           ...(effectiveScope.claudeCode ? cached.categories.claudeCode.credentials : []),
         ],
+        registryKeys: effectiveScope.claudeDesktop ? (cached.categories.claudeDesktop.registryKeys || []) : [],
+        msixPackage: msixSelected ? cached.msixPackage : { installed: false, packageFamilyName: null },
+        wslDistros: selectedWslDistros,
       };
-      if (!expectedPlan.paths.length && !expectedPlan.browserSqlTargets.length && !expectedPlan.credentials.length) {
-        return { complete: true, cleared: [], message: '所选分类下未发现需要清理的本地数据。' };
+      if (
+        !expectedPlan.paths.length
+        && !expectedPlan.browserSqlTargets.length
+        && !expectedPlan.credentials.length
+        && !expectedPlan.registryKeys.length
+        && !msixSelected
+        && !selectedWslDistros.length
+      ) {
+        return { complete: true, cleared: [], manualReminders: cached.manualReminders || [], message: '所选分类下未发现需要清理的本地数据。' };
       }
     } else {
       const plan = await reset.preview(scope);
@@ -183,13 +201,17 @@ async function dispatch(method, params) {
           error: `检测到本地正在运行${runningNames || ' Claude 相关进程'}。请先完全退出，再重试恢复初始化。`,
         };
       }
-      if (!plan.hasTargets) return { complete: true, cleared: [], message: '所选分类下未发现需要清理的本地数据。' };
+      if (!plan.hasTargets) return { complete: true, cleared: [], manualReminders: plan.manualReminders || [], message: '所选分类下未发现需要清理的本地数据。' };
       if (!await native('confirm_reset', { paths: plan.summaryLines })) return { cancelled: true };
       expectedPlan = plan;
     }
     const result = await reset.reset(expectedPlan);
     lastResetPreview = null;
-    return { ...result, message: '已完成所选 Claude 相关数据清理；文件已移至废纸篓/回收站，浏览器站点数据与系统凭据已清除。' };
+    const msixFallback = result.msixReset?.attempted && !result.msixReset?.succeeded;
+    const message = msixFallback
+      ? '已完成常规 Claude 数据清理；MSIX 应用自动重置未成功，已保留下方手动重置提示。'
+      : '已完成所选 Claude 相关数据清理；文件已移至废纸篓/回收站，浏览器站点数据、系统凭据与所选扩展项已处理。';
+    return { ...result, message };
   } catch (error) { return { error: error.message, cleared: error.cleared ?? [] }; }
   finally { resetPending = false; }
 }
