@@ -46,6 +46,9 @@ test('虚拟网卡未就绪时显示一键开启横幅并阻止启动防护', ()
   assert.match(html, /一键开启虚拟网卡/);
   assert.match(button('idle', { report }), /\bdisabled\b/);
   assert.doesNotMatch(workspace('idle', { report: { ...report, tun: { state: 'ready' } } }), /一键开启虚拟网卡/);
+  const errorHtml = workspace('idle', { report: { ...report, tun: { state: 'error', error: '路由查询命令执行超时' } } });
+  assert.match(errorHtml, /无法确认虚拟网卡路由/);
+  assert.match(errorHtml, /诊断详情：路由查询命令执行超时/);
 });
 
 test('侧栏提供更新入口与当前版本，未检查时不宣称已是最新或可更新', () => {
@@ -519,3 +522,66 @@ test('概览顶部环境防护状态图在开启与关闭保护时展示明显�
   assert.match(onHtml, /受保护通道已就绪/);
   assert.match(onHtml, /环境防护链路已激活/);
 });
+
+test('设置弹窗提供 Clash / FlClash 防分裂覆写规则生成与预览，且不含私有节点名', () => {
+  const { WorkspaceSettingsDialog } = require(path.join(root, 'src/components/detector/WorkspaceSettingsDialog.tsx'));
+  const html = renderToStaticMarkup(React.createElement(WorkspaceSettingsDialog, {
+    locale: 'zh', connected: true, busy: false, dismissedNoticeCount: 0,
+  }));
+  assert.match(html, /FlClash \/ Clash 防分裂覆写规则/);
+  assert.match(html, /value="CLAUDE-PIN"/);
+  assert.match(html, /一键复制 YAML 规则片段/);
+  assert.match(html, /一键复制 FlClash JS 覆写脚本/);
+  assert.match(html, /AND,\(\(NETWORK,UDP\),\(DST-PORT,443\),\(DOMAIN-SUFFIX,claude\.ai\)\),REJECT/);
+  assert.match(html, /DOMAIN-SUFFIX,claudemcpcontent\.com,CLAUDE-PIN/);
+  assert.doesNotMatch(html, /启用 TUN|自建节点推荐|关闭窗口后保持后台运行|settings-panel-browser|选择浏览器/);
+});
+
+test('检测到非受管 Claude Desktop 时概览展示可忽略的警告横幅，未检测到时不展示', () => {
+  const idleClean = workspace('idle');
+  assert.doesNotMatch(idleClean, /非 EGCC 受管启动/);
+
+  const flagged = workspace('active', {
+    report: {
+      phase: 'active',
+      enabled: true,
+      issues: [],
+      history: [],
+      unmanagedClaudeDesktop: {
+        detected: true,
+        hasZhCnLang: true,
+        count: 1,
+        message: '检测到非 EGCC 受管启动的 Claude Desktop（含中文语言参数 --lang=zh-CN），建议先退出后通过 EnvGuardCC 受管启动，以对齐出口地区与语言环境。',
+      },
+    },
+  });
+  assert.match(flagged, /class="workspace-notices" data-tone="warning"/);
+  assert.match(flagged, /非 EGCC 受管启动的 Claude Desktop/);
+  assert.match(flagged, /--lang=zh-CN/);
+  assert.match(flagged, /class="workspace-alert__dismiss"/);
+});
+
+test('Claude 恢复初始化弹窗支持安全加载渲染与 MSIX/WSL 文案挂载', () => {
+  const { ClaudeResetDialog } = require(path.join(root, 'src/components/detector/ClaudeResetDialog.tsx'));
+  const html = renderToStaticMarkup(React.createElement(ClaudeResetDialog, {
+    locale: 'zh',
+    open: true,
+    onClose: () => {},
+  }));
+  assert.match(html, /Claude 恢复初始化/);
+  assert.match(html, /claude-reset-dialog/);
+});
+
+test('概览卡片挂载 Claude 受管启动按钮，未开启保护时禁用、开启保护后可点击', () => {
+  const idleHtml = workspace('idle');
+  assert.match(idleHtml, /<div class="workspace-browser-actions">[\s\S]*?启动保护浏览器[\s\S]*?选择浏览器[\s\S]*?aria-describedby="claude-launch-status"[^>]*>Claude启动<\/button>/);
+  const idleBtn = idleHtml.match(/<button[^>]*aria-describedby="claude-launch-status"[^>]*>[^<]*<\/button>/)?.[0];
+  assert.ok(idleBtn, 'idle 状态应渲染 Claude 启动按钮');
+  assert.match(idleBtn, /\bdisabled\b/);
+
+  const activeHtml = workspace('active');
+  const activeBtn = activeHtml.match(/<button[^>]*aria-describedby="claude-launch-status"[^>]*>[^<]*<\/button>/)?.[0];
+  assert.ok(activeBtn, 'active 状态应渲染 Claude 启动按钮');
+  assert.doesNotMatch(activeBtn, /\bdisabled\b/);
+});
+

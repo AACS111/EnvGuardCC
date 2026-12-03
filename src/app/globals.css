@@ -114,8 +114,9 @@ a {
 @media (max-width: 480px) {
   .repair-dialog__header, .repair-dialog__body, .repair-dialog__footer { padding: 16px; }
   .repair-dialog__footer .repair-button { width: 100%; }
+  .claude-reset-dialog__actions { width: 100%; flex-direction: column; margin-left: 0; }
 }
-@media (prefers-reduced-motion: reduce) { .repair-trigger { animation: none; transition: none; } }
+@media (prefers-reduced-motion: reduce) { .repair-trigger, .claude-reset-group { animation: none; transition: none; } }
 
 /* Optimization reflects confirmed gateway state; dimensions follow existing controls. */
 .optimization-switch { display: inline-flex; align-items: center; gap: 8px; }
@@ -215,6 +216,7 @@ a {
 .repair-options:disabled input { accent-color: var(--repair-muted); }
 
 .claude-reset-dialog { width: min(740px, calc(100vw - 32px)); }
+.claude-reset-dialog .repair-dialog__header h2 { font-size: 18px; }
 .claude-reset-dialog__body { display: grid; gap: 12px; }
 .claude-reset-dialog__status { margin: 0; color: var(--repair-muted); font-size: 14px; }
 .claude-reset-dialog__alert { margin: 0; padding: 10px 12px; border: 1px solid var(--repair-danger); border-radius: 10px; background: var(--repair-danger-surface); color: var(--repair-danger); font-size: 13px; line-height: 1.5; }
@@ -225,10 +227,13 @@ a {
 .claude-reset-dialog__groups { display: grid; gap: 12px; }
 .claude-reset-group { padding: 14px; border: 1px solid var(--repair-border); border-radius: 12px; background: var(--repair-surface); transition: border-color .15s ease; }
 .claude-reset-group--checked { border-color: var(--repair-accent); }
+.claude-reset-group:has(input:disabled) { opacity: 0.65; }
 .claude-reset-group__header { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.claude-reset-group:has(input:disabled) .claude-reset-group__header { cursor: not-allowed; }
 .claude-reset-group__header input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--repair-accent); cursor: pointer; flex: 0 0 auto; }
-.claude-reset-group__heading { display: flex; flex: 1; align-items: baseline; justify-content: space-between; gap: 8px; }
-.claude-reset-group__heading strong { font-size: 15px; color: var(--repair-text); }
+.claude-reset-group__header input[type="checkbox"]:focus-visible { outline: 3px solid var(--repair-focus); outline-offset: 2px; }
+.claude-reset-group__heading { display: flex; flex: 1; flex-wrap: wrap; min-width: 0; align-items: baseline; justify-content: space-between; gap: 8px; }
+.claude-reset-group__heading strong { font-size: 14px; color: var(--repair-text); }
 .claude-reset-group__count { font-size: 12px; color: var(--repair-muted); }
 .claude-reset-group__desc { margin: 6px 0 0 27px; font-size: 13px; line-height: 1.5; color: var(--repair-muted); }
 .claude-reset-group__running { margin: 6px 0 0 27px; font-size: 12px; font-weight: 600; color: var(--repair-danger); }
@@ -237,4 +242,14 @@ a {
 .claude-reset-group__list li { display: grid; gap: 2px; font-size: 12px; line-height: 1.45; }
 .claude-reset-group__list code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: var(--repair-text); overflow-wrap: anywhere; word-break: break-all; }
 .claude-reset-group__tag { font-weight: 600; color: var(--repair-text); }
+.claude-reset-dialog__reminders { margin: 0; padding: 12px 14px; border: 1px solid var(--repair-border); border-radius: 10px; background: var(--repair-surface); font-size: 12.5px; line-height: 1.5; color: var(--repair-muted); }
+.claude-reset-dialog__reminders > strong { display: block; color: var(--repair-text); margin-bottom: 8px; font-size: 13px; }
+.claude-reset-dialog__reminder-list { margin: 0; padding-left: 16px; display: grid; gap: 8px; }
+.claude-reset-dialog__reminder-list li { display: grid; gap: 2px; }
+.claude-reset-dialog__reminder-title { font-weight: 600; color: var(--repair-text); }
+.claude-reset-dialog__reminder-detail { color: var(--repair-muted); }
+.claude-reset-dialog__reminder-list code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: var(--repair-text); overflow-wrap: anywhere; word-break: break-all; }
+.claude-reset-dialog__success { margin: 0; padding: 12px 14px; border: 1px solid var(--repair-accent); border-radius: 10px; background: var(--repair-surface); color: var(--repair-text); font-size: 13px; line-height: 1.5; display: grid; gap: 4px; }
+.claude-reset-dialog__success p { margin: 0; color: var(--repair-muted); }
+.claude-reset-dialog__cleared-count { font-size: 12px; }
 .claude-reset-dialog__actions { display: flex; gap: 8px; margin-left: auto; }

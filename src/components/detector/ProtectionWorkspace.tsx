@@ -6,6 +6,7 @@ import { WorkspaceIcon, type WorkspaceIconName } from './WorkspaceIcon';
 import { WorkspaceSettingsDialog } from './WorkspaceSettingsDialog';
 import { VpsRecommendDialog } from './VpsRecommendDialog';
 import { BrowserCloakStatus } from './BrowserCloakStatus';
+import { ClaudeDesktopLaunch } from './ClaudeDesktopLaunch';
 import { ProtectionFlow } from './ProtectionFlow';
 import type { BrowserCloakExecution } from '@/detection/environment-runtime';
 import { describeExit } from '@/detection/exit-quality.mjs';
@@ -66,6 +67,7 @@ function TunAlert({ tun, busy, text, onEnable, onReady }: {
         <strong>{title}</strong><br />
         {tun.guardError ? text(`本机拦截设置失败：${tun.guardError}`, `Local blocking could not be configured: ${tun.guardError}`)
           : text('Claude 等受保护站点需要虚拟网卡和环境防护同时开启。', 'Protected sites such as Claude require both TUN and environment protection.')}
+        {!tun.guardError && tun.state === 'error' && tun.error && <><br />{text(`诊断详情：${tun.error}`, `Details: ${tun.error}`)}</>}
         {failure && <><br />{failure}</>}
       </p>
       {!checking && tun.state !== 'ready' && <button type="button" className="workspace-alert__action" disabled={busy || enabling} aria-busy={enabling} onClick={() => void enable()}>{enabling ? text('正在开启并复检…', 'Enabling and checking…') : text('一键开启虚拟网卡', 'Enable TUN')}</button>}
@@ -211,6 +213,18 @@ export function ProtectionWorkspace(props: Props) {
     report?.alarm ? { id: 'score-alarm', message: text('验证得分较上次有效检测下降至少40%，请查看异常项目。', 'Verification score dropped at least 40% since the previous valid check. Review the flagged items.'), tone: 'error' as const } : null,
     restartNotice ? { id: 'restart-required', message: restartNotice, tone: 'error' as const } : null,
     hostingWarning ? { id: 'hosting-exit', message: hostingWarning, tone: 'warning' as const } : null,
+    report?.unmanagedClaudeDesktop?.detected
+      ? {
+          id: 'unmanaged-claude-desktop',
+          message: text(
+            report.unmanagedClaudeDesktop.message || '检测到非 EGCC 受管启动的 Claude Desktop，建议关闭后通过 EnvGuardCC 启动以对齐出口与语言。',
+            report.unmanagedClaudeDesktop.hasZhCnLang
+              ? 'Unmanaged Claude Desktop detected (launched with --lang=zh-CN). Exit it and relaunch via EnvGuardCC to align exit region and language.'
+              : 'Unmanaged Claude Desktop detected (outside EGCC managed profile). Close it and relaunch via EnvGuardCC.',
+          ),
+          tone: 'warning' as const,
+        }
+      : null,
   ] as (WorkspaceNotice | null)[]).filter((item): item is WorkspaceNotice => item !== null && !(item.tone === 'warning' && dismissedNotices.includes(item.id)));
   const noticeTone = noticeItems.some((item) => item.tone === 'error') ? 'error' : noticeItems.some((item) => item.tone === 'warning') ? 'warning' : 'info';
 
@@ -329,7 +343,7 @@ export function ProtectionWorkspace(props: Props) {
               <button className="workspace-text-link" type="button" disabled={busy || checking} aria-busy={checking} onClick={props.onRefresh}>{checking ? text('检测中…', 'Checking…') : text('刷新', 'Refresh')}</button>
             </section>
             <section className="workspace-panel workspace-summary-card"><h3><WorkspaceIcon name="sliders" />{text('目标环境', 'Target environment')}</h3><div className="workspace-summary-value">{report?.target?.timezone ?? target?.timezone ?? '—'}</div><p>{text('系统时区', 'System timezone')} {systemTimezone ?? '—'}{timezoneMismatch && <span className="workspace-field-warning"> · {text('与目标不一致', 'Mismatch')}</span>}</p><p>{text('语言 / 区域', 'Language / locale')} {report?.target?.language ?? target?.language ?? '—'}</p><p>{text('配置目标与实测结果分别呈现', 'Configuration and measurements are shown separately')}</p></section>
-            <section className="workspace-panel workspace-summary-card workspace-browser-card"><h3><WorkspaceIcon name="browser" />{text('浏览器保护', 'Browser protection')}</h3><BrowserCloakStatus report={props.browserCloak ?? null} locale={locale} /><div className="workspace-browser-actions"><button type="button" className="repair-button repair-button--primary" disabled={busy || props.linkingBrowser || !props.onLinkBrowser} onClick={() => props.onLinkBrowser?.()}>{props.linkingBrowser ? text('启动中…', 'Starting…') : text('启动保护浏览器', 'Launch protected browser')}</button><button type="button" className="repair-button" disabled={busy || !props.onOpenBrowserPicker} onClick={props.onOpenBrowserPicker} aria-haspopup="dialog">{text('选择浏览器', 'Choose browser')}</button></div></section>
+            <section className="workspace-panel workspace-summary-card workspace-browser-card"><h3><WorkspaceIcon name="browser" />{text('浏览器保护', 'Browser protection')}</h3><BrowserCloakStatus report={props.browserCloak ?? null} locale={locale} /><div className="workspace-browser-actions"><button type="button" className="repair-button repair-button--primary" disabled={busy || props.linkingBrowser || !props.onLinkBrowser} onClick={() => props.onLinkBrowser?.()}>{props.linkingBrowser ? text('启动中…', 'Starting…') : text('启动保护浏览器', 'Launch protected browser')}</button><button type="button" className="repair-button" disabled={busy || !props.onOpenBrowserPicker} onClick={props.onOpenBrowserPicker} aria-haspopup="dialog">{text('选择浏览器', 'Choose browser')}</button><ClaudeDesktopLaunch locale={locale} connected={connected} protectionEnabled={protectionEnabled} /></div></section>
           </div>
           <section className="workspace-panel"><div className="workspace-section-heading"><h2>{text('需要关注', 'Needs attention')}<span className="workspace-heading-count">{actionable.length}</span></h2><button type="button" className="repair-button repair-button--quiet" onClick={() => { props.onFilter('issues'); props.onSearch(''); setTab('tests'); }}>{text('查看全部', 'View all')} →</button></div>{actionable.length ? <div className="workspace-issue-list">{actionable.slice(0, 6).map((signal) => <button type="button" key={signal.id} onClick={() => props.onSelect(signal.id)}><span className="workspace-issue-name">{signal.label}{issueSides(signal)}</span><span>{failed(signal) ? text("检测失败", "Failed") : text('未通过', 'Not passed')} →</span></button>)}</div> : <p>{measured ? text('可保护项暂无异常', 'No protectable items flagged') : text('尚未检测，请启动保护或刷新环境。', 'Start protection or refresh to run tests.')}</p>}
             {beyondProtection.length > 0 && <details className="workspace-details" data-beyond-protection={beyondProtection.length}>

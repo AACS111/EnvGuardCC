@@ -8,7 +8,8 @@ export type ProtectionReport = {
   systemTimezone?: string | null;
   systemTimezoneError?: string | null;
   systemTimezonePending?: boolean;
-  tun?: { state: 'checking' | 'ready' | 'missing' | 'error'; guardError?: string | null; guardPending?: boolean };
+  tun?: { state: 'checking' | 'ready' | 'missing' | 'error'; error?: string | null; guardError?: string | null; guardPending?: boolean };
+  unmanagedClaudeDesktop?: { detected: boolean; hasZhCnLang?: boolean; count?: number; pids?: number[]; message?: string | null } | null;
   desiredEnabled?: boolean;
   /** 保护关闭时的 Claude 阻断：active 表示已生效，error 表示未能建立及原因。 */
   history: { at: string; message: string }[]; lastTestAt: string | null; nextTestAt: string | null;

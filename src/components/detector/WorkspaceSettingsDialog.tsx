@@ -3,6 +3,7 @@
 import { useEffect, useRef } from 'react';
 import type { LocaleCode } from '@/i18n/messages';
 import type { ProtectionReport } from '@/detection/protection';
+import { ClashOverrideSettings } from './ClashOverrideSettings';
 import { DesktopSettingsFields } from './DesktopSettingsFields';
 import { ExternalProxyPanel } from './ExternalProxyPanel';
 import { GuardSitesSettings } from './GuardSitesSettings';
@@ -46,6 +47,7 @@ export function WorkspaceSettingsDialog({ locale, onClose, report, connected, bu
     <div className="repair-dialog__body workspace-settings__body">
         <ExternalProxyPanel locale={locale} connected={connected} busy={busy} monitoring={Boolean(report?.nextTestAt)} onAddress={onProxyAddress} onChanged={onProxyChanged} />
         <GuardSitesSettings locale={locale} connected={connected} busy={busy} />
+        <ClashOverrideSettings locale={locale} />
         <section className="workspace-settings-group"><h3>{text('自动检测', 'Automatic checks')}</h3><p>{text('定期检查当前环境，保留最新检测结果。', 'Check the current environment periodically and keep the latest results.')}</p>
           <dl className="workspace-fields">
             <div><dt>{text('实时检测', 'Monitoring')}</dt><dd><label className="workspace-monitor"><input type="checkbox" role="switch" aria-label={text('实时检测', 'Monitoring')} checked={connected && Boolean(report?.monitoring)} disabled={busy || !connected || !report} onChange={event => onMonitor(event.target.checked, intervalMs)} /><span className="sr-only">{text('实时检测', 'Monitoring')}</span></label></dd></div>
