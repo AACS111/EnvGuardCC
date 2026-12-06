@@ -1,7 +1,6 @@
 import { helperRequest } from './local-helper';
 
 export type ProxySettings = { mode: 'auto' } | { mode: 'custom'; address: string };
-export type ProxyCandidate = { address: string; usable: boolean };
 export type ExternalProxyReport = {
   settings: ProxySettings;
   state: 'configured' | 'system-route' | 'unavailable';
@@ -16,7 +15,7 @@ export type ExternalProxyReport = {
   history: { samples: number; changes: number; windowHours: number };
 };
 
-type ProxyAction = { action: 'scan' | 'probe' } | { action: 'save'; settings: ProxySettings };
+type ProxyAction = { action: 'probe' };
 
 const defaultPorts: Record<string, string> = { 'http:': '80', 'https:': '443', 'socks5:': '1080' };
 

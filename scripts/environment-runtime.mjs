@@ -80,6 +80,74 @@ async function unusedPort() {
   return port;
 }
 
+export function sanitizeChildEnv(env = process.env) {
+  const cleaned = {};
+  for (const [key, value] of Object.entries(env || {})) {
+    if (/^(?:CHECKCC|ENVGUARDCC)_/i.test(key)) continue;
+    cleaned[key] = value;
+  }
+  return cleaned;
+}
+
+export function browserLanguageArgs(policy = {}) {
+  const languages = Array.isArray(policy?.languages)
+    ? policy.languages.filter((item) => typeof item === "string" && item.trim())
+    : [];
+  const primary = languages[0] || (typeof policy?.locale === "string" && policy.locale.trim() ? policy.locale.trim() : "");
+  if (!primary) return [];
+  const acceptLang = languages.length ? languages.join(",") : primary;
+  return [`--lang=${primary}`, `--accept-lang=${acceptLang}`];
+}
+
+export function buildManagedLaunchArgs({
+  kind = "web",
+  profile,
+  networkArgs = [],
+  policy = {},
+  headless = false,
+  usePortChannel = false,
+  debugPort = null,
+  allowDesktopDebug = false,
+  incognito = false,
+  windowSize = null,
+  startPage = "about:blank",
+}) {
+  const langArgs = browserLanguageArgs(policy);
+  if (kind !== "web") {
+    const debugArgs = allowDesktopDebug && Number.isInteger(debugPort) && debugPort > 0
+      ? [`--remote-debugging-port=${debugPort}`, "--remote-debugging-address=127.0.0.1"]
+      : [];
+    return [
+      `--user-data-dir=${profile}`,
+      ...debugArgs,
+      "--no-first-run",
+      "--no-default-browser-check",
+      ...langArgs,
+      ...networkArgs,
+    ];
+  }
+  const debugArgs = usePortChannel
+    ? [`--remote-debugging-port=${debugPort}`, "--remote-debugging-address=127.0.0.1"]
+    : ["--remote-debugging-pipe"];
+  const sizeArgs = windowSize && Number.isInteger(windowSize.width) && Number.isInteger(windowSize.height)
+    && windowSize.width >= 320 && windowSize.height >= 240
+    ? [`--window-size=${windowSize.width},${windowSize.height}`]
+    : [];
+  return [
+    `--user-data-dir=${profile}`,
+    ...debugArgs,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-blink-features=AutomationControlled",
+    ...langArgs,
+    ...networkArgs,
+    ...(incognito ? ["--incognito"] : []),
+    ...sizeArgs,
+    ...(headless ? ["--headless=new", "--disable-gpu"] : []),
+    startPage,
+  ];
+}
+
 export function browserNetworkArgs(proxy = selectedProxy(), { protectedWeb = false } = {}) {
   if (!proxy) return [];
   if (proxy.url.username || proxy.url.password) throw new Error("隔离浏览器暂不支持带认证的上游代理，请使用无认证的本机代理端口。");
@@ -111,11 +179,55 @@ async function clearStaleManaged(pidFile) {
   await rm(pidFile, { force: true }).catch(() => {});
 }
 
+async function readReusableDebugEndpoint(profile, expectedNetworkKey) {
+  const candidates = [];
+  const metaFile = path.join(profile, "checkcc-debug.json");
+  try {
+    const meta = JSON.parse(await readFile(metaFile, "utf8"));
+    if (meta && typeof meta.port === "number" && meta.port > 0 && meta.port < 65536) {
+      // 代理已变化时禁止复用旧浏览器，避免走错出口节点。
+      if (meta.networkKey !== undefined && meta.networkKey !== expectedNetworkKey) return null;
+      candidates.push(meta.port);
+    }
+  } catch { /* No saved metadata yet; fall back to DevToolsActivePort. */ }
+  try {
+    const activePortRaw = await readFile(path.join(profile, "DevToolsActivePort"), "utf8");
+    const firstLine = activePortRaw.split(/\r?\n/)[0]?.trim();
+    const port = Number(firstLine);
+    if (Number.isInteger(port) && port > 0 && port < 65536 && !candidates.includes(port)) {
+      candidates.push(port);
+    }
+  } catch { /* Chromium has not written DevToolsActivePort. */ }
+  for (const port of candidates) {
+    try {
+      const info = await (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(400) })).json();
+      const url = new URL(info.webSocketDebuggerUrl);
+      if ((url.hostname === "127.0.0.1" || url.hostname === "localhost") && Number(url.port) === port && url.pathname.startsWith("/devtools/browser/")) {
+        return { port, endpoint: url.href };
+      }
+    } catch { /* Port is stale or closed. */ }
+  }
+  return null;
+}
+
 export class EnvironmentRuntime {
   clients = new Map(); policy = {}; loaded = false; enabled = true;
-  constructor({ stateDir, browserPath, browserPathProvider, headless = false, networkProxy }) { this.stateDir = stateDir; this.browserPath = browserPath; this.browserPathProvider = browserPathProvider; this.headless = headless; this.networkProxy = networkProxy; }
+  constructor({ stateDir, browserPath, browserPathProvider, headless = false, networkProxy, resolveProxy, allowDesktopDebug = false, spawnProcess = spawn }) {
+    this.stateDir = stateDir;
+    this.browserPath = browserPath;
+    this.browserPathProvider = browserPathProvider;
+    this.headless = headless;
+    this.networkProxy = networkProxy;
+    this.resolveProxy = typeof resolveProxy === "function" ? resolveProxy : null;
+    this.allowDesktopDebug = allowDesktopDebug === true;
+    this.spawnProcess = spawnProcess;
+  }
 
-  proxyFor() { return this.networkProxy === undefined ? selectedProxy({ stateDir: this.stateDir }) : this.networkProxy; }
+  proxyFor(overrideProxy) {
+    if (overrideProxy !== undefined) return overrideProxy;
+    if (this.networkProxy !== undefined) return this.networkProxy;
+    return this.resolveProxy ? this.resolveProxy() : selectedProxy({ stateDir: this.stateDir });
+  }
   // macOS 的浏览器清单给的是 .app bundle；直接 spawn bundle 会 EACCES。接入时解析到真正的可执行文件。
   // 受管浏览器由偏好决定：provider 优先，其次显式路径，最后才回退到默认候选。
   async managedBrowser() {
@@ -140,29 +252,107 @@ export class EnvironmentRuntime {
     const suffixes = resolveGuardSuffixes(readGuardSitesSync(this.stateDir));
     return `(() => { const u = new URL(location.href); const h = u.hostname.toLowerCase(); const s = ${JSON.stringify(suffixes)}; if (s.some(d => h === d || h.endsWith('.' + d)) || u.origin === ${JSON.stringify(origin)} || u.protocol === 'file:') return ${install}; return null; })()`;
   }
-  async launch(kind, origin) {
-    const networkProxy = this.proxyFor();
-    const startPage = this.headless ? "about:blank" : "https://www.google.com/";
-    const profile = path.join(this.stateDir, `protected-${kind}`);
+  async launch(kind, origin, options = {}) {
+    const networkProxy = this.proxyFor(options.networkProxy);
+    const expectedNetworkKey = networkProxy?.url.href || null;
+    const startPage = options.startPage || (this.headless ? "about:blank" : "https://www.google.com/");
+    const profile = options.profileDir || path.join(this.stateDir, `protected-${kind}`);
+    const allowDesktopDebug = options.allowDesktopDebug ?? this.allowDesktopDebug;
     await mkdir(profile, { recursive: true });
+    // 受管浏览器已开着且代理一致时直接复用，避免重启 EnvGuardCC 后再点自检撞配置目录锁。
+    if (kind === "web" && !this.headless && !options.incognito && options.reuseExisting !== false) {
+      const reusable = await readReusableDebugEndpoint(profile, expectedNetworkKey);
+      if (reusable) {
+        try {
+          const socket = new WebSocket(reusable.endpoint);
+          await new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => { socket.close(); reject(new Error("timeout")); }, 2000);
+            socket.addEventListener("open", () => { clearTimeout(timeout); resolve(); }, { once: true });
+            socket.addEventListener("error", () => { clearTimeout(timeout); reject(new Error("error")); }, { once: true });
+          });
+          const client = new DebugConnection((text) => socket.send(text), () => socket.close());
+          socket.addEventListener("message", (event) => client.receive(event.data));
+          socket.addEventListener("close", () => { if (this.clients.get(kind)?.client === client) this.clients.delete(kind); });
+          const instance = { kind, child: null, client, origin, networkKey: expectedNetworkKey, reused: true, sessions: new Map(), tasks: new Set(), errors: [] };
+          client.listeners.add((event) => {
+            if (event.method === "Target.detachedFromTarget") instance.sessions.delete(event.params.sessionId);
+            if (event.method !== "Target.attachedToTarget") return;
+            const { sessionId, targetInfo } = event.params;
+            const task = (async () => {
+              try {
+                if (["page", "iframe"].includes(targetInfo.type)) {
+                  await client.send("Page.enable", {}, sessionId);
+                  const registration = await client.send("Page.addScriptToEvaluateOnNewDocument", { source: this.source(origin) }, sessionId);
+                  instance.sessions.set(sessionId, { script: registration.identifier, type: targetInfo.type, targetId: targetInfo.targetId });
+                  await this.configure(instance, sessionId, { evaluate: false });
+                  await client.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId).catch(() => {});
+                  await client.send("Runtime.runIfWaitingForDebugger", {}, sessionId);
+                }
+              } catch (error) { instance.errors.push(error.message); }
+              finally { await client.send("Runtime.runIfWaitingForDebugger", {}, sessionId).catch(() => {}); }
+            })();
+            instance.tasks.add(task); task.finally(() => instance.tasks.delete(task));
+          });
+          await client.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+          await Promise.all([...instance.tasks]);
+          this.clients.set(kind, instance);
+          return instance;
+        } catch { /* Fall back to fresh launch if reuse handshake fails. */ }
+      }
+    }
     // 同 profile 的旧实例会委托接管本次启动，并把命令行当成 URL 打开（会刷出一堆垃圾标签页）。
     const pidFile = path.join(this.stateDir, `managed-${kind}.pid`);
+    const debugMetaFile = path.join(profile, "checkcc-debug.json");
     await clearStaleManaged(pidFile);
+    await rm(debugMetaFile, { force: true }).catch(() => {});
     // 受管 profile 里若残留上次的会话，下次打开会把那些垃圾标签页恢复回来。
     for (const name of ["Current Session", "Current Tabs", "Last Session", "Last Tabs"]) {
       await rm(path.join(profile, "Default", name), { force: true }).catch(() => {});
     }
     // Use the same real upstream as the gateway, without sending proxy credentials to argv.
     const networkArgs = networkProxy ? browserNetworkArgs(networkProxy, { protectedWeb: kind === 'web' }) : ['--no-proxy-server'];
-    let client, child, spawnError;
+    const childEnv = sanitizeChildEnv(process.env);
+    let client = null, child, spawnError;
     // 受管浏览器由偏好决定；provider 可返回路径或 { id, path }。
     const chosen = kind === "web" ? await this.managedBrowser() : null;
     // 受管实例默认是干净配置：只补一份书签，登录态/扩展/Cookie 一律不复制。
-    if (chosen) { try { await seedManagedProfile({ browserId: chosen.id, profileDir: profile }); } catch { /* 书签是附加项，失败不影响接入 */ } }    // headless 走 pipe（实测稳定）；Windows 上 headful 必须走 port，因为 Chrome 自我重启时管道会断。
+    if (chosen) { try { await seedManagedProfile({ browserId: chosen.id, profileDir: profile }); } catch { /* 书签是附加项，失败不影响接入 */ } }
+    if (kind !== "web" && !allowDesktopDebug) {
+      if (process.platform === "darwin") throw new Error("当前 macOS Claude 未提供可验证的独立调试接入，请使用受控浏览器；未修改个人客户端资料。");
+      const executable = await findDesktop();
+      const args = buildManagedLaunchArgs({
+        kind,
+        profile,
+        networkArgs,
+        policy: this.policy,
+        headless: this.headless,
+        allowDesktopDebug: false,
+      });
+      child = this.spawnProcess(executable, args, { env: childEnv, windowsHide: this.headless, stdio: "ignore" });
+      child.on("error", (error) => { spawnError = error; });
+      child.unref();
+      if (child.pid) { try { await writeFile(pidFile, String(child.pid), { mode: 0o600 }); } catch { /* 记不下来也不阻断接入 */ } }
+      const instance = { kind, child, client: null, safeMode: true, origin, networkKey: networkProxy?.url.href || null, sessions: new Map(), tasks: new Set(), errors: [] };
+      child.once("exit", () => { if (this.clients.get(kind) === instance) this.clients.delete(kind); void rm(pidFile, { force: true }).catch(() => {}); });
+      this.clients.set(kind, instance);
+      return instance;
+    }
+    // headless 走 pipe（实测稳定）；Windows 上 headful 必须走 port，因为 Chrome 自我重启时管道会断。
     // headful 的 Chrome 可能重执行/脱离管道；macOS 的 headful 必须走固定调试端口，只有 headless 用 pipe 才稳定。
     const usePortChannel = kind !== "web" || !this.headless;
     if (!usePortChannel) {
-      child = spawn(chosen.path, [`--user-data-dir=${profile}`, "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check", ...networkArgs, ...(this.headless ? ["--headless=new", "--disable-gpu"] : []), startPage], { windowsHide: this.headless, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+      const args = buildManagedLaunchArgs({
+        kind,
+        profile,
+        networkArgs,
+        policy: this.policy,
+        headless: this.headless,
+        usePortChannel: false,
+        incognito: options.incognito === true,
+        windowSize: options.windowSize ?? null,
+        startPage,
+      });
+      child = this.spawnProcess(chosen.path, args, { env: childEnv, windowsHide: this.headless, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
       child.on("error", (error) => { spawnError = error; });
       client = new DebugConnection((text) => child.stdio[3].write(text + "\0"), () => child.stdio[3].end());
       let buffer = "";
@@ -174,7 +364,20 @@ export class EnvironmentRuntime {
       const executable = kind === "web" ? chosen.path : await findDesktop();
       // 受管实例是全新 profile：不带 --no-first-run 会打开首次运行页（Windows 上那个页面会自动下载 Chrome 安装包，
       // 表现就是每点一次接入多一个 chrome (N).exe）。桌面上启动 Claude 时这些开关无害。
-      child = spawn(executable, [`--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check", ...networkArgs, ...(this.headless ? ["--headless=new", "--disable-gpu"] : []), startPage], { windowsHide: this.headless, stdio: "ignore" });
+      const args = buildManagedLaunchArgs({
+        kind,
+        profile,
+        networkArgs,
+        policy: this.policy,
+        headless: this.headless,
+        usePortChannel: true,
+        debugPort: port,
+        allowDesktopDebug,
+        incognito: options.incognito === true,
+        windowSize: options.windowSize ?? null,
+        startPage,
+      });
+      child = this.spawnProcess(executable, args, { env: childEnv, windowsHide: this.headless, stdio: "ignore" });
       child.on("error", (error) => { spawnError = error; });
       child.unref();
       let endpoint;
@@ -189,12 +392,15 @@ export class EnvironmentRuntime {
       client = new DebugConnection((text) => socket.send(text), () => socket.close());
       socket.addEventListener("message", (event) => client.receive(event.data));
       socket.addEventListener("close", () => { if (this.clients.get(kind)?.client === client) this.clients.delete(kind); });
+      if (kind === "web" && !options.incognito) {
+        await writeFile(debugMetaFile, JSON.stringify({ port, networkKey: expectedNetworkKey }), { mode: 0o600 }).catch(() => {});
+      }
     }
     child.on("error", () => { client?.disconnect(); });
     // 记下 pid：下次接入前要先把旧实例清掉（否则会被委托接管并刷出垃圾标签页）。
     if (child.pid) { try { await writeFile(pidFile, String(child.pid), { mode: 0o600 }); } catch { /* 记不下来也不阻断接入 */ } }
     const instance = { kind, child, client, origin, networkKey: networkProxy?.url.href || null, sessions: new Map(), tasks: new Set(), errors: [] };
-    child.once("exit", () => { if (this.clients.get(kind) === instance) this.clients.delete(kind); client.disconnect(); void rm(pidFile, { force: true }).catch(() => {}); });
+    child.once("exit", () => { if (this.clients.get(kind) === instance) this.clients.delete(kind); client.disconnect(); void rm(pidFile, { force: true }).catch(() => {}); void rm(debugMetaFile, { force: true }).catch(() => {}); });
     client.listeners.add((event) => {
       if (event.method === "Target.detachedFromTarget") instance.sessions.delete(event.params.sessionId);
       if (event.method !== "Target.attachedToTarget") return;
@@ -274,8 +480,8 @@ export class EnvironmentRuntime {
         if (!["web", "desktop"].includes(kind)) throw new Error("不支持的执行环境");
         let existing = this.clients.get(kind);
         // 上一次启动失败/浏览器已退出时，clients 里可能留下死实例；不清理会让后续每次重试都报“环境连接已关闭”。
-        if (existing && (existing.client.closed || existing.child.exitCode !== null)) {
-          try { existing.client.disconnect(); } catch { /* 已断开 */ }
+        if (existing && ((existing.client && existing.client.closed) || existing.child.exitCode !== null)) {
+          try { existing.client?.disconnect(); } catch { /* 已断开 */ }
           await stopManagedProcess(existing.child).catch(() => {});
           this.clients.delete(kind);
           existing = undefined;
@@ -283,11 +489,14 @@ export class EnvironmentRuntime {
         const proxy = this.proxyFor();
         if (existing && existing.networkKey !== (proxy?.url.href || null)) {
           await stopManagedProcess(existing.child);
-          existing.client.disconnect();
+          existing.client?.disconnect();
           this.clients.delete(kind);
           existing = undefined;
         }
         const instance = existing ?? await this.launch(kind, origin);
+        if (instance.safeMode || !instance.client) {
+          return { target: kind, state: "unverified", safeMode: true, detail: "桌面端已按安全模式启动（独立配置目录 + 代理 + 环境变量清洗，未开启调试端口）。", pages: 0 };
+        }
         const observations = [];
         await Promise.all([...instance.tasks]);
         for (const [sessionId, registration] of instance.sessions) {
@@ -307,6 +516,10 @@ export class EnvironmentRuntime {
     if (persist) await writeFile(path.join(this.stateDir, "environment-policy.json"), "{}", { mode: 0o600 });
     const results = [];
     for (const instance of this.clients.values()) {
+      if (!instance.client) {
+        results.push({ target: instance.kind, state: "restored", detail: "安全模式桌面端未注入调试脚本。", pages: 0 });
+        continue;
+      }
       try {
         await Promise.all([...instance.tasks]);
         let verified = true;
@@ -357,9 +570,415 @@ export class EnvironmentRuntime {
     }
     return { state: "unverified", detail: "受控浏览器中未找到可执行接收端验证的本机页面，请保留启动器打开的检测页。" };
   }
+
+  /**
+   * Read-only Claude account self-check executed strictly inside the managed
+   * browser's same-origin https://claude.ai context.
+   *
+   * Security & proxy invariants:
+   * - Refuses to run unless an active proxy is configured AND the managed
+   *   browser is bound to that exact proxy (never falls back to direct).
+   * - Only runs when explicitly invoked by the user; never called by routine
+   *   health checks.
+   * - Never extracts, returns, or persists sessionKey / Cookie values.
+   * - When `autoLaunch` / `autoOpenTab` are enabled, reuses the active profile's
+   *   normal (non-headless) managed browser so UA/GPU/TLS fingerprints remain
+   *   identical to regular browsing, and cleans up temporary tabs/instances
+   *   automatically unless user login or Cloudflare verification is required.
+   */
+  async inspectClaudeAccount(options = {}) {
+    const activeProxy = this.proxyFor(options.networkProxy);
+    const hasActiveProxy = Boolean(activeProxy?.url?.href);
+    const tunReady = options.tunReady === true;
+    if (!hasActiveProxy && !tunReady) {
+      throw new Error("账号自检仅允许通过已就绪的虚拟网卡（TUN）或已配置的代理节点执行，当前未检测到可用通道，已拒绝直连请求。");
+    }
+    const expectedNetworkKey = hasActiveProxy ? activeProxy.url.href : null;
+    const resolvedProxyAddress = hasActiveProxy ? proxyAddress(activeProxy.url) : null;
+
+    const autoLaunch = options.autoLaunch === true;
+    const autoOpenTab = options.autoOpenTab === true;
+    const navigationTimeoutMs = Number.isFinite(options.navigationTimeoutMs) && options.navigationTimeoutMs > 0
+      ? options.navigationTimeoutMs
+      : 15000;
+    const pollIntervalMs = Number.isFinite(options.pollIntervalMs) && options.pollIntervalMs > 0
+      ? options.pollIntervalMs
+      : 250;
+
+    let instance = this.clients.get("web");
+    const isInstanceAlive = (inst) => Boolean(
+      inst && inst.client && !inst.client.closed && (inst.reused === true || (inst.child?.exitCode === null && inst.child?.signalCode == null)),
+    );
+
+    let autoLaunched = false;
+    let tempTargetId = null;
+    let keepOpenForUser = false;
+
+    if (isInstanceAlive(instance)) {
+      if (hasActiveProxy) {
+        if (!instance.networkKey) {
+          throw new Error("当前受管浏览器处于无代理直连模式，账号自检已拒绝执行。请配置代理并重新接入受管浏览器。");
+        }
+        if (instance.networkKey !== expectedNetworkKey) {
+          throw new Error("受管浏览器当前绑定的代理节点与系统已选代理不一致，请重新接入受管浏览器后再执行账号自检。");
+        }
+      } else if (instance.networkKey) {
+        throw new Error("受管浏览器当前绑定了独立代理节点，与当前虚拟网卡（TUN）路由不一致，请重新接入受管浏览器后再执行账号自检。");
+      }
+    } else if (autoLaunch) {
+      await this.load();
+      instance = await this.launch("web", options.origin || "http://127.0.0.1:3000", {
+        profileDir: options.profileDir,
+        networkProxy: activeProxy,
+        windowSize: options.windowSize ?? null,
+        startPage: "https://claude.ai/",
+      });
+      autoLaunched = !instance?.reused;
+      if (instance?.reused) keepOpenForUser = true;
+      const networkMismatch = hasActiveProxy
+        ? (!instance?.networkKey || instance.networkKey !== expectedNetworkKey)
+        : Boolean(instance?.networkKey);
+      if (networkMismatch) {
+        keepOpenForUser = false;
+        throw new Error("自动启动的受管浏览器未绑定到当前保护通道，账号自检已中止。");
+      }
+    } else {
+      throw new Error("受管浏览器未连接。请先通过 EnvGuardCC 启动受管浏览器并登录 https://claude.ai 后再执行账号自检。");
+    }
+
+    const findClaudeSession = async (preferredTargetId = null) => {
+      await Promise.all([...instance.tasks]);
+      const orderedSessions = [...instance.sessions.entries()].sort(([, a], [, b]) => {
+        if (preferredTargetId) {
+          const aMatch = a?.targetId === preferredTargetId ? 0 : 1;
+          const bMatch = b?.targetId === preferredTargetId ? 0 : 1;
+          if (aMatch !== bMatch) return aMatch - bMatch;
+        }
+        const aPage = a?.type === "page" ? 0 : 1;
+        const bPage = b?.type === "page" ? 0 : 1;
+        return aPage - bPage;
+      });
+      for (const [sessionId, meta] of orderedSessions) {
+        if (preferredTargetId && meta?.targetId !== preferredTargetId) continue;
+        try {
+          const probe = await instance.client.send("Runtime.evaluate", {
+            expression: "location.origin === 'https://claude.ai'",
+            returnByValue: true,
+          }, sessionId);
+          if (probe?.result?.value === true) {
+            return sessionId;
+          }
+        } catch { /* Ignore closed or cross-origin targets. */ }
+      }
+      return null;
+    };
+
+    const waitForClaudeSession = async (preferredTargetId = null) => {
+      const deadline = Date.now() + navigationTimeoutMs;
+      while (Date.now() <= deadline) {
+        if (!isInstanceAlive(instance)) return null;
+        const found = await findClaudeSession(preferredTargetId);
+        if (found) return found;
+        if (Date.now() >= deadline) break;
+        await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      }
+      return null;
+    };
+
+    try {
+    let claudeSessionId = await findClaudeSession();
+    if (!claudeSessionId && autoLaunched) {
+      claudeSessionId = await waitForClaudeSession(null);
+    }
+    if (!claudeSessionId && autoOpenTab && isInstanceAlive(instance)) {
+      const created = await instance.client.send("Target.createTarget", { url: "https://claude.ai/" });
+      tempTargetId = created?.targetId || null;
+      claudeSessionId = await waitForClaudeSession(tempTargetId);
+    }
+    if (!claudeSessionId) {
+      if (autoLaunched || tempTargetId) {
+        keepOpenForUser = true;
+        throw new Error("已自动打开受管浏览器访问 https://claude.ai，但页面在超时内未就绪；请检查代理连通性或在打开的窗口完成加载后重试。");
+      }
+      throw new Error("受管浏览器中未检测到已打开的 https://claude.ai 页面，请先在受管浏览器中打开并登录 Claude 后重试。");
+    }
+
+    const expression = `(async () => {
+      if (location.origin !== 'https://claude.ai') return { ok: false, reason: 'wrong_origin' };
+      const isCloudflareChallenge = () => {
+        const title = (document.title || '').toLowerCase();
+        if (title.includes('just a moment') || title.includes('attention required')) return true;
+        return Boolean(document.querySelector('#challenge-running, #challenge-form, iframe[src*="challenges.cloudflare.com"]'));
+      };
+      if (isCloudflareChallenge()) {
+        return { ok: false, reason: 'cloudflare_challenge', status: 403 };
+      }
+      const getJson = async (url) => {
+        try {
+          const res = await fetch(url, { method: 'GET', credentials: 'include', cache: 'no-store' });
+          let data = null;
+          try { data = await res.json(); } catch { data = null; }
+          return { ok: res.ok, status: res.status, data };
+        } catch (err) {
+          return { ok: false, status: 0, error: err && err.message ? err.message : String(err), data: null };
+        }
+      };
+
+      const orgRes = await getJson('/api/organizations');
+      if (!orgRes.ok || !Array.isArray(orgRes.data)) {
+        if (orgRes.status === 403 && !orgRes.data && isCloudflareChallenge()) {
+          return { ok: false, reason: 'cloudflare_challenge', status: 403 };
+        }
+        return {
+          ok: false,
+          reason: orgRes.status === 401 ? 'unauthenticated' : orgRes.status === 403 ? 'forbidden' : 'organizations_failed',
+          status: orgRes.status,
+          error: orgRes.error || null,
+        };
+      }
+      const orgs = orgRes.data;
+      if (orgs.length === 0) {
+        return { ok: false, reason: 'no_organizations', status: orgRes.status };
+      }
+      const primaryOrg = orgs.find((o) => Array.isArray(o && o.capabilities) && o.capabilities.includes('chat')) || orgs[0];
+      const orgUuid = typeof primaryOrg?.uuid === 'string' ? primaryOrg.uuid : '';
+
+      const [accountRes, bootstrapRes, appStartRes, kycRes, subRes] = await Promise.all([
+        getJson('/api/account'),
+        getJson('/api/bootstrap'),
+        orgUuid ? getJson('/edge-api/bootstrap/' + encodeURIComponent(orgUuid) + '/app_start') : Promise.resolve(null),
+        orgUuid ? getJson('/api/organizations/' + encodeURIComponent(orgUuid) + '/kyc_status') : Promise.resolve(null),
+        orgUuid ? getJson('/api/organizations/' + encodeURIComponent(orgUuid) + '/subscription_details') : Promise.resolve(null),
+      ]);
+
+      return {
+        ok: true,
+        status: orgRes.status,
+        primaryOrg: {
+          uuid: primaryOrg?.uuid ?? null,
+          name: primaryOrg?.name ?? null,
+          created_at: primaryOrg?.created_at ?? null,
+          capabilities: Array.isArray(primaryOrg?.capabilities) ? primaryOrg.capabilities : [],
+          billing_type: primaryOrg?.billing_type ?? null,
+          rate_limit_tier: primaryOrg?.rate_limit_tier ?? null,
+          active_flags: Array.isArray(primaryOrg?.active_flags) ? primaryOrg.active_flags : [],
+        },
+        organizationCount: orgs.length,
+        accountEmail:
+          accountRes?.data?.email_address ??
+          bootstrapRes?.data?.account?.email_address ??
+          bootstrapRes?.data?.email_address ??
+          null,
+        appStart: appStartRes ? {
+          ok: appStartRes.ok,
+          status: appStartRes.status,
+          hold_notice: appStartRes.data && Object.prototype.hasOwnProperty.call(appStartRes.data, 'hold_notice')
+            ? appStartRes.data.hold_notice
+            : undefined,
+          access_block: appStartRes.data?.access_block ?? null,
+        } : null,
+        kyc: kycRes ? {
+          ok: kycRes.ok,
+          status: kycRes.status,
+          kyc_status: kycRes.data?.status ?? null,
+          created_at: kycRes.data?.created_at ?? null,
+          vendor_inquiry_url: kycRes.data?.vendor_inquiry_url ?? kycRes.data?.verification_url ?? null,
+        } : null,
+        subscription: subRes ? {
+          ok: subRes.ok,
+          status: subRes.status,
+          sub_status: subRes.data?.status ?? null,
+          billing_interval: subRes.data?.billing_interval ?? null,
+          subscription_details_url: subRes.data?.subscription_details_url ?? null,
+          payment_paused_until: subRes.data?.payment_paused_until ?? null,
+          plan_ending_at: subRes.data?.plan_ending_at ?? null,
+        } : null,
+      };
+    })()`;
+
+    const evalRes = await instance.client.send("Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    }, claudeSessionId);
+    if (evalRes?.exceptionDetails) {
+      throw new Error("在受管浏览器中执行账号自检失败，请确认 Claude 页面正常加载后重试。");
+    }
+    const raw = evalRes?.result?.value;
+    if (!raw || typeof raw !== "object") {
+      throw new Error("未收到 Claude 账号自检返回结果，请刷新受管浏览器中的 Claude 页面后重试。");
+    }
+    if (!raw.ok) {
+      if (raw.reason === "cloudflare_challenge") {
+        keepOpenForUser = true;
+        throw new Error("受管浏览器中的 claude.ai 正在等待 Cloudflare 人机验证，请在已打开的浏览器窗口完成验证后再点一次账号自检。");
+      }
+      if (raw.reason === "unauthenticated") {
+        keepOpenForUser = true;
+        throw new Error(
+          autoLaunched || tempTargetId
+            ? "已自动打开 claude.ai，但当前配置尚未登录或登录已过期；请在受管浏览器窗口登录一次后再点账号自检（登录态会自动保存，以后一键即测）。"
+            : "受管浏览器中的 Claude 尚未登录或登录已过期，请先登录 https://claude.ai 后再执行账号自检。",
+        );
+      }
+      if (raw.reason === "forbidden") {
+        return {
+          checkedAt: new Date().toISOString(),
+          proxyAddress: resolvedProxyAddress,
+          alive: false,
+          httpStatus: 403,
+          email: null,
+          organizationUuid: null,
+          organizationName: null,
+          organizationCount: 0,
+          createdAt: null,
+          accountAgeDays: null,
+          capabilities: [],
+          hasChatCapability: false,
+          plan: "Unknown",
+          billingType: null,
+          rateLimitTier: null,
+          activeFlags: ["http_403"],
+          subscriptionStatus: null,
+          billingInterval: null,
+          subscriptionChannel: null,
+          holdNotice: "http_403_forbidden",
+          holdNoticeChecked: true,
+          accessBlock: "http_403",
+          kycStatus: "unavailable",
+          kycCreatedAt: null,
+          kycVerificationUrl: null,
+        };
+      }
+      throw new Error(`Claude 账号接口请求失败${raw.status ? ` (HTTP ${raw.status})` : ""}${raw.error ? `：${raw.error}` : ""}。请确认当前代理节点可正常访问 claude.ai。`);
+    }
+
+    const org = raw.primaryOrg || {};
+    const capabilities = Array.isArray(org.capabilities) ? org.capabilities.filter((c) => typeof c === "string") : [];
+    const hasChatCapability = capabilities.includes("chat");
+    const rateLimitTier = typeof org.rate_limit_tier === "string" ? org.rate_limit_tier : null;
+    const billingType = typeof org.billing_type === "string" ? org.billing_type : null;
+
+    let plan = "Free";
+    const tierLower = (rateLimitTier || "").toLowerCase();
+    if (capabilities.includes("claude_max") || tierLower.includes("max_20x") || tierLower.includes("max_5x") || tierLower.includes("claude_max")) {
+      plan = tierLower.includes("20x") ? "Max 20x" : tierLower.includes("5x") ? "Max 5x" : "Max";
+    } else if (capabilities.includes("claude_pro") || tierLower.includes("pro")) {
+      plan = "Pro";
+    } else if (capabilities.includes("claude_team") || tierLower.includes("team")) {
+      plan = "Team";
+    } else if (capabilities.includes("claude_enterprise") || tierLower.includes("enterprise")) {
+      plan = "Enterprise";
+    }
+
+    const createdAt = typeof org.created_at === "string" ? org.created_at : null;
+    const createdMs = createdAt ? Date.parse(createdAt) : NaN;
+    const accountAgeDays = Number.isFinite(createdMs)
+      ? Math.max(0, Math.floor((Date.now() - createdMs) / 86400000))
+      : null;
+
+    const subUrl = typeof raw.subscription?.subscription_details_url === "string"
+      ? raw.subscription.subscription_details_url
+      : "";
+    let subscriptionChannel = null;
+    if (/play\.google\.com/i.test(subUrl) || /google/i.test(billingType || "")) {
+      subscriptionChannel = "google_play";
+    } else if (/apple\.com/i.test(subUrl) || /apple/i.test(billingType || "")) {
+      subscriptionChannel = "apple";
+    } else if (/stripe/i.test(subUrl) || /stripe/i.test(billingType || "")) {
+      subscriptionChannel = "stripe";
+    } else if (billingType && billingType !== "none") {
+      subscriptionChannel = billingType;
+    }
+
+    const rawHold = raw.appStart?.hold_notice;
+    const holdNoticeChecked = Boolean(raw.appStart?.ok && rawHold !== undefined);
+    const holdNotice = rawHold == null
+      ? null
+      : typeof rawHold === "string"
+        ? rawHold
+        : JSON.stringify(rawHold).slice(0, 240);
+
+    const rawAccessBlock = raw.appStart?.access_block;
+    const accessBlock = rawAccessBlock == null
+      ? null
+      : typeof rawAccessBlock === "string"
+        ? rawAccessBlock
+        : JSON.stringify(rawAccessBlock).slice(0, 240);
+
+    const rawKycStatus = typeof raw.kyc?.kyc_status === "string" ? raw.kyc.kyc_status.trim() : "";
+    const kycStatus = rawKycStatus || (raw.kyc?.ok ? "not_required" : "unavailable");
+
+    const rawKycUrl = typeof raw.kyc?.vendor_inquiry_url === "string" ? raw.kyc.vendor_inquiry_url.trim() : "";
+    let kycVerificationUrl = null;
+    if (rawKycUrl) {
+      try {
+        const parsed = new URL(rawKycUrl);
+        if (
+          parsed.protocol === "https:" &&
+          !parsed.username &&
+          !parsed.password &&
+          (parsed.hostname === "withpersona.com" || parsed.hostname.endsWith(".withpersona.com"))
+        ) {
+          kycVerificationUrl = parsed.href;
+        }
+      } catch { /* Ignore malformed URLs. */ }
+    }
+
+    const activeFlags = Array.isArray(org.active_flags)
+      ? org.active_flags.map((f) => (typeof f === "string" ? f : typeof f?.type === "string" ? f.type : null)).filter(Boolean)
+      : [];
+
+    return {
+      checkedAt: new Date().toISOString(),
+      proxyAddress: resolvedProxyAddress,
+      alive: hasChatCapability && !holdNotice && !accessBlock,
+      httpStatus: raw.status ?? 200,
+      email: typeof raw.accountEmail === "string" ? raw.accountEmail : null,
+      organizationUuid: typeof org.uuid === "string" ? org.uuid : null,
+      organizationName: typeof org.name === "string" ? org.name : null,
+      organizationCount: Number(raw.organizationCount) || 1,
+      createdAt,
+      accountAgeDays,
+      capabilities,
+      hasChatCapability,
+      plan,
+      billingType,
+      rateLimitTier,
+      activeFlags,
+      subscriptionStatus: typeof raw.subscription?.sub_status === "string" ? raw.subscription.sub_status : null,
+      billingInterval: typeof raw.subscription?.billing_interval === "string" ? raw.subscription.billing_interval : null,
+      subscriptionChannel,
+      holdNotice,
+      holdNoticeChecked,
+      accessBlock,
+      kycStatus,
+      kycCreatedAt: typeof raw.kyc?.created_at === "string" ? raw.kyc.created_at : null,
+      kycVerificationUrl,
+    };
+    } finally {
+      if (!keepOpenForUser) {
+        if (autoLaunched && instance) {
+          try {
+            await instance.client?.send("Browser.close").catch(() => {});
+            await stopManagedProcess(instance.child).catch(() => {});
+            instance.client?.disconnect();
+            if (this.clients.get("web") === instance) this.clients.delete("web");
+            await rm(path.join(this.stateDir, "managed-web.pid"), { force: true }).catch(() => {});
+          } catch { /* Best-effort cleanup of temporary auto-launched browser. */ }
+        } else if (tempTargetId && instance?.client && !instance.client.closed) {
+          await instance.client.send("Target.closeTarget", { targetId: tempTargetId }).catch(() => {});
+        }
+      }
+    }
+  }
   async inspectCurrent() {
     const results = [];
     for (const instance of this.clients.values()) {
+      if (!instance.client) {
+        results.push({ target: instance.kind, state: "unverified", safeMode: true, detail: "桌面端正以安全模式运行（未开启调试端口）。", pages: 0 });
+        continue;
+      }
       const observations = [];
       let failure = false;
       await Promise.all([...instance.tasks]);
@@ -380,9 +999,9 @@ export class EnvironmentRuntime {
     const restored = await this.restore({ persist: false });
     for (const [kind, { client, child }] of [...this.clients]) {
       try {
-        await client.send("Browser.close").catch(() => {});
+        await client?.send("Browser.close").catch(() => {});
         await stopManagedProcess(child);
-        client.disconnect(); this.clients.delete(kind);
+        client?.disconnect(); this.clients.delete(kind);
         await rm(path.join(this.stateDir, `managed-${kind}.pid`), { force: true }).catch(() => {});
         const result = restored.results.find(item => item.target === kind);
         if (result) Object.assign(result, { state: "restored", detail: "受控客户端已关闭，临时接口和代理配置已释放。" });

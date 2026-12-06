@@ -454,14 +454,32 @@ test('恢复过程中再次上线，旧响应不能吞掉新网络的恢复请�
   await hook.refresh(); assert.equal(attempts, 2, '成功覆盖最新网络后不重复适配');
 });
 
+test('虚拟网卡尚未就绪时不反复请求 resume 报错，就绪后立即自动恢复', async t => {
+  let attempts = 0;
+  let tunState = 'missing';
+  const active = { enabled: true, desiredEnabled: true, phase: 'active', testState: 'passed', tun: { state: 'ready' } };
+  const hook = protectionHook(t, async action => {
+    if (action === 'resume') { attempts++; return active; }
+    return { enabled: false, desiredEnabled: true, phase: 'idle', tun: { state: tunState } };
+  });
+  await hook.refresh();
+  assert.equal(attempts, 0, 'TUN 未就绪时不应触发 resume');
+  assert.equal(hook.state().error, '', 'TUN 未就绪时不应叠加重复报错');
+  tunState = 'ready';
+  await hook.refresh();
+  assert.equal(attempts, 1, 'TUN 就绪后下一次轮询应立即恢复');
+  assert.equal(hook.state().report.enabled, true);
+});
 
-test('本地出口配置位于设置，工作台移除独立网络标签', () => {
+
+test('设置弹窗移除网络出口手动配置卡片，仅保留出口监测与相关策略', () => {
   assert.doesNotMatch(workspace('active'), /id="tab-network"|id="external-proxy-address"/);
   const { WorkspaceSettingsDialog } = require(path.join(root, 'src/components/detector/WorkspaceSettingsDialog.tsx'));
   const html = renderToStaticMarkup(React.createElement(WorkspaceSettingsDialog, { locale: 'zh', connected: true, busy: false }));
-  assert.match(html, /网络出口/);
-  assert.match(html, /扫描本机端口/);
-  assert.match(html, /id="external-proxy-address"/);
+  assert.doesNotMatch(html, /<h3>网络出口<\/h3>/);
+  assert.doesNotMatch(html, /扫描本机端口/);
+  assert.doesNotMatch(html, /id="external-proxy-address"/);
+  assert.match(html, /出口监测/);
   assert.match(html, /检测出口/);
   assert.doesNotMatch(html, /启用 TUN|自建节点推荐/);
 });
@@ -472,10 +490,10 @@ test('概览显示当前出口端口，系统路由时不显示端口', () => {
   assert.doesNotMatch(workspace('active', { proxyAddress: null }), /出口端口/);
 });
 
-test('设置在出口表单旁显示连接状态，而非只禁用控件', () => {
+test('设置在本机服务断开时显示连接错误状态，连接正常时不冗余展示状态条', () => {
   const { WorkspaceSettingsDialog } = require(path.join(root, 'src/components/detector/WorkspaceSettingsDialog.tsx'));
   const settings = connected => renderToStaticMarkup(React.createElement(WorkspaceSettingsDialog, { locale: 'zh', connected, busy: false }));
-  assert.match(settings(true), /class="workspace-proxy-status"[^>]*role="status"[^>]*>[\s\S]*?正在读取出口状态/);
+  assert.doesNotMatch(settings(true), /class="workspace-proxy-status"/);
   assert.match(settings(false), /class="workspace-proxy-status"[^>]*data-tone="error"[^>]*>[\s\S]*?本机服务未连接/);
 });
 
@@ -583,5 +601,21 @@ test('概览卡片挂载 Claude 受管启动按钮，未开启保护时禁用、
   const activeBtn = activeHtml.match(/<button[^>]*aria-describedby="claude-launch-status"[^>]*>[^<]*<\/button>/)?.[0];
   assert.ok(activeBtn, 'active 状态应渲染 Claude 启动按钮');
   assert.doesNotMatch(activeBtn, /\bdisabled\b/);
+});
+
+test('设置弹窗采用左侧纵向标签页，防护与自动化排在最上面并默认选中', () => {
+  const { WorkspaceSettingsDialog } = require(path.join(root, 'src/components/detector/WorkspaceSettingsDialog.tsx'));
+  const html = renderToStaticMarkup(React.createElement(WorkspaceSettingsDialog, {
+    locale: 'zh', connected: true, busy: false, dismissedNoticeCount: 0,
+  }));
+  assert.match(html, /class="repair-dialog workspace-settings workspace-settings--tabbed"/);
+  assert.match(html, /class="workspace-settings__layout"[\s\S]*?class="workspace-settings__nav"[\s\S]*?aria-orientation="vertical"/);
+  const guardIdx = html.indexOf('id="settings-tab-guard"');
+  const networkIdx = html.indexOf('id="settings-tab-network"');
+  const appIdx = html.indexOf('id="settings-tab-app"');
+  assert.ok(guardIdx > 0 && networkIdx > guardIdx && appIdx > networkIdx, '标签顺序应为 防护与自动化 -> 网络与代理 -> 桌面与关于');
+  assert.match(html, /id="settings-tab-guard"[^>]*aria-selected="true"/);
+  assert.match(html, /id="settings-tab-network"[^>]*aria-selected="false"/);
+  assert.match(html, /id="settings-tab-app"[^>]*aria-selected="false"/);
 });
 

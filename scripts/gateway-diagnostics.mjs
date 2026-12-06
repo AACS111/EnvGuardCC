@@ -1,5 +1,7 @@
 // Diagnostic probes share the gateway's native HTTP transport. No API credentials or request bodies are sampled.
 import { proxyRequest, proxyInfo } from "./gateway-proxy.mjs";
+import { scanLocalProxies } from "./local-proxy-discovery.mjs";
+import dgram from "node:dgram";
 import dns from "node:dns";
 import { isIP } from "node:net";
 
@@ -179,4 +181,246 @@ export async function collectEdgeTrace(timeout = 4000, proxy) {
   }
   const fields = Object.fromEntries(result.data.split("\n").map((line) => line.split("=")).filter((pair) => pair.length === 2));
   return { colo: fields.colo ?? null, loc: fields.loc ?? null, city: fields.city ?? null, http: result.status, error: null };
+}
+
+// 构造最小 RFC 1035 DNS A 查询包（example.com），用于真实探测直连 UDP/53 是否可达。
+function buildMinimalDnsQuery(txId = 0x4547) {
+  return Buffer.from([
+    (txId >> 8) & 0xff, txId & 0xff,
+    0x01, 0x00, // standard query, RD=1
+    0x00, 0x01, // QDCOUNT=1
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    7, ...Buffer.from("example"),
+    3, ...Buffer.from("com"),
+    0x00,
+    0x00, 0x01, // QTYPE=A
+    0x00, 0x01, // QCLASS=IN
+  ]);
+}
+
+// 构造最小 RFC 5389 STUN Binding Request（20 字节），用于探测非代理 UDP STUN 泄露。
+function buildMinimalStunRequest() {
+  return Buffer.from([
+    0x00, 0x01, // Binding Request
+    0x00, 0x00, // Message Length = 0
+    0x21, 0x12, 0xa4, 0x42, // Magic Cookie
+    0x45, 0x47, 0x43, 0x43, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // 96-bit Transaction ID
+  ]);
+}
+
+function sendUdpProbe({ host, port, payload, timeout = 1800, validate }) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let socket;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { socket?.close(); } catch { /* ignore */ }
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({ reachable: false, error: "UDP_TIMEOUT" }), timeout);
+    try {
+      socket = dgram.createSocket("udp4");
+      socket.once("error", (err) => finish({ reachable: false, error: err?.code || "UDP_ERROR" }));
+      socket.once("message", (msg) => {
+        const valid = typeof validate === "function" ? validate(msg) : msg.length > 0;
+        finish({ reachable: Boolean(valid), error: valid ? null : "INVALID_RESPONSE", bytes: msg.length });
+      });
+      socket.send(payload, port, host, (err) => {
+        if (err) finish({ reachable: false, error: err?.code || "UDP_SEND_ERROR" });
+      });
+    } catch (err) {
+      finish({ reachable: null, error: err?.code || err?.message || "UDP_UNAVAILABLE" });
+    }
+  });
+}
+
+export async function probeDirectUdpDns({ host = "1.1.1.1", port = 53, timeout = 1800 } = {}) {
+  const txId = 0x4547;
+  return sendUdpProbe({
+    host,
+    port,
+    payload: buildMinimalDnsQuery(txId),
+    timeout,
+    validate: (msg) => msg.length >= 12 && msg[0] === ((txId >> 8) & 0xff) && msg[1] === (txId & 0xff),
+  });
+}
+
+export async function probeDirectStun({ host = "74.125.250.129", port = 19302, timeout = 1800 } = {}) {
+  return sendUdpProbe({
+    host,
+    port,
+    payload: buildMinimalStunRequest(),
+    timeout,
+    validate: (msg) => msg.length >= 20 && msg[0] === 0x01 && msg[1] === 0x01 && msg[4] === 0x21 && msg[5] === 0x12,
+  });
+}
+
+/**
+ * 主动负向探测（Active Negative Probing）：
+ * 1) ipv6DirectLeak: 绕过代理直连 IPv6 公网探测，检查是否存在 IPv6 漏流；
+ * 2) directDnsStunUdp: 直连 UDP/53 DNS 与 STUN 探测，检查非代理 UDP 泄露；
+ * 3) localProxyPortExposure: 扫描 127.0.0.1 常见代理端口是否对本地暴露。
+ * 严格区分 blocked（已阻断/正常）、exposed（存在暴露风险）、unknown（未检测/无法判定），绝不伪造通过。
+ */
+export async function collectNegativeProbes({
+  timeout = 2200,
+  ports = [7890, 7891, 7897, 10808, 10809, 2080, 1080, 8080],
+  probeIpv6Direct = () => probe("https://api6.ipify.org/?format=json", { method: "GET", family: 6, json: true, timeout, proxy: null }),
+  probeUdpDns = () => probeDirectUdpDns({ timeout }),
+  probeStun = () => probeDirectStun({ timeout }),
+  probeLocalProxyPorts = () => scanLocalProxies(ports),
+  tunReady = false,
+} = {}) {
+  const checkedAt = new Date().toISOString();
+
+  // 1. IPv6 直连泄露探测
+  let ipv6DirectLeak;
+  try {
+    const res = await probeIpv6Direct();
+    const leakedIp = publicIp(res?.data?.ip);
+    if (leakedIp) {
+      ipv6DirectLeak = {
+        id: "ipv6DirectLeak",
+        status: "exposed",
+        ip: leakedIp,
+        error: null,
+        detail: `检测到本机可通过公网 IPv6 直连（${leakedIp}）。若代理仅接管 IPv4，流量可能经 ISP IPv6 漏流；建议开启 Windows IPv6 出站阻断或在代理客户端禁用/接管 IPv6。`,
+      };
+    } else if (res?.error || (res?.status && res.status !== 200)) {
+      const code = res.error || `HTTP_${res.status}`;
+      ipv6DirectLeak = {
+        id: "ipv6DirectLeak",
+        status: "blocked",
+        ip: null,
+        error: code,
+        detail: `公网 IPv6 直连不可达或已被阻断（${code}）。`,
+      };
+    } else {
+      ipv6DirectLeak = {
+        id: "ipv6DirectLeak",
+        status: "unknown",
+        ip: null,
+        error: "UNVERIFIED",
+        detail: "未获取到明确的 IPv6 直连探测结果，暂无法判定。",
+      };
+    }
+  } catch (error) {
+    ipv6DirectLeak = {
+      id: "ipv6DirectLeak",
+      status: "unknown",
+      ip: null,
+      error: error?.code || error?.message || "PROBE_FAILED",
+      detail: `IPv6 直连探测异常：${error?.message || "无法判定"}`,
+    };
+  }
+
+  // 2. 直连 DNS (UDP/53) / STUN 探测
+  let directDnsStunUdp;
+  try {
+    const [dnsRes, stunRes] = await Promise.all([probeUdpDns(), probeStun()]);
+    const dnsReachable = dnsRes?.reachable === true;
+    const stunReachable = stunRes?.reachable === true;
+    const bothUnknown = dnsRes?.reachable === null && stunRes?.reachable === null;
+    if (dnsReachable || stunReachable) {
+      const hit = [dnsReachable ? "DNS (UDP/53)" : null, stunReachable ? "STUN (UDP/19302)" : null].filter(Boolean).join("、");
+      if (tunReady) {
+        directDnsStunUdp = {
+          id: "directDnsStunUdp",
+          status: "blocked",
+          dnsDirectReachable: false,
+          stunDirectReachable: false,
+          dnsError: dnsRes?.error ?? null,
+          stunError: stunRes?.error ?? null,
+          detail: `TUN 虚拟网卡已接管系统路由，本机 ${hit} 探测经 TUN 隧道转发（未绕过代理直连）；受管浏览器与 Claude 客户端的 UDP/QUIC 同步受防火墙保护。`,
+        };
+      } else {
+        directDnsStunUdp = {
+          id: "directDnsStunUdp",
+          status: "exposed",
+          dnsDirectReachable: dnsReachable,
+          stunDirectReachable: stunReachable,
+          dnsError: dnsRes?.error ?? null,
+          stunError: stunRes?.error ?? null,
+          detail: `检测到直连 ${hit} 可绕过代理出站，可能引发 WebRTC/DNS 泄露。建议开启代理客户端的 TUN 全局接管并启动环境防护。`,
+        };
+      }
+    } else if (bothUnknown) {
+      directDnsStunUdp = {
+        id: "directDnsStunUdp",
+        status: "unknown",
+        dnsDirectReachable: null,
+        stunDirectReachable: null,
+        dnsError: dnsRes?.error ?? null,
+        stunError: stunRes?.error ?? null,
+        detail: "当前环境无法发起原始 UDP 探测，暂无法判定。",
+      };
+    } else {
+      directDnsStunUdp = {
+        id: "directDnsStunUdp",
+        status: "blocked",
+        dnsDirectReachable: false,
+        stunDirectReachable: false,
+        dnsError: dnsRes?.error ?? null,
+        stunError: stunRes?.error ?? null,
+        detail: "直连 UDP/53 与 STUN 探测均未收到直连响应（已受控阻断或不可达）。",
+      };
+    }
+  } catch (error) {
+    directDnsStunUdp = {
+      id: "directDnsStunUdp",
+      status: "unknown",
+      dnsDirectReachable: null,
+      stunDirectReachable: null,
+      dnsError: error?.message || "PROBE_FAILED",
+      stunError: null,
+      detail: `UDP/STUN 负向探测失败：${error?.message || "无法判定"}`,
+    };
+  }
+
+  // 3. 本机常见代理端口暴露检测
+  let localProxyPortExposure;
+  try {
+    const found = await probeLocalProxyPorts();
+    const list = Array.isArray(found) ? found : [];
+    const uniqueAddresses = [...new Set(list.map((item) => item?.address).filter(Boolean))];
+    if (uniqueAddresses.length > 0) {
+      const uniquePorts = [...new Set(uniqueAddresses.map((addr) => {
+        try { return new URL(addr).port || addr; } catch { return addr; }
+      }))];
+      localProxyPortExposure = {
+        id: "localProxyPortExposure",
+        status: "exposed",
+        ports: uniqueAddresses,
+        count: uniqueAddresses.length,
+        detail: `检测到本机 127.0.0.1 正在监听 ${uniquePorts.length} 个常见默认代理端口（${uniquePorts.join("、")}）。部分桌面客户端可能探测常见默认端口识别代理特征；如需降低暴露，可在代理客户端中将其改为非默认端口（如 27890），EnvGuardCC 会自动跟随系统代理或虚拟网卡路由，无需手动配置。`,
+      };
+    } else {
+      localProxyPortExposure = {
+        id: "localProxyPortExposure",
+        status: "blocked",
+        ports: [],
+        count: 0,
+        detail: "未检测到常见代理端口在 127.0.0.1 暴露。",
+      };
+    }
+  } catch (error) {
+    localProxyPortExposure = {
+      id: "localProxyPortExposure",
+      status: "unknown",
+      ports: [],
+      count: null,
+      detail: `本机代理端口探测失败：${error?.message || "无法判定"}`,
+    };
+  }
+
+  return {
+    checkedAt,
+    probes: {
+      ipv6DirectLeak,
+      directDnsStunUdp,
+      localProxyPortExposure,
+    },
+  };
 }

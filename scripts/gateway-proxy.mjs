@@ -79,8 +79,10 @@ function unwrapGatekeeperProxy(raw, stateDir) {
   return address ? (/^[a-z][a-z0-9+.-]*:\/\//i.test(address) ? address : `http://${address}`) : null;
 }
 
-export function selectedProxy({ env = process.env, providedSystemProxy, stateDir } = {}) {
+export function selectedProxy({ env = process.env, providedSystemProxy, stateDir, tunReady = false } = {}) {
   if (env.CHECKCC_PROXY) return resolveProxy(env, providedSystemProxy);
+  // 虚拟网卡（TUN）核验就绪时优先级高于系统代理与历史手动端口，直接走系统路由（TUN）。
+  if (tunReady) return null;
   const resolvedStateDir = stateDir ?? env.CHECKCC_STATE_DIR;
   const settings = readProxySettings(resolvedStateDir);
   if (settings.mode === 'custom') return { url: new URL(settings.address), source: 'custom' };
@@ -89,13 +91,13 @@ export function selectedProxy({ env = process.env, providedSystemProxy, stateDir
   return resolveProxy(env, unwrapped);
 }
 
-export function proxyStatus({ env = process.env, stateDir } = {}) {
+export function proxyStatus({ env = process.env, stateDir, tunReady = false } = {}) {
   let settings = { mode: 'auto' };
   try {
     const resolvedStateDir = stateDir ?? env.CHECKCC_STATE_DIR;
     settings = readProxySettings(resolvedStateDir);
-    const selected = selectedProxy({ env, stateDir: resolvedStateDir });
-    return { settings, state: selected ? 'configured' : 'system-route', source: selected?.source || 'system', address: selected ? proxyAddress(selected.url) : null, detail: settings.mode === 'custom' && !env.CHECKCC_PROXY ? '使用用户指定的本机代理。' : selected ? '跟随当前系统代理设置。' : '使用系统路由。' };
+    const selected = selectedProxy({ env, stateDir: resolvedStateDir, tunReady });
+    return { settings, state: selected ? 'configured' : 'system-route', source: selected?.source || (tunReady ? 'tun' : 'system'), address: selected ? proxyAddress(selected.url) : null, detail: selected?.source === 'custom' && !env.CHECKCC_PROXY ? '使用用户指定的本机代理。' : selected ? '跟随当前系统代理设置。' : tunReady ? '优先使用虚拟网卡（TUN）路由。' : '使用系统路由。' };
   } catch (error) { return { settings, state: 'unavailable', source: 'system', address: null, detail: error.message }; }
 }
 

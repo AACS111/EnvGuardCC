@@ -15,7 +15,9 @@ import {
   buildWindowsFirewallScript,
   createLocalGuard,
   createWindowsGuardWorkerClient,
+  formatPowerShellExecError,
   hasHostsBlock,
+  readLocalGuardSettings,
   stripHostsBlock,
 } from './local-guard.mjs';
 import { buildFirewallOnlyScript, createGuardWorkerServer } from './local-guard-worker.mjs';
@@ -931,4 +933,200 @@ test('Windows 启动时未成功写入系统规则（如取消 UAC）或仅门�
   assert.equal(workerApplyCalls, 1);
   assert.equal(gateBlocked, false);
   assert.equal(gateStopped, true);
+});
+
+test('本地门卫拦截受阻 Claude 域名时触发 onBlocked 回调（覆盖 CONNECT 与 HTTP），回调异常不崩代理', { timeout: 5000 }, async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-gatekeeper-onblocked-'));
+  const events = [];
+  const gatekeeper = createLocalGatekeeper({
+    stateDir: dir,
+    takeoverSystemProxy: false,
+    onBlocked: (info) => {
+      events.push(info);
+      if (events.length === 1) throw new Error('callback error should be caught');
+    },
+  });
+  const { port } = await gatekeeper.start(0);
+  t.after(async () => {
+    await gatekeeper.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 1. CONNECT to blocked claude.ai
+  const client = net.createConnection(port, '127.0.0.1');
+  await once(client, 'connect');
+  const replyPromise = once(client, 'data');
+  client.write('CONNECT claude.ai:443 HTTP/1.1\r\nHost: claude.ai:443\r\n\r\n');
+  const [chunk] = await replyPromise;
+  assert.match(String(chunk), /403 Forbidden/);
+  client.destroy();
+
+  // 2. HTTP request to blocked api.anthropic.com
+  const httpRes = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      method: 'GET',
+      path: 'http://api.anthropic.com/v1/messages',
+      headers: { Host: 'api.anthropic.com' },
+    }, (res) => {
+      res.resume();
+      res.once('end', () => resolve(res.statusCode));
+    });
+    req.once('error', reject);
+    req.end();
+  });
+  assert.equal(httpRes, 403);
+
+  assert.equal(events.length, 2);
+  assert.equal(events[0].host, 'claude.ai');
+  assert.equal(events[0].port, 443);
+  assert.equal(events[0].method, 'CONNECT');
+  assert.equal(events[0].proto, 'TCP');
+  assert.equal(events[1].host, 'api.anthropic.com');
+  assert.equal(events[1].port, 80);
+  assert.equal(events[1].method, 'GET');
+});
+
+test('Windows 防火墙脚本在 engage 与 QUIC release 时启用丢包日志，工作进程提供 /firewall-drops 只读接口', async (t) => {
+  const engageScript = buildWindowsFirewallScript({
+    action: 'engage',
+    programs: ['C:\\Program Files\\Claude\\Claude.exe'],
+    hostsPath: 'C:\\Windows\\System32\\drivers\\etc\\hosts',
+    hostsContent: applyHostsBlock(''),
+  });
+  assert.ok(engageScript.includes('Set-NetFirewallProfile -Profile Domain,Public,Private -LogBlocked True -ErrorAction SilentlyContinue'));
+
+  const quicOnly = buildFirewallOnlyScript({
+    action: 'release',
+    quicPrograms: ['C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'],
+  });
+  assert.ok(quicOnly.includes('Set-NetFirewallProfile -Profile Domain,Public,Private -LogBlocked True -ErrorAction SilentlyContinue'));
+
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-worker-drops-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const token = 'a'.repeat(64);
+  let capturedSince = -1;
+  const worker = createGuardWorkerServer({
+    token,
+    hostsPath: path.join(dir, 'hosts'),
+    readFirewallDrops: async ({ sinceMs }) => {
+      capturedSince = sinceMs;
+      return [{ id: 'fw-1', at: '2026-12-01T10:00:05.000Z', type: 'firewall_quic', proto: 'UDP', target: '160.79.104.10:443', detail: '防火墙 QUIC (UDP/443) 拦截' }];
+    },
+  });
+  const { port } = await worker.listen(0);
+  t.after(() => worker.close());
+
+  const res = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      method: 'GET',
+      path: '/firewall-drops?since=1700000000000',
+      headers: { 'X-EnvGuard-Worker-Token': token },
+    }, (r) => {
+      let body = '';
+      r.on('data', (c) => { body += c; });
+      r.once('end', () => resolve({ status: r.statusCode, json: JSON.parse(body) }));
+    });
+    req.once('error', reject);
+    req.end();
+  });
+  assert.equal(res.status, 200);
+  assert.equal(capturedSince, 1700000000000);
+  assert.equal(res.json.ok, true);
+  assert.equal(res.json.items.length, 1);
+  assert.equal(res.json.items[0].type, 'firewall_quic');
+});
+
+test('Windows 提权服务启动超时或命令行失败时输出简洁提示，不泄漏 EncodedCommand Base64', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-guard-timeout-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const hostsFile = path.join(dir, 'hosts');
+  await writeFile(hostsFile, '127.0.0.1 localhost\n', 'utf8');
+
+  const giantPayload = 'JABFAHIAcgBvAHIAQQBjAHQAaQBvAG4A'.repeat(60);
+  const timeoutClient = createWindowsGuardWorkerClient({
+    stateDir: dir,
+    hostsPath: hostsFile,
+    checkElevated: async () => false,
+    exec: async () => {
+      throw Object.assign(
+        new Error(`Command failed: C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -NonInteractive -EncodedCommand ${giantPayload}`),
+        { killed: true, signal: 'SIGTERM', stderr: '', cmd: `C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -NonInteractive -EncodedCommand ${giantPayload}` }
+      );
+    },
+  });
+
+  await assert.rejects(
+    timeoutClient.apply({ action: 'engage', programs: [], quicPrograms: [], hostsContent: '127.0.0.1 localhost\n' }),
+    (error) => {
+      assert.match(error.message, /等待管理员授权超时/);
+      assert.doesNotMatch(error.message, /EncodedCommand|Command failed|JABFAH/);
+      return true;
+    }
+  );
+
+  const genericFailure = formatPowerShellExecError(
+    Object.assign(
+      new Error(`Command failed: powershell.exe -NoProfile -NonInteractive -EncodedCommand ${giantPayload}`),
+      { code: 1, stderr: '' }
+    ),
+    { actionLabel: '启动本地防误连提权服务' }
+  );
+  assert.equal(genericFailure, '启动本地防误连提权服务失败（退出码 1）。');
+  assert.doesNotMatch(genericFailure, /EncodedCommand|JABFAH/);
+});
+
+test('开启「退出后保持防误连锁定」后，shutdown 保留 hosts 与防火墙阻断而非释放', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-guard-lock-exit-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const hostsFile = path.join(dir, 'hosts');
+  await writeFile(hostsFile, '127.0.0.1 localhost\n', 'utf8');
+
+  const applied = [];
+  let workerShutdownRelease = null;
+  let gatekeeperStopped = false;
+  const guard = createLocalGuard({
+    stateDir: dir,
+    platform: 'win32',
+    hostsPath: hostsFile,
+    findTargets: async () => ({ programs: ['C:\\Program Files\\Claude\\Claude.exe'] }),
+    windowsWorker: {
+      apply: async ({ action, hostsContent, programs }) => {
+        applied.push({ action, programs });
+        await writeFile(hostsFile, hostsContent, 'utf8');
+      },
+      shutdown: async ({ release }) => {
+        workerShutdownRelease = release;
+      },
+    },
+    gatekeeper: {
+      setBlocked: async () => {},
+      stop: async () => { gatekeeperStopped = true; },
+      status: () => ({ running: false, blocked: true }),
+    },
+  });
+
+  assert.equal(guard.getLockOnExit(), true);
+  await guard.setLockOnExit(true);
+  assert.equal(guard.getLockOnExit(), true);
+  assert.equal(readLocalGuardSettings(dir).lockOnExit, true);
+
+  // Even if currently released, shutting down with lockOnExit=true must engage & keep rules intact
+  await guard.release({ force: true });
+  applied.length = 0;
+  await guard.shutdown();
+  assert.equal(applied.at(-1)?.action, 'engage');
+  assert.equal(workerShutdownRelease, false);
+  assert.equal(gatekeeperStopped, true);
+  assert.equal(hasHostsBlock(await readFile(hostsFile, 'utf8')), true);
+
+  // Turning lockOnExit back off restores normal release-on-shutdown behavior
+  await guard.setLockOnExit(false);
+  applied.length = 0;
+  await guard.shutdown();
+  assert.equal(applied.at(-1)?.action, 'release');
+  assert.equal(hasHostsBlock(await readFile(hostsFile, 'utf8')), false);
 });

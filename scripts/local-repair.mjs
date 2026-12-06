@@ -1,9 +1,12 @@
 // Local companion. System writes require an authenticated, explicit UI request.
 import http from "node:http";
+import { execFile } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, rename, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+const execFileAsync = promisify(execFile);
 import { createProtectionService } from "./protection-service.mjs";
 import { EnvironmentRuntime, validatePolicy } from "./environment-runtime.mjs";
 import { BrowserCloakController } from "./browser-cloak.mjs";
@@ -13,9 +16,21 @@ import { resetTimezoneServiceAuthorization } from "./timezone-service.mjs";
 import { findBrowser, findDesktop } from "./application-paths.mjs";
 import { proxyStatus, selectedProxy } from './gateway-proxy.mjs';
 import { proxyAddress, saveProxySettings } from './proxy-settings.mjs';
-import { scanLocalProxies } from './local-proxy-discovery.mjs';
-import { collectNetworkDiagnostics } from './gateway-diagnostics.mjs';
-import { readExitHistory, recordExit } from './exit-history.mjs';
+import { listClashProxyGroups, selectClashProxyNode } from './clash-controller.mjs';
+import { collectNetworkDiagnostics, collectNegativeProbes } from './gateway-diagnostics.mjs';
+import { checkPostResetIpCollision, readExitHistory, recordExit, recordPreResetExitSnapshot } from './exit-history.mjs';
+import {
+  assertProfileExitIpMatch,
+  createAccountProfile,
+  deleteAccountProfile,
+  getActiveProfile,
+  loadAccountProfiles,
+  resolveProfileProxy,
+  rotateAccountProfile,
+  switchAccountProfile,
+  updateAccountProfile,
+} from './account-profiles.mjs';
+import { createClipboardAutoScrubber, scrubClipboardImage, scrubFileBuffer } from './metadata-scrubber.mjs';
 import { createClaudeProxySettings } from './claude-proxy-settings.mjs';
 import { createClaudeLocaleSettings } from './claude-locale-settings.mjs';
 import { DesktopLauncher } from "./desktop-launcher.mjs";
@@ -27,6 +42,8 @@ import { createWindowsTun } from "./windows-tun.mjs";
 import { createMacTun } from "./macos-tun.mjs";
 import { GUARD_SITE_PRESETS, readGuardSitesSync, saveGuardSites } from "./guard-sites.mjs";
 import { detectUnmanagedClaudeDesktop, createUnmanagedClaudeStatusReader } from "./unmanaged-claude-detector.mjs";
+import { createSessionMonitor, countClaudeInstances, detectBypassSockets, detectEnvironmentConflicts, checkRiskDomainRouting, inspectClaudeIdentities, inspectClaudeHistory, inspectBootWakeRisks } from "./session-monitor.mjs";
+import { isHostingExit } from "../src/detection/exit-quality.mjs";
 
 const port = 3001;
 const localOrigin = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
@@ -54,10 +71,31 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const stateDir = process.env.CHECKCC_STATE_DIR || path.join(root, "node_modules", ".check-cc-local");
 const backupFile = path.join(stateDir, "timezone-backup.json");
 const profileFile = path.join(stateDir, "region-profile.json");
-const selectProxy = () => selectedProxy({ stateDir });
+const isTunReady = () => Boolean(tun && tun.status().state === "ready");
+const selectProxy = () => selectedProxy({ stateDir, tunReady: isTunReady() });
+async function verifyProfileBoundExit(profile, { existingExit = null } = {}) {
+  if (!profile?.boundExitIp) return existingExit;
+  if (existingExit?.ip) {
+    assertProfileExitIpMatch(profile, existingExit.ip);
+    return existingExit;
+  }
+  const proxy = resolveProfileProxy(profile, selectProxy());
+  const upstream = new URL(process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com");
+  const { exit } = await collectNetworkDiagnostics(upstream, { signalId: "country", proxy });
+  let actualIp = exit?.primary?.ip ?? null;
+  let primary = exit?.primary ?? null;
+  if (!actualIp) {
+    const fallback = await collectNetworkDiagnostics(upstream, { signalId: "ipv4", proxy });
+    actualIp = fallback?.exit?.ipv4 ?? null;
+    if (actualIp) primary = { ip: actualIp, countryCode: null, city: null, org: null };
+  }
+  assertProfileExitIpMatch(profile, actualIp);
+  return primary;
+}
 const legacyClaudeProxy = createClaudeProxySettings({ stateDir });
 const claudeLocaleSettings = createClaudeLocaleSettings({ stateDir });
-const desktopLauncher = new DesktopLauncher({ stateDir, resolveProxy: selectProxy });
+const clipboardScrubber = createClipboardAutoScrubber({ stateDir });
+const desktopLauncher = new DesktopLauncher({ stateDir, resolveProxy: selectProxy, reuseExistingProfile: true });
 let changing = false;
 let protectionChanging = 0;
 let closing = false;
@@ -75,7 +113,7 @@ const sampleExit = async () => {
 };
 // 受管浏览器按偏好挑选：列表里被排除的浏览器不会被拉起。
 const browserChoice = async () => pickBrowser(await detectInstalledBrowsers(), await loadBrowserPreference(stateDir));
-const environmentRuntime = new EnvironmentRuntime({ stateDir, browserPathProvider: async () => {
+const environmentRuntime = new EnvironmentRuntime({ stateDir, resolveProxy: selectProxy, browserPathProvider: async () => {
   const choice = await browserChoice();
   if (!choice?.path) throw new Error("没有可接入的浏览器：请至少在列表里保留一个 Chromium 内核浏览器（Chrome / Edge / Brave / Vivaldi / Chromium）。");
   return { id: choice.id, path: choice.path };
@@ -112,10 +150,14 @@ const localGatekeeper = createLocalGatekeeper({
   stateDir,
   resolveUpstream: selectProxy,
   takeoverSystemProxy: false,
+  onBlocked: (info) => {
+    void sessionMonitor?.recordNetworkInterception?.({ type: 'gatekeeper', ...info }).catch?.(() => {});
+  },
 });
 let localGuard;
 let protection;
 let tun;
+let sessionMonitor;
 const createPlatformTun = () => process.platform === 'win32' ? createWindowsTun() : process.platform === 'darwin' ? createMacTun() : null;
 async function readBackup() {
   try {
@@ -177,11 +219,11 @@ function validTarget(value) {
   };
 }
 
-async function parseBody(req) {
+async function parseBody(req, maxBytes = 2048) {
   let body = "";
   for await (const chunk of req) {
     body += chunk;
-    if (Buffer.byteLength(body) > 2048) throw new Error("请求内容过大。");
+    if (Buffer.byteLength(body) > maxBytes) throw new Error("请求内容过大。");
   }
   return JSON.parse(body);
 }
@@ -208,8 +250,10 @@ async function closeRuntime({ reusable = false } = {}) {
     const attempt = async operation => { try { return await operation(); } catch (error) { issues.push(error.message); } };
     await attempt(() => browserCloak.close());
     await attempt(() => desktopLauncher.close());
+    clipboardScrubber.stop();
     protection.stopTunWatch?.();
     const protectionReport = await attempt(() => protection.stop({ shutdown: true }));
+    await attempt(() => sessionMonitor?.stopSession?.({ reason: "shutdown" }));
     await attempt(() => localGuard.shutdown());
     await attempt(() => legacyClaudeProxy.restore());
     await attempt(() => claudeLocaleSettings.restore());
@@ -268,7 +312,31 @@ async function handleRequest(req, res) {
       if (tun && (await tun.refresh()).state !== 'ready') return send(409, { error: '请先开启虚拟网卡并确认路由，再启动 Claude。' });
       const body = operation;
       if (!body || (process.platform === "darwin" ? body.action !== "open" : body.action !== "launch")) return send(400, { error: "无效启动操作。" });
-      const launched = await desktopLauncher.launch(protectionState.target);
+      if (process.platform === "win32" && body.action === "launch") {
+        const unmanaged = await unmanagedClaudeStatus.read({ force: true }).catch(() => null);
+        if (unmanaged?.detected && !body.forceRestart) {
+          return send(409, {
+            code: "UNMANAGED_CLAUDE_RUNNING",
+            unmanagedRunning: true,
+            error: "检测到已有非受管 Claude Desktop 正在运行，请先关闭或点击一键接管重启。",
+          });
+        }
+        if (unmanaged?.detected && body.forceRestart) {
+          // 优雅关闭已有非受管 Claude Desktop（排除 claude-code 嵌入式子进程）
+          const stopScript = '$ErrorActionPreference="SilentlyContinue"; Get-CimInstance Win32_Process -Filter "Name=\'claude.exe\'" | Where-Object { $_.ExecutablePath -notmatch "claude-code" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }';
+          await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", stopScript], { windowsHide: true, timeout: 8000 }).catch(() => {});
+          await new Promise((resolve) => setTimeout(resolve, 600));
+        }
+      }
+      const activeProfile = await getActiveProfile(stateDir).catch(() => null);
+      await verifyProfileBoundExit(activeProfile);
+      const desktopTarget = {
+        ...protectionState.target,
+        ...(activeProfile && !activeProfile.builtin ? { profileDir: path.join(stateDir, "profiles", activeProfile.id, "desktop") } : {}),
+        ...(activeProfile?.claudeConfigDir ? { claudeConfigDir: activeProfile.claudeConfigDir } : {}),
+        ...(activeProfile?.proxyUrl ? { proxy: resolveProfileProxy(activeProfile, selectProxy()) } : {}),
+      };
+      const launched = await desktopLauncher.launch(desktopTarget);
       unmanagedClaudeStatus.invalidate();
       return send(200, launched);
     } catch (error) { return send(400, { error: error.message }); }
@@ -295,6 +363,12 @@ async function handleRequest(req, res) {
       }
       if (body.action === "observe") return send(200, protection.observe(body));
       if (body.action === "monitor") return send(200, await protection.monitor(body.enabled, body.intervalMs));
+      if (body.action === 'power-suspend') {
+        return send(200, await protection.suspendForSleep());
+      }
+      if (body.action === 'power-wake') {
+        return send(200, await protection.resumeFromWake(origin));
+      }
       if (body.action === 'startup') {
         const current = protection.report();
         if (!body.enabled) {
@@ -377,6 +451,10 @@ async function handleRequest(req, res) {
   if (req.url === '/guard-sites') {
     const payload = () => ({
       ...readGuardSitesSync(stateDir),
+      lockOnExit: Boolean(localGuard?.getLockOnExit?.()),
+      blockIpv6: localGuard?.getBlockIpv6?.() !== false,
+      blockStunDnsUdp: localGuard?.getBlockStunDnsUdp?.() !== false,
+      allowDesktopDebug: Boolean(environmentRuntime.allowDesktopDebug),
       availablePresets: GUARD_SITE_PRESETS.map(({ id, locked, name, description, suffixes }) => ({ id, locked, name, description, suffixes })),
     });
     if (req.method === 'GET') return send(200, payload());
@@ -387,14 +465,318 @@ async function handleRequest(req, res) {
     changing = true;
     try {
       const body = await parseBody(req);
-      await saveGuardSites(stateDir, body);
-      browserCloak.invalidate();
-      if (protection.report().enabled) {
-        await browserCloak.sync(origin, { launch: false, force: true }).catch(() => {});
+      let firewallChanged = false;
+      if (typeof body?.lockOnExit === 'boolean') {
+        await localGuard?.setLockOnExit?.(body.lockOnExit);
+      }
+      if (typeof body?.blockIpv6 === 'boolean') {
+        await localGuard?.setBlockIpv6?.(body.blockIpv6);
+        firewallChanged = true;
+      }
+      if (typeof body?.blockStunDnsUdp === 'boolean') {
+        await localGuard?.setBlockStunDnsUdp?.(body.blockStunDnsUdp);
+        firewallChanged = true;
+      }
+      if (typeof body?.allowDesktopDebug === 'boolean') {
+        environmentRuntime.allowDesktopDebug = body.allowDesktopDebug;
+      }
+      if (body?.presets !== undefined || body?.customDomains !== undefined) {
+        await saveGuardSites(stateDir, body);
+        browserCloak.invalidate();
+        if (protection.report().enabled) {
+          await browserCloak.sync(origin, { launch: false, force: true }).catch(() => {});
+        } else if (tun) {
+          await localGuard?.engage?.().catch(() => {});
+        }
+      }
+      if (firewallChanged && process.platform === 'win32' && protection.report().enabled && (!tun || tun.status().state === 'ready')) {
+        await localGuard?.syncQuicGuard?.({ canUnblock: () => !tun || tun.status().state === 'ready' }).catch(() => {});
       }
       return send(200, payload());
     } catch (error) { return send(400, { error: error.message }); }
     finally { changing = false; }
+  }
+  if (req.url === '/exit-policy') {
+    if (req.method === 'GET') {
+      try { return send(200, await protection.getExitPolicy()); }
+      catch (error) { return send(500, { error: error.message }); }
+    }
+    if (req.method !== 'POST') return send(405, { error: '仅支持 GET/POST。' });
+    if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
+    if (!req.headers['content-type']?.startsWith('application/json')) return send(415, { error: '必须使用 JSON。' });
+    try {
+      const body = await parseBody(req);
+      if (body?.action === 'confirm-anchor') {
+        const candidate = body.exit || exitSample?.value?.primary || protection.report().target;
+        const exitToBind = candidate || (await sampleExit()).primary;
+        const updated = await protection.confirmExitAnchor(exitToBind);
+        return send(200, updated);
+      }
+      const updated = await protection.updateExitPolicy(body || {});
+      return send(200, updated);
+    } catch (error) { return send(400, { error: error.message }); }
+  }
+  if (req.url === '/clash-proxies') {
+    if (req.method !== 'GET') return send(405, { error: '仅支持 GET。' });
+    try { return send(200, await listClashProxyGroups()); }
+    catch (error) { return send(500, { error: error.message }); }
+  }
+  if (req.url === '/account-profiles') {
+    if (req.method === 'GET') {
+      try { return send(200, await loadAccountProfiles(stateDir)); }
+      catch (error) { return send(500, { error: error.message }); }
+    }
+    if (req.method !== 'POST') return send(405, { error: '仅支持 GET/POST。' });
+    if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
+    if (!req.headers['content-type']?.startsWith('application/json')) return send(415, { error: '必须使用 JSON。' });
+    try {
+      const body = await parseBody(req);
+      if (body?.action === 'create') {
+        return send(200, await createAccountProfile(stateDir, body));
+      }
+      if (body?.action === 'update') {
+        return send(200, await updateAccountProfile(stateDir, body.id, body));
+      }
+      if (body?.action === 'switch') {
+        const store = await loadAccountProfiles(stateDir);
+        const targetProfile = store.profiles.find((p) => p.id === body.id);
+        if (!targetProfile) throw new Error("未找到指定的账号配置。");
+        if (targetProfile.clashGroup && targetProfile.clashNode) {
+          await selectClashProxyNode(targetProfile.clashGroup, targetProfile.clashNode);
+        }
+        const verifiedExit = await verifyProfileBoundExit(targetProfile);
+        const switched = await switchAccountProfile(stateDir, body.id);
+        if (targetProfile.proxyUrl) {
+          await saveProxySettings(stateDir, { mode: 'custom', address: targetProfile.proxyUrl });
+        }
+        exitSample = null;
+        browserCloak.invalidate();
+        if (protection.report().enabled) {
+          await protection.resume(origin, { background: true }).catch(() => {});
+        }
+        return send(200, { ...switched, verifiedExit });
+      }
+      if (body?.action === 'bind-current-exit') {
+        const store = await loadAccountProfiles(stateDir);
+        const targetProfile = store.profiles.find((p) => p.id === body.id) || store.profiles[0];
+        const proxy = resolveProfileProxy(targetProfile, selectProxy());
+        const upstream = new URL(process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com");
+        const { exit } = await collectNetworkDiagnostics(upstream, { signalId: "country", proxy });
+        if (!exit?.primary?.ip) throw new Error("未能取得当前出口 IP，请检查代理是否正常运行。");
+        const label = [exit.primary.countryCode, exit.primary.city, exit.primary.org].filter(Boolean).join(" · ") || null;
+        const updatedStore = await updateAccountProfile(stateDir, targetProfile.id, {
+          boundExitIp: exit.primary.ip,
+          boundExitLabel: label,
+        });
+        return send(200, { ...updatedStore, verifiedExit: exit.primary });
+      }
+      if (body?.action === 'delete') {
+        return send(200, await deleteAccountProfile(stateDir, body.id));
+      }
+      if (body?.action === 'verify-exit') {
+        const store = await loadAccountProfiles(stateDir);
+        const targetProfile = store.profiles.find((p) => p.id === body.id) || store.profiles[0];
+        const proxy = resolveProfileProxy(targetProfile, selectProxy());
+        const upstream = new URL(process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com");
+        const { exit, checkedAt } = await collectNetworkDiagnostics(upstream, { signalId: "country", proxy });
+        if (!exit.primary) throw new Error("未能通过该 Profile 代理取得出口信息，请检查代理是否运行。");
+        return send(200, { profileId: targetProfile.id, proxyUrl: targetProfile.proxyUrl, exit: { ...exit, checkedAt } });
+      }
+      if (body?.action === 'launch-oauth') {
+        if (tun && (await tun.refresh()).state !== 'ready') return send(409, { error: '请先开启虚拟网卡并确认路由，再打开无痕 OAuth 登录。' });
+        if (!protection.report().enabled && localGuard.isEnabled()) {
+          return send(409, { error: '已开启本地防误连：请先启动环境防护后再打开无痕 OAuth 登录。' });
+        }
+        const store = await loadAccountProfiles(stateDir);
+        const targetProfile = store.profiles.find((p) => p.id === body.id) || store.profiles.find((p) => p.id === store.activeId) || store.profiles[0];
+        const proxy = resolveProfileProxy(targetProfile, selectProxy());
+        const requestedUrl = typeof body.url === 'string' && /^https:\/\/(claude\.ai|accounts\.google\.com|console\.anthropic\.com)\//i.test(body.url)
+          ? body.url
+          : 'https://claude.ai/login';
+        let verifiedExit = null;
+        if (body.verifyExitFirst === true || targetProfile.boundExitIp) {
+          const upstream = new URL(process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com");
+          const diag = await collectNetworkDiagnostics(upstream, { signalId: "country", proxy });
+          if (!diag.exit?.primary) throw new Error("打开前核验该 Profile 出口 IP 失败，已取消启动。");
+          verifiedExit = diag.exit.primary;
+          await verifyProfileBoundExit(targetProfile, { existingExit: verifiedExit });
+        }
+        await environmentRuntime.launch('web', origin, {
+          profileDir: targetProfile.browserProfileDir,
+          networkProxy: proxy,
+          incognito: true,
+          windowSize: targetProfile.windowSize,
+          startPage: requestedUrl,
+        });
+        return send(200, { launched: true, profileId: targetProfile.id, incognito: true, startPage: requestedUrl, verifiedExit });
+      }
+      return send(400, { error: '未知账号配置操作。' });
+    } catch (error) { return send(400, { error: error.message }); }
+  }
+  if (req.url === '/negative-probes') {
+    if (req.method !== 'POST') return send(405, { error: '仅支持 POST。' });
+    if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
+    try {
+      const tunReady = Boolean(tun && tun.status().state === 'ready');
+      const result = await collectNegativeProbes({ tunReady });
+      return send(200, result);
+    } catch (error) { return send(500, { error: error.message }); }
+  }
+  if (req.url === '/post-reset/check') {
+    if (req.method !== 'GET') return send(405, { error: '仅支持 GET。' });
+    try {
+      const currentIp = exitSample?.value?.primary?.ip ?? protection.report().target?.ip ?? null;
+      const result = await checkPostResetIpCollision(stateDir, currentIp);
+      return send(200, result);
+    } catch (error) { return send(500, { error: error.message }); }
+  }
+  if (req.url === '/post-reset/snapshot') {
+    if (req.method !== 'POST') return send(405, { error: '仅支持 POST。' });
+    if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
+    try {
+      const body = req.headers['content-type']?.startsWith('application/json') ? await parseBody(req).catch(() => ({})) : {};
+      const extraIps = [
+        ...(Array.isArray(body?.extraIps) ? body.extraIps : []),
+        ...(exitSample?.value?.primary?.ip ? [exitSample.value.primary.ip] : []),
+        ...(protection.report().target?.ip ? [protection.report().target.ip] : []),
+      ];
+      const snapshot = await recordPreResetExitSnapshot(stateDir, { extraIps });
+      return send(200, snapshot || { recordedAt: null, ips: [] });
+    } catch (error) { return send(500, { error: error.message }); }
+  }
+  if (req.url === '/post-reset/rotate-profile') {
+    if (req.method !== 'POST') return send(405, { error: '仅支持 POST。' });
+    if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
+    try {
+      const rotated = await rotateAccountProfile(stateDir);
+      browserCloak.invalidate();
+      return send(200, rotated);
+    } catch (error) { return send(500, { error: error.message }); }
+  }
+  if (req.url === '/metadata-scrub/status') {
+    if (req.method !== 'GET') return send(405, { error: '仅支持 GET。' });
+    try {
+      const gatewayUrl = process.env.CHECKCC_GATEWAY_URL || 'http://127.0.0.1:3010';
+      let gateway = null;
+      try {
+        const res = await fetch(`${gatewayUrl}/__checkcc/status`, {
+          headers: { Origin: origin, 'X-CheckCC-Client': 'gateway-ui' },
+          signal: AbortSignal.timeout(1500),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.metadataScrub) gateway = data.metadataScrub;
+        }
+      } catch {
+        // Gateway may not be running in standalone helper tests.
+      }
+      return send(200, {
+        clipboard: clipboardScrubber.status(),
+        gateway,
+      });
+    } catch (error) { return send(500, { error: error.message }); }
+  }
+  if (req.url === '/metadata-scrub/settings') {
+    if (req.method !== 'POST') return send(405, { error: '仅支持 POST。' });
+    if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
+    if (!req.headers['content-type']?.startsWith('application/json')) return send(415, { error: '必须使用 JSON。' });
+    try {
+      const body = await parseBody(req);
+      const patch = {};
+      if (typeof body?.autoClipboard === 'boolean') patch.autoClipboard = body.autoClipboard;
+      if (typeof body?.keepIcc === 'boolean') patch.keepIcc = body.keepIcc;
+      const clipboard = await clipboardScrubber.updateSettings(patch);
+      return send(200, { clipboard });
+    } catch (error) { return send(400, { error: error.message }); }
+  }
+  if (req.url === '/metadata-scrub/file') {
+    if (req.method !== 'POST') return send(405, { error: '仅支持 POST。' });
+    if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
+    if (!req.headers['content-type']?.startsWith('application/json')) return send(415, { error: '必须使用 JSON。' });
+    try {
+      const body = await parseBody(req, 20 * 1024 * 1024);
+      if (typeof body?.dataBase64 !== 'string' || !body.dataBase64) return send(400, { error: '缺少文件内容。' });
+      const rawBuffer = Buffer.from(body.dataBase64, 'base64');
+      const result = scrubFileBuffer(rawBuffer, { keepIcc: body.keepIcc !== false });
+      return send(200, {
+        format: result.format,
+        originalBytes: result.originalBytes,
+        cleanedBytes: result.cleanedBytes,
+        bytesRemoved: result.bytesRemoved,
+        removed: result.removed,
+        cleanBase64: result.cleanBuffer.toString('base64'),
+      });
+    } catch (error) { return send(400, { error: error.message }); }
+  }
+  if (req.url === '/metadata-scrub/clipboard') {
+    if (req.method !== 'POST') return send(405, { error: '仅支持 POST。' });
+    if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
+    try {
+      const result = await scrubClipboardImage();
+      if (!result.ok && result.hasImage === false) {
+        return send(200, { ok: true, empty: true, hasImage: false, message: result.error || '当前系统剪贴板中没有图片。' });
+      }
+      if (!result.ok) return send(400, { error: result.error || '剪贴板图片清洗失败。', hasImage: false });
+      return send(200, result);
+    } catch (error) { return send(500, { error: error.message }); }
+  }
+  if (req.url === "/session-monitor") {
+    if (req.method !== "GET") return send(405, { error: "仅支持 GET。" });
+    try {
+      await sessionMonitor.load();
+      await sessionMonitor.refreshIdentities();
+      return send(200, sessionMonitor.snapshot());
+    } catch (error) { return send(500, { error: error.message }); }
+  }
+  if (req.url === "/session-monitor/report") {
+    if (req.method !== "POST") return send(405, { error: "仅支持 POST。" });
+    if (!authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效。" });
+    try {
+      const result = await sessionMonitor.generateReport();
+      return send(200, result);
+    } catch (error) { return send(500, { error: error.message }); }
+  }
+  if (req.url === "/session-monitor/reset") {
+    if (req.method !== "POST") return send(405, { error: "仅支持 POST。" });
+    if (!authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效。" });
+    try {
+      const body = req.headers["content-type"]?.startsWith("application/json") ? await parseBody(req).catch(() => ({})) : {};
+      const snap = await sessionMonitor.resetHistory({ reason: body?.reason || "manual" });
+      return send(200, snap);
+    } catch (error) { return send(500, { error: error.message }); }
+  }
+  if (req.url === "/session-monitor/domain-check") {
+    if (req.method !== "POST") return send(405, { error: "仅支持 POST。" });
+    if (!authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效。" });
+    try {
+      const proxy = proxyStatus({ stateDir, tunReady: isTunReady() });
+      const result = await checkRiskDomainRouting({
+        tunState: tun?.status?.().state ?? "unknown",
+        proxyAddress: proxy.state !== "unavailable" ? proxy.address : null,
+      });
+      return send(200, result);
+    } catch (error) { return send(500, { error: error.message }); }
+  }
+  if (req.url === "/session-monitor/account-check") {
+    if (req.method !== "POST") return send(405, { error: "仅支持 POST。" });
+    if (!authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效。" });
+    try {
+      const activeProfile = await getActiveProfile(stateDir).catch(() => null);
+      await verifyProfileBoundExit(activeProfile);
+      const profileProxy = activeProfile?.proxyUrl ? resolveProfileProxy(activeProfile, selectProxy()) : undefined;
+      const accountCheck = await environmentRuntime.inspectClaudeAccount({
+        autoLaunch: true,
+        autoOpenTab: true,
+        origin,
+        profileDir: activeProfile?.browserProfileDir,
+        networkProxy: profileProxy,
+        tunReady: isTunReady(),
+        windowSize: activeProfile?.windowSize ?? null,
+      });
+      sessionMonitor.setAccountCheck(accountCheck);
+      const result = await sessionMonitor.generateReport({ refresh: false });
+      return send(200, result);
+    } catch (error) { return send(400, { error: error.message }); }
   }
   if (req.url === '/local-guard') {
     if (req.method === 'GET') {
@@ -405,7 +787,7 @@ async function handleRequest(req, res) {
   }
   if (req.url === '/proxy') {
     const report = async () => {
-      const current = proxyStatus({ stateDir });
+      const current = proxyStatus({ stateDir, tunReady: isTunReady() });
       const exit = current.state !== 'unavailable' && exitSample?.address === current.address ? exitSample.value : null;
       return { ...current, exit, history: await readExitHistory(stateDir) };
     };
@@ -415,7 +797,6 @@ async function handleRequest(req, res) {
     if (!req.headers['content-type']?.startsWith('application/json')) return send(415, { error: '必须使用 JSON。' });
     try {
       const body = await parseBody(req);
-      if (body.action === 'scan') return send(200, { candidates: await scanLocalProxies() });
       if (body.action === 'probe') {
         const exit = await sampleExit();
         if (exit.consistentCountry !== false) await recordExit(stateDir, exit.primary.ip, { countryCode: exit.primary.countryCode }).catch(() => {});
@@ -455,6 +836,10 @@ async function handleRequest(req, res) {
         if (body.launch === true && !protection.report().enabled && localGuard.isEnabled()) {
           return send(409, { error: "已开启本地防误连：请先启动环境防护后再打开受管浏览器。" });
         }
+        if (body.launch === true) {
+          const activeProfile = await getActiveProfile(stateDir).catch(() => null);
+          await verifyProfileBoundExit(activeProfile);
+        }
         const report = await browserCloak.sync(origin, { launch: body.launch === true, force: body.force === true });
         protection.refreshBrowser(report);
         return send(200, report);
@@ -463,6 +848,10 @@ async function handleRequest(req, res) {
         validatePolicy(body.policy);
         if (!protection.report().enabled) return send(409, { error: '请先启动环境防护后再接入浏览器。' });
         if ((await tun.refresh()).state !== 'ready') return send(409, { error: '请先开启虚拟网卡并确认路由，再接入浏览器。' });
+      }
+      if (!req.url.endsWith("/restore")) {
+        const activeProfile = await getActiveProfile(stateDir).catch(() => null);
+        await verifyProfileBoundExit(activeProfile);
       }
       browserCloak.detach();
       const targets = protection.report().enabled ? ([...environmentRuntime.clients.keys()].length ? [...environmentRuntime.clients.keys()] : ["web"]) : undefined;
@@ -540,7 +929,90 @@ server.on("error", (error) => { if (error.code !== "EADDRINUSE") console.error(`
 export async function startRepairHelper(listenPort = port, { readTimezone = readSystemTimezone, createGuard = createLocalGuard, createTun = createPlatformTun } = {}) {
   tun = createTun();
   localGuard = createGuard({ stateDir, gatekeeper: localGatekeeper });
-  protection = createProtectionService({ stateDir, runtime: environmentRuntime, browserCloak, currentZone, setZone, restoreTimezone: process.platform === "darwin" ? restoreSavedTimezone : undefined, canTest: () => !changing && !protectionChanging && !closing, detectExit: sampleExit, localGuard, tun, claudeLocaleSettings });
+  const readLocalIdentities = () => inspectClaudeIdentities({
+    stateDir,
+    localAppDataDir: process.env.LOCALAPPDATA || "",
+    appDataDir: process.env.APPDATA || "",
+    platform: process.platform,
+  });
+  const readLocalHistory = () => inspectClaudeHistory({
+    stateDir,
+    localAppDataDir: process.env.LOCALAPPDATA || "",
+    appDataDir: process.env.APPDATA || "",
+    platform: process.platform,
+  });
+  const readBootWake = ({ protectionStartedAt } = {}) => inspectBootWakeRisks({
+    platform: process.platform,
+    protectionStartedAt,
+  });
+  sessionMonitor = createSessionMonitor({
+    stateDir,
+    inspectIdentities: readLocalIdentities,
+    inspectHistory: readLocalHistory,
+    inspectBootWake: readBootWake,
+    startupGraceMs: 25_000,
+    sampleSnapshot: async () => {
+      const report = protection?.report?.();
+      const target = report?.target ?? null;
+      const geo = exitSample?.value?.primary ?? null;
+      const exitSource = target?.ip ? target : (geo?.ip ? geo : null);
+      const currentExit = exitSource ? {
+        ip: exitSource.ip,
+        countryCode: exitSource.countryCode ?? null,
+        city: exitSource.city ?? null,
+        org: exitSource.org ?? exitSource.asn ?? exitSource.isp ?? null,
+        networkType: (typeof exitSource.hosting === "boolean" ? exitSource.hosting : isHostingExit(exitSource)) ? "datacenter" : "unknown",
+      } : null;
+      const guardInfo = await localGuard?.inspect?.().catch(() => null);
+      let timezoneSynced = null;
+      let timezoneDetail = "";
+      if (timezoneSupported(process.platform) && target) {
+        const tzState = timezoneStatus();
+        const targetZone = process.platform === "win32" ? (target.windowsTimezone || target.timezone) : target.timezone;
+        if (tzState.systemTimezone && targetZone) {
+          timezoneSynced = sameTimezone(tzState.systemTimezone, targetZone);
+          if (!timezoneSynced) timezoneDetail = `系统时区 ${tzState.systemTimezone}，目标时区 ${targetZone}`;
+        }
+      }
+      const unmanagedDesktop = process.platform === "win32"
+        ? await unmanagedClaudeStatus.read().catch(() => null)
+        : null;
+      const webResult = browserCloak?.report?.results?.find(item => item.target === "web");
+      const webPages = (webResult?.pages && webResult.pages > 0)
+        ? webResult.pages
+        : (environmentRuntime?.clients?.has?.("web") ? 1 : 0);
+      const claudeInstances = await countClaudeInstances({ platform: process.platform, webPages }).catch(() => ({ total: webPages, desktop: 0, claudeCode: 0, web: webPages }));
+      const claudeProcessCount = claudeInstances.total;
+      const identities = await readLocalIdentities().catch(() => null);
+      const accountHashes = identities?.accounts?.length
+        ? identities.accounts.map((a) => a.accountUuid)
+        : (identities?.deviceIds?.filter((d) => d.key === "user_id").map((d) => d.value) ?? []);
+      const bypassEvents = await detectBypassSockets({ platform: process.platform }).catch(() => []);
+      const tunState = tun?.status?.().state ?? "unknown";
+      const environmentConflicts = await detectEnvironmentConflicts({ platform: process.platform, tunState }).catch(() => []);
+      const startedAt = sessionMonitor?.snapshot?.()?.startedAt;
+      const sinceMs = startedAt ? Date.parse(startedAt) : 0;
+      const firewallDrops = (await localGuard?.readFirewallDrops?.(sinceMs).catch(() => [])) ?? [];
+      return {
+        platform: process.platform,
+        currentExit,
+        tunState,
+        guardActive: Boolean(guardInfo?.active),
+        quicBlockedPrograms: guardInfo?.quicBlockedPrograms ?? 0,
+        timezoneSynced,
+        timezoneDetail,
+        unmanagedDesktop,
+        claudeProcessCount,
+        claudeInstances,
+        accountHashes,
+        identities,
+        environmentConflicts,
+        bypassEvents,
+        firewallDrops,
+      };
+    },
+  });
+  protection = createProtectionService({ stateDir, runtime: environmentRuntime, browserCloak, currentZone, setZone, restoreTimezone: process.platform === "darwin" ? restoreSavedTimezone : undefined, canTest: () => !changing && !protectionChanging && !closing, detectExit: sampleExit, localGuard, tun, claudeLocaleSettings, sessionMonitor });
   timezoneReader = readTimezone;
   try {
     // Never silently abandon an active routing configuration from an older version.
@@ -550,6 +1022,9 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
     await new Promise((resolve, reject) => { server.once("error", reject); server.listen(listenPort, "127.0.0.1", resolve); });
     unmanagedClaudeStatus.invalidate();
+    await sessionMonitor.load().catch(() => {});
+    await clipboardScrubber.load().catch(() => {});
+    server.once('close', () => clipboardScrubber.stop());
     await protection.recover();
     if (tun) await localGatekeeper.setBlocked(true);
     await localGatekeeper.start();
