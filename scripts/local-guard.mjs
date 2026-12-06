@@ -16,6 +16,7 @@ import { windowsSystemExecutable } from './windows-timezone.mjs';
 import { DEFAULT_GUARD_SITES, readGuardSitesSync, resolveGuardHostsDomains } from './guard-sites.mjs';
 import { applyHostsGuardWithService } from './timezone-service.mjs';
 import { detectInstalledBrowsers, loadBrowserPreference, pickBrowser } from './browser-catalog.mjs';
+import { readWindowsFirewallDrops } from './session-monitor.mjs';
 
 const execFileAsync = promisify(execFile);
 const WORKER_SCRIPT = fileURLToPath(new URL('./local-guard-worker.mjs', import.meta.url));
@@ -24,6 +25,9 @@ export const GUARD_START_MARKER = '# >>> EnvGuardCC Local Guard START';
 export const GUARD_END_MARKER = '# <<< EnvGuardCC Local Guard END';
 export const FIREWALL_RULE_PREFIX = 'EnvGuardCC-LocalGuard-';
 export const QUIC_FIREWALL_RULE_PREFIX = 'EnvGuardCC-QuicGuard-';
+export const UDP_LEAK_FIREWALL_RULE_PREFIX = 'EnvGuardCC-UdpLeakGuard-';
+export const IPV6_FIREWALL_RULE_PREFIX = 'EnvGuardCC-Ipv6Guard-';
+export const STUN_DNS_UDP_PORTS = Object.freeze([53, 3478, 3479, 5349, 19302]);
 export const LEGACY_FIREWALL_GROUP = 'EnvGuardCC-Claude-Guard-*';
 
 const localHostsBlock = /^# >>> EnvGuardCC Local Guard START[ \t]*\r?\n(?:(?!^# [<>]{3} EnvGuardCC )[^\n]*\n)*^# <<< EnvGuardCC Local Guard END[ \t]*(?:\r?\n|$)/gm;
@@ -70,15 +74,25 @@ const settingsFile = (stateDir) => path.join(stateDir, 'local-guard.json');
 export function readLocalGuardSettings(stateDir) {
   try {
     const raw = JSON.parse(readFileSync(settingsFile(stateDir), 'utf8'));
-    return { enabled: raw?.enabled === true };
+    return {
+      enabled: raw?.enabled === true,
+      lockOnExit: raw?.lockOnExit !== false,
+      blockIpv6: raw?.blockIpv6 !== false,
+      blockStunDnsUdp: raw?.blockStunDnsUdp !== false,
+    };
   } catch (error) {
-    if (error.code === 'ENOENT') return { enabled: false };
-    return { enabled: false };
+    if (error.code === 'ENOENT') return { enabled: false, lockOnExit: true, blockIpv6: true, blockStunDnsUdp: true };
+    return { enabled: false, lockOnExit: true, blockIpv6: true, blockStunDnsUdp: true };
   }
 }
 
 export async function saveLocalGuardSettings(stateDir, input) {
-  const settings = { enabled: input?.enabled === true };
+  const settings = {
+    enabled: input?.enabled === true,
+    lockOnExit: input?.lockOnExit !== false,
+    blockIpv6: input?.blockIpv6 !== false,
+    blockStunDnsUdp: input?.blockStunDnsUdp !== false,
+  };
   const file = settingsFile(stateDir);
   const temporary = `${file}.${randomUUID()}.tmp`;
   await mkdir(stateDir, { recursive: true });
@@ -114,10 +128,29 @@ function normalizeProgramList(programs, platform = process.platform) {
   return result;
 }
 
-export function buildWindowsFirewallRules({ action, programs = [], quicPrograms = [] }) {
+const FIREWALL_LOG_ENABLE_LINES = [
+  '$egccLogBackup = Join-Path $env:ProgramData "EnvGuardCC\\firewall-log-backup.json"',
+  'if (-not (Test-Path $egccLogBackup)) { try { New-Item -ItemType Directory -Force -Path (Split-Path $egccLogBackup) | Out-Null; $egccProfiles = @(Get-NetFirewallProfile -Profile Domain,Public,Private -ErrorAction SilentlyContinue | ForEach-Object { @{ Name = $_.Name; LogBlocked = $_.LogBlocked.ToString() } }); if ($egccProfiles.Count -gt 0) { ConvertTo-Json -InputObject $egccProfiles -Compress | Set-Content -Path $egccLogBackup -Encoding UTF8 } } catch {} }',
+  'Set-NetFirewallProfile -Profile Domain,Public,Private -LogBlocked True -ErrorAction SilentlyContinue',
+];
+
+const FIREWALL_LOG_RESTORE_LINES = [
+  '$egccLogBackup = Join-Path $env:ProgramData "EnvGuardCC\\firewall-log-backup.json"',
+  'if (Test-Path $egccLogBackup) { try { $egccSaved = Get-Content -Path $egccLogBackup -Raw -Encoding UTF8 | ConvertFrom-Json; foreach ($p in @($egccSaved)) { if ($p.Name -and $p.LogBlocked) { Set-NetFirewallProfile -Name $p.Name -LogBlocked $p.LogBlocked -ErrorAction SilentlyContinue } }; Remove-Item -Path $egccLogBackup -Force -ErrorAction SilentlyContinue } catch {} }',
+];
+
+export function buildWindowsFirewallRules({
+  action,
+  programs = [],
+  quicPrograms = [],
+  blockStunDnsUdp = true,
+  blockIpv6 = true,
+}) {
   const lines = [
     'Get-NetFirewallRule -DisplayName "EnvGuardCC-LocalGuard-*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue',
     'Get-NetFirewallRule -DisplayName "EnvGuardCC-QuicGuard-*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue',
+    'Get-NetFirewallRule -DisplayName "EnvGuardCC-UdpLeakGuard-*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue',
+    'Get-NetFirewallRule -DisplayName "EnvGuardCC-Ipv6Guard-*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue',
     `Get-NetFirewallRule -Group '${LEGACY_FIREWALL_GROUP}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule`,
   ];
   if (action === 'engage') {
@@ -127,26 +160,54 @@ export function buildWindowsFirewallRules({ action, programs = [], quicPrograms 
         `New-NetFirewallRule -DisplayName ${psSingleQuote(name)} -Direction Outbound -Action Block -Program ${psSingleQuote(program)} -Profile Any -Description "EnvGuardCC Local Guard: block Claude outbound while protection is off" | Out-Null`
       );
     });
+    lines.push(...FIREWALL_LOG_ENABLE_LINES);
   } else if (action === 'release') {
-    normalizeProgramList(quicPrograms, 'win32').forEach((program, index) => {
+    const normalizedQuic = normalizeProgramList(quicPrograms, 'win32');
+    const udpPorts = STUN_DNS_UDP_PORTS.join(',');
+    normalizedQuic.forEach((program, index) => {
       const name = `${QUIC_FIREWALL_RULE_PREFIX}UDP443-${index + 1}`;
       lines.push(
         `New-NetFirewallRule -DisplayName ${psSingleQuote(name)} -Direction Outbound -Action Block -Protocol UDP -RemotePort 443 -Program ${psSingleQuote(program)} -Profile Any -Description "EnvGuardCC Quic Guard: block outbound UDP 443 (QUIC) while protection is active" | Out-Null`
       );
+      if (blockStunDnsUdp !== false) {
+        const udpLeakName = `${UDP_LEAK_FIREWALL_RULE_PREFIX}STUNDNS-${index + 1}`;
+        lines.push(
+          `New-NetFirewallRule -DisplayName ${psSingleQuote(udpLeakName)} -Direction Outbound -Action Block -Protocol UDP -RemotePort ${udpPorts} -Program ${psSingleQuote(program)} -Profile Any -Description "EnvGuardCC UDP Leak Guard: block outbound STUN/DNS UDP ports (${udpPorts}) while protection is active" | Out-Null`
+        );
+      }
+      if (blockIpv6 !== false) {
+        const ipv6Name = `${IPV6_FIREWALL_RULE_PREFIX}PublicV6-${index + 1}`;
+        lines.push(
+          `New-NetFirewallRule -DisplayName ${psSingleQuote(ipv6Name)} -Direction Outbound -Action Block -RemoteAddress 2000::/3 -Program ${psSingleQuote(program)} -Profile Any -Description "EnvGuardCC IPv6 Guard: block public IPv6 outbound while protection is active" | Out-Null`
+        );
+      }
     });
+    if (normalizedQuic.length > 0) {
+      lines.push(...FIREWALL_LOG_ENABLE_LINES);
+    } else {
+      lines.push(...FIREWALL_LOG_RESTORE_LINES);
+    }
   }
   lines.push('ipconfig /flushdns | Out-Null');
   return lines;
 }
 
-export function buildWindowsFirewallScript({ action, programs = [], quicPrograms = [], hostsPath, hostsContent }) {
+export function buildWindowsFirewallScript({
+  action,
+  programs = [],
+  quicPrograms = [],
+  blockStunDnsUdp = true,
+  blockIpv6 = true,
+  hostsPath,
+  hostsContent,
+}) {
   const lines = [
     '$ErrorActionPreference = "Stop"',
     `$hostsPath = ${psSingleQuote(hostsPath)}`,
     `$hostsB64 = ${psSingleQuote(Buffer.from(hostsContent, 'utf8').toString('base64'))}`,
     '$bytes = [Convert]::FromBase64String($hostsB64)',
     '[System.IO.File]::WriteAllBytes($hostsPath, $bytes)',
-    ...buildWindowsFirewallRules({ action, programs, quicPrograms }),
+    ...buildWindowsFirewallRules({ action, programs, quicPrograms, blockStunDnsUdp, blockIpv6 }),
   ];
   return lines.join('\r\n') + '\r\n';
 }
@@ -173,6 +234,11 @@ async function runWindowsGuardScriptDirect(scriptContent, { exec = execFileAsync
       windowsHide: true,
       timeout: 30000,
     });
+  } catch (error) {
+    throw new Error(formatPowerShellExecError(error, {
+      actionLabel: '执行本地防误连系统操作',
+      timeoutMessage: '执行本地防误连系统操作超时，请重试。',
+    }));
   } finally {
     await rm(scriptPath, { force: true }).catch(() => {});
   }
@@ -217,6 +283,55 @@ function cleanPowerShellMessage(value) {
     .replace(/#<\s*CLIXML/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function isExecTimeoutError(error) {
+  return Boolean(
+    error && (
+      error.killed
+      || error.signal === 'SIGTERM'
+      || error.code === 'ETIMEDOUT'
+      || error.name === 'TimeoutError'
+    )
+  );
+}
+
+export function formatPowerShellExecError(error, {
+  actionLabel = '执行本地防误连系统操作',
+  timeoutMessage = `${actionLabel}超时，请重试。`,
+} = {}) {
+  if (!error) return `${actionLabel}失败。`;
+  const stderr = cleanPowerShellMessage(error.stderr);
+  const rawMessage = cleanPowerShellMessage(error.message);
+  const combined = stderr || rawMessage;
+  if (error.code === 1223 || /ENVGUARD_UAC_CANCELLED|canceled|cancelled|取消|1223/i.test(combined)) {
+    return '已取消管理员授权，本地防误连规则未变更。';
+  }
+  if (isExecTimeoutError(error)) {
+    return timeoutMessage;
+  }
+  let detail = stderr;
+  if (!detail) {
+    detail = rawMessage;
+    if (error.cmd) {
+      const prefix = `Command failed: ${cleanPowerShellMessage(error.cmd)}`;
+      if (detail.startsWith(prefix)) {
+        detail = cleanPowerShellMessage(detail.slice(prefix.length));
+      }
+    }
+    // 绝不把 -EncodedCommand Base64 载荷或冗长命令行原样透出到界面告警中。
+    detail = cleanPowerShellMessage(
+      detail
+        .replace(/^Command failed:\s*.*?(?:-EncodedCommand|-Command|-File)\s+\S+(?:\s+\S+)*/i, '')
+        .replace(/-EncodedCommand\s+[A-Za-z0-9+/=]+/gi, '')
+    );
+  }
+  if (detail.length > 200) {
+    detail = `${detail.slice(0, 200)}…`;
+  }
+  if (detail) return `${actionLabel}失败：${detail}`;
+  if (error.code !== undefined && error.code !== null) return `${actionLabel}失败（退出码 ${error.code}）。`;
+  return `${actionLabel}失败。`;
 }
 
 export function createWindowsGuardWorkerClient({
@@ -302,11 +417,10 @@ export function createWindowsGuardWorkerClient({
     } catch (error) {
       await rm(configPath, { force: true }).catch(() => {});
       await rm(infoFile, { force: true }).catch(() => {});
-      const message = cleanPowerShellMessage(error.stderr || error.message || error);
-      if (error.code === 1223 || /ENVGUARD_UAC_CANCELLED|canceled|cancelled|取消|1223/i.test(message)) {
-        throw new Error('已取消管理员授权，本地防误连规则未变更。');
-      }
-      throw new Error(`启动本地防误连提权服务失败：${message}`);
+      throw new Error(formatPowerShellExecError(error, {
+        actionLabel: '启动本地防误连提权服务',
+        timeoutMessage: '等待管理员授权超时，本地防误连规则暂未生效；确认授权或开启保护后将自动重试。',
+      }));
     }
 
     const deadline = Date.now() + 15000;
@@ -345,9 +459,9 @@ export function createWindowsGuardWorkerClient({
     return starting;
   }
 
-  async function apply({ action, programs = [], quicPrograms = [], hostsContent }) {
+  async function apply({ action, programs = [], quicPrograms = [], blockStunDnsUdp = true, blockIpv6 = true, hostsContent }) {
     if (await isElevated()) {
-      const script = buildWindowsFirewallScript({ action, programs, quicPrograms, hostsPath, hostsContent });
+      const script = buildWindowsFirewallScript({ action, programs, quicPrograms, blockStunDnsUdp, blockIpv6, hostsPath, hostsContent });
       await runWindowsGuardScriptDirect(script, { exec });
       return;
     }
@@ -357,7 +471,7 @@ export function createWindowsGuardWorkerClient({
       method: 'POST',
       urlPath: '/apply',
       headers: { 'X-EnvGuard-Worker-Token': current.token },
-      body: { action, programs, quicPrograms, hostsContent },
+      body: { action, programs, quicPrograms, blockStunDnsUdp, blockIpv6, hostsContent },
       timeoutMs: 45000,
     });
     if (!response.ok) {
@@ -383,9 +497,31 @@ export function createWindowsGuardWorkerClient({
     }
   }
 
+  async function readFirewallDrops(sinceMs = 0) {
+    const safeSince = Number.isFinite(sinceMs) && sinceMs > 0 ? Math.floor(sinceMs) : 0;
+    if (session) {
+      try {
+        const response = await requestImpl({
+          port: session.port,
+          method: 'GET',
+          urlPath: `/firewall-drops?since=${safeSince}`,
+          headers: { 'X-EnvGuard-Worker-Token': session.token },
+          timeoutMs: 4000,
+        });
+        if (response.ok && Array.isArray(response.json?.items)) {
+          return response.json.items;
+        }
+      } catch {
+        // 忽略读取失败，回退本进程读取
+      }
+    }
+    return readWindowsFirewallDrops({ platform: 'win32', sinceMs: safeSince }).catch(() => []);
+  }
+
   return {
     apply,
     shutdown,
+    readFirewallDrops,
     hasSession: () => Boolean(session),
   };
 }
@@ -408,11 +544,10 @@ async function runWindowsGuardScript(scriptContent, { exec = execFileAsync } = {
       timeout: 60000,
     });
   } catch (error) {
-    const message = String(error.stderr || error.message || error);
-    if (/canceled|cancelled|取消|1223/i.test(message)) {
-      throw new Error('已取消管理员授权，本地防误连规则未变更。');
-    }
-    throw new Error(`执行本地防误连系统操作失败：${message.trim()}`);
+    throw new Error(formatPowerShellExecError(error, {
+      actionLabel: '执行本地防误连系统操作',
+      timeoutMessage: '等待管理员授权或执行防误连脚本超时，本地防误连规则暂未生效。',
+    }));
   } finally {
     await rm(scriptPath, { force: true }).catch(() => {});
   }
@@ -451,6 +586,10 @@ export function createLocalGuard({
   let active = false;
   let lastError = null;
   let lastTargets = [];
+  const initialSettings = stateDir ? readLocalGuardSettings(stateDir) : { lockOnExit: true, blockIpv6: true, blockStunDnsUdp: true };
+  let lockOnExit = initialSettings.lockOnExit;
+  let blockIpv6 = initialSettings.blockIpv6;
+  let blockStunDnsUdp = initialSettings.blockStunDnsUdp;
   const useMacService = platform === 'darwin' && hostsPath === defaultHostsPath('darwin') && writePosixHosts === writeHostsPosix;
   async function applyMacGuard(blocked) {
     if (!await configureMacGuard(blocked, blocked ? resolveDomains() : [])) {
@@ -487,6 +626,8 @@ export function createLocalGuard({
         action,
         programs,
         quicPrograms,
+        blockStunDnsUdp,
+        blockIpv6,
         hostsPath,
         hostsContent,
       });
@@ -494,13 +635,15 @@ export function createLocalGuard({
       return;
     }
     if (workerClient) {
-      await workerClient.apply({ action, programs, quicPrograms, hostsContent });
+      await workerClient.apply({ action, programs, quicPrograms, blockStunDnsUdp, blockIpv6, hostsContent });
       return;
     }
     const script = buildWindowsFirewallScript({
       action,
       programs,
       quicPrograms,
+      blockStunDnsUdp,
+      blockIpv6,
       hostsPath,
       hostsContent,
     });
@@ -528,6 +671,9 @@ export function createLocalGuard({
     return {
       enabled: true,
       active,
+      lockOnExit,
+      blockIpv6,
+      blockStunDnsUdp,
       platform,
       supportsFirewall: platform === 'win32',
       supportsHosts: platform === 'win32' || platform === 'darwin' || platform === 'linux',
@@ -627,9 +773,13 @@ export function createLocalGuard({
     }
   }
 
-  async function shutdown() {
+  async function shutdown({ keepEngaged = lockOnExit } = {}) {
     try {
-      await release();
+      if (keepEngaged) {
+        await engage();
+      } else {
+        await release();
+      }
     } finally {
       try {
         await gatekeeper?.stop();
@@ -639,13 +789,60 @@ export function createLocalGuard({
     }
   }
 
+  async function setLockOnExit(value) {
+    const next = value === true;
+    if (stateDir) {
+      const current = readLocalGuardSettings(stateDir);
+      await saveLocalGuardSettings(stateDir, { ...current, lockOnExit: next });
+    }
+    lockOnExit = next;
+    return lockOnExit;
+  }
+
+  async function setBlockIpv6(value) {
+    const next = value !== false;
+    if (stateDir) {
+      const current = readLocalGuardSettings(stateDir);
+      await saveLocalGuardSettings(stateDir, { ...current, blockIpv6: next });
+    }
+    blockIpv6 = next;
+    return blockIpv6;
+  }
+
+  async function setBlockStunDnsUdp(value) {
+    const next = value !== false;
+    if (stateDir) {
+      const current = readLocalGuardSettings(stateDir);
+      await saveLocalGuardSettings(stateDir, { ...current, blockStunDnsUdp: next });
+    }
+    blockStunDnsUdp = next;
+    return blockStunDnsUdp;
+  }
+
+  async function readFirewallDrops(sinceMs = 0) {
+    if (platform !== 'win32') return [];
+    const safeSince = Number.isFinite(sinceMs) && sinceMs > 0 ? Math.floor(sinceMs) : 0;
+    if (workerClient?.readFirewallDrops) {
+      const items = await workerClient.readFirewallDrops(safeSince).catch(() => []);
+      if (items.length > 0) return items;
+    }
+    return readWindowsFirewallDrops({ platform, sinceMs: safeSince }).catch(() => []);
+  }
+
   return {
     inspect,
     engage,
     release,
     syncQuicGuard: ({ canUnblock = () => true } = {}) => release({ force: true, canUnblock, blockQuic: true }),
     blockProxy: () => gatekeeper?.setBlocked(true),
+    readFirewallDrops,
     shutdown,
+    getLockOnExit: () => lockOnExit,
+    setLockOnExit,
+    getBlockIpv6: () => blockIpv6,
+    setBlockIpv6,
+    getBlockStunDnsUdp: () => blockStunDnsUdp,
+    setBlockStunDnsUdp,
     isEnabled: () => true,
   };
 }

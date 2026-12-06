@@ -201,3 +201,11 @@ test('Windows 系统代理注册表值允许自带协议前缀', () => {
   const off = systemProxyStatus({ platform: 'win32', run: (command, args) => (args[args.length - 1] === 'ProxyEnable' ? 'ProxyEnable    REG_DWORD    0x0' : 'ProxyServer    REG_SZ    http://127.0.0.1:7890') });
   assert.equal(off.state, 'disabled');
 });
+
+test('虚拟网卡（TUN）就绪时优先走系统路由，高于系统代理与历史手动端口', async (t) => {
+  const stateDir = await mkdtemp(path.join(tmpdir(), 'checkcc-tun-prio-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  await writeFile(path.join(stateDir, 'external-proxy.json'), JSON.stringify({ mode: 'custom', address: 'http://127.0.0.1:7890' }));
+  assert.equal(selectedProxy({ stateDir, env: {}, providedSystemProxy: 'http://127.0.0.1:27890', tunReady: true }), null);
+  assert.equal(selectedProxy({ stateDir, env: {}, providedSystemProxy: 'http://127.0.0.1:27890', tunReady: false }).url.origin, 'http://127.0.0.1:7890');
+});

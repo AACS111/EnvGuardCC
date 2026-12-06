@@ -37,7 +37,7 @@
     if (document.getElementById('tab-network')) throw new Error('Unexpected standalone network tab');
     await until(() => {
       const dialog = document.querySelector('dialog.workspace-settings[open]');
-      return dialog?.querySelector('input#external-proxy-address') && [...dialog.querySelectorAll('button')].some(button => ['扫描本机端口', 'Scan local ports'].includes(button.textContent.trim()) && !button.disabled);
+      return dialog && [...dialog.querySelectorAll('button')].some(button => ['检测出口', 'Check exit'].includes(button.textContent.trim()) && !button.disabled);
     }, 'external proxy controls');
     const result = { passed: true, title: document.title, stylesheets: document.styleSheets.length, helper: true, gateway: true, bridge: true, externalProxy: true, controls: { loginToggleEnabled: !loginToggle.disabled, startupToggleEnabled: !toggle.disabled, resetEnabled: !resetButton.disabled, savedAndRestored: true }, unrelatedPluginDenied: pluginDenied, nodeIntegration: false };
     await window.__TAURI_INTERNALS__.invoke('smoke_result', { result });
