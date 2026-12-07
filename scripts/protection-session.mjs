@@ -8,8 +8,8 @@ const AUTO_ADAPT_LIMIT = 5;
 
 // One durable baseline per activation. Re-adaptation must never replace it.
 export class ProtectionSession {
-  constructor({ stateDir, snapshot, apply, restore, detect, test, intervalMs = 60000, canTest = () => true, beforeActivate = async () => {}, afterApply = async () => {}, beforeRestore = async () => {}, beforeTest = async () => {}, afterStop = async () => {}, tunStatus }) {
-    Object.assign(this, { snapshot, apply, restore, detect, test, intervalMs, canTest, beforeActivate, afterApply, beforeRestore, beforeTest, afterStop, tunStatus });
+  constructor({ stateDir, snapshot, apply, restore, detect, test, intervalMs = 60000, canTest = () => true, beforeActivate = async () => {}, afterApply = async () => {}, beforeRestore = async () => {}, beforeTest = async () => {}, afterStop = async () => {}, onStarted = () => {}, onStopped = () => {}, onExitChanged = () => {}, tunStatus }) {
+    Object.assign(this, { snapshot, apply, restore, detect, test, intervalMs, canTest, beforeActivate, afterApply, beforeRestore, beforeTest, afterStop, onStarted, onStopped, onExitChanged, tunStatus });
     this.file = path.join(stateDir, 'protection-session.json');
     this.preferenceFile = path.join(stateDir, 'protection-preference.json');
     this.desiredEnabled = false;
@@ -135,6 +135,7 @@ export class ProtectionSession {
       this.state.phase = this.state.issues.length ? 'partial' : 'active';
       this.event('模拟保护已启动，已按当前出口应用适配配置');
       this.schedule();
+      try { await this.onStarted(this.state.target); } catch { /* monitor errors must not break activation */ }
       return this.report();
     } catch (error) {
       this.state.issues.push(error.message);
@@ -241,11 +242,13 @@ export class ProtectionSession {
         }
         finally { this.applying = null; }
         if (!current()) return;
+        const previousTarget = this.state.target;
         this.state.target = target;
         this.state.issues = issues;
         this.state.testState = 'pending'; this.state.testError = null;
         this.state.phase = issues.length ? 'partial' : 'active';
         this.event(`检测到出口变化（${changed.join(' / ')}），已自动按最新出口重新适配`);
+        try { await this.onExitChanged(previousTarget, target, changed); } catch { /* monitor errors must not break testing */ }
         // 继续走下面的实际检测：用新配置立刻验证，不留空一轮结果。
       }
       const result = await Promise.race([this.test({ signal: controller.signal }), cancelled]);
@@ -334,9 +337,11 @@ export class ProtectionSession {
       await rm(this.file, { force: true }); this.pending = null;
       this.state.phase = 'idle'; this.state.issues = []; this.state.alarm = false; this.state.score = null;
       this.event('模拟保护已关闭，本次改动已自动恢复');
+      try { await this.onStopped(options); } catch { /* monitor errors must not break stop */ }
     } catch (error) {
       this.state.phase = 'restore_failed'; this.state.issues = [error.message];
       this.event('自动恢复未完成：' + error.message);
+      try { await this.onStopped({ ...options, restoreFailed: true }); } catch { /* ignore */ }
     }
   }
   cancelActiveWork() {

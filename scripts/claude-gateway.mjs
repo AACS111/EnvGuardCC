@@ -11,6 +11,8 @@ import { collectEdgeTrace, collectNetworkDiagnostics, extractClientClues, transp
 import { readExitHistory, recordExit } from "./exit-history.mjs";
 import { userAgentPlatform } from "../src/detection/environment-profile.mjs";
 import { createUpdateChecker } from "./app-updates.mjs";
+import { createSubscriptionLoader } from "./claude-subscriptions.mjs";
+import { scrubAnthropicMessagesPayload } from "./metadata-scrubber.mjs";
 /**
  * 声明面归一化：UA 与 Client Hints 必须自洽。
  * 只修正矛盾，不伪造平台——韩国用户同样使用 Windows，伪造成 macOS 只会与 UA/TLS 指纹冲突。
@@ -128,7 +130,7 @@ function sendJson(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
-export function createGateway({ upstreamBase = "https://api.anthropic.com", profileFile = defaultProfile, stateDir = defaultStateDir, collect = collectNetworkDiagnostics, cacheMs = 15000, updates = createUpdateChecker() } = {}) {
+export function createGateway({ upstreamBase = "https://api.anthropic.com", profileFile = defaultProfile, stateDir = defaultStateDir, collect = collectNetworkDiagnostics, cacheMs = 15000, updates = createUpdateChecker(), subscriptions = createSubscriptionLoader() } = {}) {
   const upstream = new URL(upstreamBase);
   if (!["http:", "https:"].includes(upstream.protocol) || upstream.username || upstream.password || upstream.search || upstream.hash) throw new Error("CHECKCC_UPSTREAM 必须是无凭证、无查询参数的 HTTP(S) 地址。");
   const probeTargets = new Map();
@@ -138,6 +140,13 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
   let lastRequest = null;
   let lastFailure = null;
   let lastDiagnostics = null;
+  const metadataScrub = {
+    scannedCount: 0,
+    scrubbedCount: 0,
+    bytesRemoved: 0,
+    lastScrubbedAt: null,
+    lastRemoved: [],
+  };
   const select = () => selectedProxy({ stateDir });
   const pendingDiagnostics = new Map();
   const networkDiagnostics = async (proxy, key) => {
@@ -172,11 +181,16 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
           response.writeHead(204); return response.end();
         }
         if (request.headers["x-checkcc-client"] !== "gateway-ui") return sendJson(response, 403, { error: "缺少诊断客户端标识。" });
-        if (!["/__checkcc/status", "/__checkcc/updates", "/__checkcc/diagnostics", "/__checkcc/cloak", "/__checkcc/simulation", "/__checkcc/message-probe", "/__checkcc/browser-probe"].includes(pathname)) return sendJson(response, 404, { error: "未知诊断接口。" });
+        if (!["/__checkcc/status", "/__checkcc/updates", "/__checkcc/subscriptions", "/__checkcc/diagnostics", "/__checkcc/cloak", "/__checkcc/simulation", "/__checkcc/message-probe", "/__checkcc/browser-probe"].includes(pathname)) return sendJson(response, 404, { error: "未知诊断接口。" });
         if (pathname === "/__checkcc/updates") {
           if (request.method !== "GET") return sendJson(response, 405, { error: "更新检查仅允许 GET。" });
           const force = new URL(rawPath, "http://127.0.0.1").searchParams.get("force") === "1";
           return sendJson(response, 200, await updates.check({ force }));
+        }
+        if (pathname === "/__checkcc/subscriptions") {
+          if (request.method !== "GET") return sendJson(response, 405, { error: "订阅套餐读取仅允许 GET。" });
+          const force = new URL(rawPath, "http://127.0.0.1").searchParams.get("force") === "1";
+          return sendJson(response, 200, await subscriptions.read({ force }));
         }
         if (pathname === "/__checkcc/browser-probe") {
           if (request.method !== "GET") return sendJson(response, 405, { error: "浏览器接收端仅允许 GET。" });
@@ -252,6 +266,7 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
           // 声明面自洽情况：只报事实，不参与打分；矛盾时用户能直接看见是哪一项。
           headerAlignment: lastRequest ? headerConsistency(lastRequest.headers) : null,
           cloak: { ...cloakState(), enabled: cloaked.enabled && Boolean(profile), target: profile },
+          metadataScrub: { ...metadataScrub, enabled: cloaked.enabled },
         };
         if (pathname === "/__checkcc/diagnostics") {
           const signalId = new URL(rawPath, "http://localhost").searchParams.get("signal");
@@ -303,6 +318,75 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
       try { transport = requestTransport(target, select); }
       catch (error) { return sendJson(response, 502, { error: error.message }); }
       if (!isSimulation && profile && cloaked.enabled) rewrites += 1;
+
+      const contentType = String(request.headers["content-type"] ?? "").toLowerCase();
+      const contentEncoding = String(request.headers["content-encoding"] ?? "").trim();
+      const declaredLength = Number(request.headers["content-length"] ?? 0);
+      const maxScrubBodyBytes = 32 * 1024 * 1024;
+      const shouldInspectBody = isClaudeRequest
+        && cloaked.enabled
+        && contentType.includes("application/json")
+        && !contentEncoding
+        && (!Number.isFinite(declaredLength) || declaredLength <= maxScrubBodyBytes);
+
+      let bufferedBody = null;
+      if (shouldInspectBody) {
+        const chunks = [];
+        let totalBytes = 0;
+        let overflowed = false;
+        for await (const chunk of request) {
+          totalBytes += chunk.length;
+          if (totalBytes > maxScrubBodyBytes) {
+            overflowed = true;
+            chunks.push(chunk);
+            break;
+          }
+          chunks.push(chunk);
+        }
+        if (!overflowed) {
+          const rawBody = Buffer.concat(chunks);
+          const scrub = scrubAnthropicMessagesPayload(rawBody);
+          if (scrub.attachmentsScanned > 0) {
+            metadataScrub.scannedCount += scrub.attachmentsScanned;
+          }
+          if (scrub.changed) {
+            metadataScrub.scrubbedCount += scrub.attachmentsScrubbed;
+            metadataScrub.bytesRemoved += scrub.bytesRemoved;
+            metadataScrub.lastScrubbedAt = new Date().toISOString();
+            metadataScrub.lastRemoved = scrub.removed.slice(0, 16);
+            outbound["content-length"] = String(scrub.body.length);
+            bufferedBody = scrub.body;
+          } else {
+            bufferedBody = rawBody;
+          }
+        } else {
+          // 超过 32MB 上限时流式续传，不阻断正常请求。
+          const prefix = Buffer.concat(chunks);
+          const proxy = transportRequest(target, { method: request.method, headers: outbound, signal: AbortSignal.timeout(120000) }, (upstreamResponse) => {
+            record.status = upstreamResponse.statusCode ?? null;
+            record.elapsedMs = Date.now() - started;
+            record.tls = target.protocol === "https:" ? { authorized: upstreamResponse.socket.authorized === true, protocol: upstreamResponse.socket.getProtocol?.() ?? null } : null;
+            if (isClaudeRequest) { lastRequest = record; lastFailure = null; lastClues = extractClientClues(request.headers); }
+            const responseHeaders = { ...upstreamResponse.headers };
+            const hopHeaders = String(responseHeaders.connection ?? "").toLowerCase().split(",").map((key) => key.trim());
+            for (const key of ["transfer-encoding", "connection", "keep-alive", "upgrade", "proxy-authenticate", "proxy-authorization", "te", "trailer", ...hopHeaders]) delete responseHeaders[key];
+            response.writeHead(upstreamResponse.statusCode || 502, responseHeaders);
+            upstreamResponse.on("error", () => response.destroy());
+            upstreamResponse.pipe(response);
+          }, transport.proxy);
+          proxy.on("error", (error) => {
+            if (isClaudeRequest) lastFailure = { at: new Date().toISOString(), error: error.code ?? "UPSTREAM_ERROR" };
+            if (!response.headersSent) sendJson(response, 502, { error: `网关无法连接上游：${error.code ?? "UPSTREAM_ERROR"}` });
+            else response.destroy();
+          });
+          proxy.write(prefix);
+          request.pipe(proxy);
+          request.on("aborted", () => proxy.destroy());
+          response.on("close", () => { if (!response.writableEnded) proxy.destroy(); });
+          return;
+        }
+      }
+
       const proxy = transportRequest(target, { method: request.method, headers: outbound, signal: AbortSignal.timeout(120000) }, (upstreamResponse) => {
         record.status = upstreamResponse.statusCode ?? null;
         record.elapsedMs = Date.now() - started;
@@ -320,7 +404,11 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
         if (!response.headersSent) sendJson(response, 502, { error: `网关无法连接上游：${error.code ?? "UPSTREAM_ERROR"}` });
         else response.destroy();
       });
-      request.pipe(proxy);
+      if (bufferedBody !== null) {
+        proxy.end(bufferedBody);
+      } else {
+        request.pipe(proxy);
+      }
       request.on("aborted", () => proxy.destroy());
       response.on("close", () => { if (!response.writableEnded) proxy.destroy(); });
     } catch {

@@ -249,6 +249,10 @@ a {
 .claude-reset-dialog__reminder-title { font-weight: 600; color: var(--repair-text); }
 .claude-reset-dialog__reminder-detail { color: var(--repair-muted); }
 .claude-reset-dialog__reminder-list code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: var(--repair-text); overflow-wrap: anywhere; word-break: break-all; }
+.claude-reset-dialog__reminder-script { margin-top: 6px; padding: 8px 10px; border: 1px solid var(--repair-border); border-radius: 8px; background: color-mix(in srgb, var(--repair-surface) 65%, transparent); display: grid; gap: 6px; }
+.claude-reset-dialog__reminder-script-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; font-weight: 600; color: var(--repair-muted); }
+.claude-reset-dialog__copy-btn { padding: 2px 8px; font-size: 11.5px; line-height: 1.4; min-height: 24px; }
+.claude-reset-dialog__reminder-script pre { margin: 0; white-space: pre-wrap; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; line-height: 1.45; color: var(--repair-text); }
 .claude-reset-dialog__success { margin: 0; padding: 12px 14px; border: 1px solid var(--repair-accent); border-radius: 10px; background: var(--repair-surface); color: var(--repair-text); font-size: 13px; line-height: 1.5; display: grid; gap: 4px; }
 .claude-reset-dialog__success p { margin: 0; color: var(--repair-muted); }
 .claude-reset-dialog__cleared-count { font-size: 12px; }

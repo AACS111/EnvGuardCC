@@ -66,7 +66,10 @@ export function DesktopSettingsFields({ locale }: { locale: LocaleCode; protecti
   ] as const;
 
   return <>{rows.map(([key, label, hint]) => <div key={key}>
-    <dt title={hint}>{label}</dt>
+    <dt>
+      {label}
+      <div className="workspace-meta">{hint}</div>
+    </dt>
     <dd><label className="workspace-monitor" title={!settings ? text('仅桌面应用可设置', 'Available in the desktop app') : hint}>
       <input type="checkbox" role="switch" aria-label={label} checked={Boolean(settings?.[key])}
         disabled={!settings || saving || resetting || key === 'openAtLogin' && !settings.canOpenAtLogin}

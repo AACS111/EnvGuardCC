@@ -1,6 +1,13 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  checkPostResetRequest,
+  rotatePostResetProfileRequest,
+  snapshotPostResetRequest,
+  updateExitPolicyRequest,
+  type PostResetCheckResult,
+} from '@/detection/anti-ban';
 import type { LocaleCode } from '@/i18n/messages';
 import { isDialogBackdropEvent } from './RepairDialog';
 
@@ -16,6 +23,8 @@ export type ManualReminder = {
   title: string;
   detail: string;
   path?: string;
+  command?: string;
+  commandLabel?: string;
 };
 export type ResetCategoryPreview = {
   paths: string[];
@@ -27,6 +36,7 @@ export type MsixPackageInfo = {
   packageFamilyName?: string | null;
   packageFullName?: string | null;
   version?: string | null;
+  resetSupported?: boolean;
 };
 export type ResetPreviewResponse = {
   previewToken?: string;
@@ -85,7 +95,40 @@ export function ClaudeResetDialog({ locale, onClose, onComplete, previewReset, e
   const [executing, setExecuting] = useState(false);
   const [preview, setPreview] = useState<ResetPreviewResponse | null>(null);
   const [completedResult, setCompletedResult] = useState<ResetExecutionResult | null>(null);
+  const [postResetCheck, setPostResetCheck] = useState<PostResetCheckResult | null>(null);
+  const [postResetBusy, setPostResetBusy] = useState(false);
+  const [rotatedInfo, setRotatedInfo] = useState<{ name: string; windowSize: { width: number; height: number } } | null>(null);
+  const [anchorCleared, setAnchorCleared] = useState(false);
+  const [postResetError, setPostResetError] = useState('');
   const [error, setError] = useState('');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (copyTimer.current) clearTimeout(copyTimer.current);
+  }, []);
+
+  const copyCommand = useCallback(async (id: string, command: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(command);
+      } else {
+        const area = document.createElement('textarea');
+        area.value = command;
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        document.execCommand('copy');
+        document.body.removeChild(area);
+      }
+      setCopiedId(id);
+      if (copyTimer.current) clearTimeout(copyTimer.current);
+      copyTimer.current = setTimeout(() => setCopiedId(current => (current === id ? null : current)), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  }, []);
 
   const loadPreview = useCallback(async () => {
     setLoading(true);
@@ -96,7 +139,7 @@ export function ClaudeResetDialog({ locale, onClose, onComplete, previewReset, e
       setPreview(result);
       setScope(prev => ({
         ...prev,
-        resetMsixApp: Boolean(result.msixPackage?.installed),
+        resetMsixApp: Boolean(result.msixResetAvailable ?? (result.msixPackage?.installed && result.msixPackage?.resetSupported !== false)),
         wslClaudeCode: (result.wslDistros?.length ?? 0) > 0 ? prev.wslClaudeCode : false,
       }));
     } catch (failure) {
@@ -120,8 +163,9 @@ export function ClaudeResetDialog({ locale, onClose, onComplete, previewReset, e
 
   const categories = preview?.categories;
   const msixInstalled = Boolean(preview?.msixPackage?.installed);
+  const msixResetAvailable = Boolean(preview?.msixResetAvailable ?? (msixInstalled && preview?.msixPackage?.resetSupported !== false));
   const wslDistros = preview?.wslDistros ?? [];
-  const effectiveMsixChecked = msixInstalled && scope.resetMsixApp;
+  const effectiveMsixChecked = msixResetAvailable && scope.resetMsixApp;
   const effectiveWslChecked = wslDistros.length > 0 && scope.wslClaudeCode;
 
   const selectedItemCount = categories
@@ -223,11 +267,78 @@ export function ClaudeResetDialog({ locale, onClose, onComplete, previewReset, e
               <span className="claude-reset-dialog__reminder-title">{item.title}</span>
               <span className="claude-reset-dialog__reminder-detail">{item.detail}</span>
               {item.path ? <code>{item.path}</code> : null}
+              {item.command ? (
+                <div className="claude-reset-dialog__reminder-script">
+                  <div className="claude-reset-dialog__reminder-script-bar">
+                    <span>{item.commandLabel || text('手动清理脚本', 'Manual cleanup script')}</span>
+                    <button
+                      type="button"
+                      className="repair-button repair-button--quiet claude-reset-dialog__copy-btn"
+                      onClick={() => void copyCommand(item.id, item.command!)}
+                    >
+                      {copiedId === item.id ? text('已复制', 'Copied') : text('复制脚本', 'Copy script')}
+                    </button>
+                  </div>
+                  <pre><code>{item.command}</code></pre>
+                </div>
+              ) : null}
             </li>
           ))}
         </ul>
       </section>
     );
+  };
+
+  const refreshPostResetCheck = useCallback(async () => {
+    setPostResetBusy(true);
+    setPostResetError('');
+    try {
+      const check = await checkPostResetRequest();
+      setPostResetCheck(check);
+    } catch (failure) {
+      setPostResetError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setPostResetBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!completedResult) return;
+    let alive = true;
+    void snapshotPostResetRequest()
+      .catch(() => null)
+      .then(() => checkPostResetRequest())
+      .then((check) => {
+        if (alive) setPostResetCheck(check);
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [completedResult]);
+
+  const handleRotateProfile = async () => {
+    setPostResetBusy(true);
+    setPostResetError('');
+    try {
+      const res = await rotatePostResetProfileRequest();
+      setRotatedInfo({ name: res.rotated.name, windowSize: res.windowSize });
+    } catch (failure) {
+      setPostResetError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setPostResetBusy(false);
+    }
+  };
+
+  const handleClearAnchor = async () => {
+    setPostResetBusy(true);
+    setPostResetError('');
+    try {
+      await updateExitPolicyRequest({ clearAnchor: true });
+      setAnchorCleared(true);
+    } catch (failure) {
+      setPostResetError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setPostResetBusy(false);
+    }
   };
 
   return (
@@ -284,6 +395,46 @@ export function ClaudeResetDialog({ locale, onClose, onComplete, previewReset, e
                 )}
               </p>
             ) : null}
+            <section className="workspace-settings-group" aria-label={text('新环境检查清单', 'New Environment Checklist')}>
+              <h3>{text('新环境检查清单（防封号闭环）', 'New Environment Checklist')}</h3>
+              {postResetCheck?.collided ? (
+                <div className="claude-reset-dialog__alert" role="alert">
+                  <strong>{text('高危警告：旧出口 IP 撞车！', 'CRITICAL: Old Exit IP Collision!')}</strong>
+                  <p>{postResetCheck.warning}</p>
+                </div>
+              ) : postResetCheck?.currentIp ? (
+                <p className="workspace-meta">
+                  {text(
+                    `当前出口 IP (${postResetCheck.currentIp}) 未命中重置前历史出口快照（共记录 ${postResetCheck.previousIps.length} 个旧 IP）。`,
+                    `Current exit IP (${postResetCheck.currentIp}) does not collide with ${postResetCheck.previousIps.length} pre-reset historical IP(s).`
+                  )}
+                </p>
+              ) : (
+                <p className="workspace-meta">
+                  {text('请先切换至全新代理节点，再点击下方按钮核对当前出口是否与重置前旧 IP 重合。', 'Switch to a fresh proxy node, then verify that your new exit IP does not match pre-reset IPs.')}
+                </p>
+              )}
+              <div className="workspace-proxy-actions" style={{ flexWrap: 'wrap', marginTop: 8 }}>
+                <button type="button" className="repair-button" disabled={postResetBusy} onClick={() => void refreshPostResetCheck()}>
+                  {text('重新核对出口 IP 撞车', 'Re-check exit IP collision')}
+                </button>
+                <button type="button" className="repair-button repair-button--primary" disabled={postResetBusy} onClick={() => void handleRotateProfile()}>
+                  {text('轮换新浏览器 Profile 与随机窗口尺寸', 'Rotate browser profile & window size')}
+                </button>
+                <button type="button" className="repair-button" disabled={postResetBusy} onClick={() => void handleClearAnchor()}>
+                  {anchorCleared ? text('旧锚点已清除（下次开启自动绑定新出口）', 'Old anchor cleared') : text('清除旧出口锚点以重新锚定', 'Clear old exit anchor')}
+                </button>
+              </div>
+              {rotatedInfo && (
+                <p className="workspace-meta" role="status" style={{ marginTop: 6 }}>
+                  {text(
+                    `已切换至全新受管配置「${rotatedInfo.name}」，随机窗口尺寸：${rotatedInfo.windowSize.width}×${rotatedInfo.windowSize.height}。关闭弹窗后请重新运行环境检测。`,
+                    `Switched to new profile "${rotatedInfo.name}" with window size ${rotatedInfo.windowSize.width}×${rotatedInfo.windowSize.height}. Run environment checks after closing.`
+                  )}
+                </p>
+              )}
+              {postResetError && <p className="claude-reset-dialog__alert" role="alert">{postResetError}</p>}
+            </section>
             {renderManualReminders(completedResult.manualReminders ?? [], true)}
           </>
         ) : (
@@ -363,36 +514,45 @@ export function ClaudeResetDialog({ locale, onClose, onComplete, previewReset, e
                         <input
                           type="checkbox"
                           checked={effectiveMsixChecked}
-                          disabled={executing || !msixInstalled}
+                          disabled={executing || !msixResetAvailable}
                           onChange={event => setScope(prev => ({ ...prev, resetMsixApp: event.target.checked }))}
                         />
                         <span className="claude-reset-group__heading">
                           <strong>{text('重置 Store 版 Claude MSIX 沙箱（Reset-AppxPackage）', 'Reset Store Claude MSIX Sandbox (Reset-AppxPackage)')}</strong>
                           <span className="claude-reset-group__count">
-                            {msixInstalled
+                            {msixResetAvailable
                               ? text(`已检测到 ${preview?.msixPackage?.packageFamilyName || 'Claude_pzs8sxrjxfjjc'}`, `Detected ${preview?.msixPackage?.packageFamilyName || 'Claude_pzs8sxrjxfjjc'}`)
-                              : text('未检测到 Store 版包', 'Store package not detected')}
+                              : msixInstalled
+                                ? text('当前系统不支持自动重置', 'Auto-reset unsupported on this Windows version')
+                                : text('未检测到 Store 版包', 'Store package not detected')}
                           </span>
                         </span>
                       </label>
                       <p className="claude-reset-group__desc">
                         {text(
-                          '授权后通过 PowerShell 执行 Get-AppxPackage -Name Claude | Reset-AppxPackage，清理 MSIX 沙箱、SystemAppData\\Helium\\User.dat 及联接残留并保留应用本体；若系统版本不支持将自动回退并保留手动重置提示。',
-                          'With your confirmation, runs Get-AppxPackage -Name Claude | Reset-AppxPackage to clear the MSIX sandbox, SystemAppData\\Helium\\User.dat, and junctions while preserving the installed app; falls back to manual instructions if unsupported.',
+                          '授权后通过 PowerShell 执行 Reset-AppxPackage，清理 MSIX 沙箱、SystemAppData\\Helium\\User.dat 及联接残留并保留应用本体；若系统版本不支持（如 Windows 10）将自动禁用并保留手动重置提示。',
+                          'With your confirmation, runs Reset-AppxPackage via PowerShell to clear the MSIX sandbox, SystemAppData\\Helium\\User.dat, and junctions while preserving the installed app; automatically disabled with manual instructions if unsupported (e.g., Windows 10).',
                         )}
                       </p>
-                      {msixInstalled && (categories.claudeDesktop?.runningProcesses?.length ?? 0) > 0 ? (
+                      {msixResetAvailable && (categories.claudeDesktop?.runningProcesses?.length ?? 0) > 0 ? (
                         <p className="claude-reset-group__running">
                           {text(`正在运行：${categories.claudeDesktop.runningProcesses.join('、')}`, `Running: ${categories.claudeDesktop.runningProcesses.join(', ')}`)}
                         </p>
                       ) : null}
-                      {msixInstalled ? (
+                      {msixResetAvailable ? (
                         <ul className="claude-reset-group__list">
                           <li>
                             <span className="claude-reset-group__tag">{text('PowerShell 应用包重置', 'PowerShell package reset')}</span>
                             <code>{preview?.msixPackage?.packageFamilyName || 'Claude_pzs8sxrjxfjjc'}</code>
                           </li>
                         </ul>
+                      ) : msixInstalled ? (
+                        <p className="claude-reset-group__empty">
+                          {text(
+                            `已检测到 Store 版 Claude（${preview?.msixPackage?.packageFamilyName || 'Claude_pzs8sxrjxfjjc'}），但当前 Windows 版本不包含 Reset-AppxPackage 命令（常见于 Windows 10）。普通清理不受影响，清理完成后请按下方提示在「Windows 设置 → 应用 → Claude → 高级选项」中手动点击「重置」。`,
+                            `Detected Store Claude (${preview?.msixPackage?.packageFamilyName || 'Claude_pzs8sxrjxfjjc'}), but this Windows version does not include Reset-AppxPackage (common on Windows 10). Regular cleanup still runs normally; afterwards, reset Claude manually under Windows Settings → Apps → Claude → Advanced options.`,
+                          )}
+                        </p>
                       ) : (
                         <p className="claude-reset-group__empty">{text('仅在检测到已安装 Microsoft Store 版 Claude（Claude_pzs8sxrjxfjjc）时可用。', 'Enabled only when Microsoft Store Claude (Claude_pzs8sxrjxfjjc) is installed.')}</p>
                       )}

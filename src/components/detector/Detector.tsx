@@ -13,6 +13,7 @@ import { signalPolicy, signalTestKind } from "@/detection/signal-policy";
 import { activeRuntimePolicy, synchronizeBrowserCloak, watchBrowserCloak, type BrowserCloakExecution } from "@/detection/environment-runtime";
 import { installRuntimePolicy, restoreRuntimePolicy } from "@/detection/runtime-policy.mjs";
 import { protectionRequest } from "@/detection/protection";
+import { fetchSessionMonitor, generateHealthReport, type SessionMonitorSnapshot } from "@/detection/session-monitor";
 import { proxyRequest } from "@/detection/external-proxy";
 import { buildGatewayCheck } from "@/detection/gateway-check";
 import { BrowserPickerDialog } from "./BrowserPickerDialog";
@@ -49,6 +50,7 @@ export function Detector({ locale = "zh" }: { locale?: LocaleCode }) {
   const [checkError, setCheckError] = useState("");
   // 浏览器迷惑层报告：未接入就是 null，界面把它显示成「未验证」而不是通过。
   const [browserCloak, setBrowserCloak] = useState<BrowserCloakExecution | null>(null);
+  const [sessionMonitor, setSessionMonitor] = useState<SessionMonitorSnapshot | null>(null);
   const [linkingBrowser, setLinkingBrowser] = useState(false);
   const [browserPickerOpen, setBrowserPickerOpen] = useState(false);
   const [detailSignalId, setDetailSignalId] = useState<string | null>(null);
@@ -398,8 +400,25 @@ export function Detector({ locale = "zh" }: { locale?: LocaleCode }) {
     } finally { setLinkingBrowser(false); }
   };
   useEffect(() => watchBrowserCloak((report) => setBrowserCloak(report)), []);
+  useEffect(() => {
+    if (!protection.connected) return;
+    let active = true;
+    const poll = () => {
+      void fetchSessionMonitor().then((snap) => { if (active) setSessionMonitor(snap); }).catch(() => {});
+    };
+    poll();
+    const timer = setInterval(poll, 5000);
+    return () => { active = false; clearInterval(timer); };
+  }, [protection.connected, protection.report?.enabled, protection.report?.phase]);
+  const handleGenerateHealthReport = useCallback(async () => {
+    const result = await generateHealthReport();
+    setSessionMonitor(result.snapshot);
+    return result;
+  }, []);
   return <>
     <ProtectionWorkspace error={checkError || protection.error} locale={locale} report={protection.report} connected={protection.connected} powerAction={powerAction} checking={manualChecking} busy={cloakBusy || transitioning} scores={scores} geo={exitGeo} target={target} baseline={baseline} browser={browserSignals} claude={claudeSignals} signals={allSignals} filter={filter} search={search} onFilter={setFilter} onSearch={setSearch} onToggle={() => void toggleProtection()} onStop={() => void toggleProtection(true)} onMonitor={(enabled, intervalMs) => { void protection.act("monitor", { enabled, intervalMs }).catch(() => {}); }} onRefresh={() => { void refreshProxy(); void recheck(); }} onRepair={() => { void protection.act("resume").catch(() => {}); }} onSelect={setDetailSignalId} proxyAddress={proxyAddress} onProxyAddress={onProxyAddress} onProxyChanged={onProxyChanged} browserCloak={browserCloak} linkingBrowser={linkingBrowser} onLinkBrowser={() => void linkBrowser()} onOpenBrowserPicker={() => setBrowserPickerOpen(true)}
+      sessionMonitor={sessionMonitor}
+      onGenerateHealthReport={handleGenerateHealthReport}
       onEnableTun={() => protection.act('enable-tun')}
       cards={<SignalTable signals={visibleSignals} browser={browserSignals} claude={claudeSignals} locale={locale} onSelect={setDetailSignalId} />} />
     {browserPickerOpen && <BrowserPickerDialog locale={locale} busy={transitioning} onClose={() => setBrowserPickerOpen(false)} onSaved={() => {}} onLink={async () => { await linkBrowser(); }} />}

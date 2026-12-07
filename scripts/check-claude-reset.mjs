@@ -564,22 +564,25 @@ test('Windows MSIX 一键 Reset-AppxPackage：成功时移除 Helium 手动提�
   assert.equal(result.complete, true);
   assert.equal(result.msixReset.attempted, true);
   assert.equal(result.msixReset.succeeded, true);
-  assert.ok(calls.some(c => c[0] === 'powershell.exe' && c.join(' ').includes('Get-AppxPackage -Name Claude | Reset-AppxPackage')));
+  assert.ok(calls.some(c => c[0] === 'powershell.exe' && c.join(' ').includes('$pkgs | Reset-AppxPackage')));
   assert.ok(result.cleared.some(item => item.includes('Claude_pzs8sxrjxfjjc')));
   assert.equal(result.manualReminders.some(r => r.id.startsWith('msix-helium:')), false);
   assert.equal(result.manualReminders.some(r => r.path === msixLocalState), false);
 
-  // 3. 系统不支持或 Reset-AppxPackage 抛错时回退，不阻塞其余清理并保留手动提示
+  // 3. 系统不支持或 Reset-AppxPackage 抛错时回退，不阻塞其余清理并保留手动提示（错误文案不含原始命令行/乱码）
   await mkdir(f.targets[0], { recursive: true });
   const mockFailRun = async (cmd, args) => {
     const commandText = args.join(' ');
     if (commandText.includes('ConvertTo-Json')) {
       return {
-        stdout: JSON.stringify([{ packageFamilyName: 'Claude_pzs8sxrjxfjjc', packageFullName: 'Claude_1.0.0.0_x64__pzs8sxrjxfjjc' }]),
+        stdout: JSON.stringify({
+          resetSupported: true,
+          packages: [{ packageFamilyName: 'Claude_pzs8sxrjxfjjc', packageFullName: 'Claude_1.0.0.0_x64__pzs8sxrjxfjjc' }],
+        }),
       };
     }
     if (commandText.includes('Reset-AppxPackage')) {
-      throw new Error("The term 'Reset-AppxPackage' is not recognized");
+      throw new Error("Command failed: powershell.exe -NoProfile -Command ... Reset-AppxPackage : \uFFFD\uFFFD + CategoryInfo : ObjectNotFound: (Reset-AppxPackage:String) [], CommandNotFoundException");
     }
     return { stdout: '0' };
   };
@@ -594,8 +597,53 @@ test('Windows MSIX 一键 Reset-AppxPackage：成功时移除 Helium 手动提�
   assert.equal(fallbackResult.complete, true);
   assert.equal(fallbackResult.msixReset.attempted, true);
   assert.equal(fallbackResult.msixReset.succeeded, false);
-  assert.match(fallbackResult.msixReset.error, /Reset-AppxPackage/);
+  assert.match(fallbackResult.msixReset.error, /当前 Windows 版本不支持 Reset-AppxPackage/);
+  assert.equal(fallbackResult.msixReset.error.includes('Command failed:'), false);
+  assert.equal(fallbackResult.msixReset.error.includes('\uFFFD'), false);
   assert.ok(fallbackResult.manualReminders.some(r => r.id.startsWith('msix-helium:') && r.detail.includes('回退')));
+
+  // 4. Windows 10 等预检即检测到 resetSupported=false：自动禁用 MSIX 一键重置，不报错、不调用 Reset-AppxPackage，并保留干净的手动提示
+  await mkdir(f.targets[0], { recursive: true });
+  let win10ResetCalled = false;
+  const mockWin10Run = async (cmd, args) => {
+    const commandText = args.join(' ');
+    if (commandText.includes('ConvertTo-Json')) {
+      return {
+        stdout: JSON.stringify({
+          resetSupported: false,
+          packages: [{ packageFamilyName: 'Claude_pzs8sxrjxfjjc', packageFullName: 'Claude_1.0.0.0_x64__pzs8sxrjxfjjc' }],
+        }),
+      };
+    }
+    if (commandText.includes('Reset-AppxPackage')) {
+      win10ResetCalled = true;
+      throw new Error('should not invoke Reset-AppxPackage when unsupported');
+    }
+    return { stdout: '0' };
+  };
+  const win10Reset = createClaudeReset({
+    ...f.options,
+    run: mockWin10Run,
+    detectMsix: () => detectWindowsMsixClaude({ platform: 'win32', run: mockWin10Run }),
+    resetMsix: () => resetWindowsMsixClaude({ platform: 'win32', run: mockWin10Run }),
+  });
+  const win10Plan = await win10Reset.preview({ browser: false, claudeDesktop: true, claudeCode: false, resetMsixApp: true });
+  assert.equal(win10Plan.msixPackage.installed, true);
+  assert.equal(win10Plan.msixPackage.resetSupported, false);
+  assert.equal(win10Plan.msixResetAvailable, false);
+  const win10Result = await win10Reset.reset(win10Plan);
+  assert.equal(win10Result.complete, true);
+  assert.equal(win10ResetCalled, false);
+  assert.equal(win10Result.msixReset.attempted, false);
+  const win10HeliumReminder = win10Result.manualReminders.find(r => r.id.startsWith('msix-helium:'));
+  assert.ok(win10HeliumReminder && !win10HeliumReminder.detail.includes('失败'));
+  assert.match(win10HeliumReminder.command || '', /ms-settings:appsfeatures/);
+  const win10WslReminder = win10Result.manualReminders.find(r => r.id === 'wsl-claude-data');
+  assert.ok(win10WslReminder);
+  assert.match(win10WslReminder.command || '', /wsl -l -q/);
+  const win10SymlinkReminder = win10Result.manualReminders.find(r => r.id.startsWith('skipped-symlink:'));
+  assert.ok(win10SymlinkReminder);
+  assert.match(win10SymlinkReminder.command || '', /Get-Item -LiteralPath/);
 });
 
 test('Windows WSL 清理：兼容 UTF-16LE 输出、过滤空白与 docker-desktop*、仅删除 ~/.claude 与 ~/.claude.json', async t => {

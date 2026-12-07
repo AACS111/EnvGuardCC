@@ -11,7 +11,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { windowsSystemExecutable } from './windows-timezone.mjs';
-import { buildWindowsFirewallRules, stripHostsBlock, hasHostsBlock } from './local-guard.mjs';
+import { buildWindowsFirewallRules, formatPowerShellExecError, stripHostsBlock, hasHostsBlock } from './local-guard.mjs';
+import { readWindowsFirewallDrops } from './session-monitor.mjs';
 
 const execFileAsync = promisify(execFile);
 const MAX_BODY_BYTES = 512 * 1024;
@@ -23,8 +24,8 @@ function sanitizePrograms(list) {
     : [];
 }
 
-export function buildFirewallOnlyScript({ action, programs = [], quicPrograms = [] }) {
-  return ['$ErrorActionPreference = "Stop"', ...buildWindowsFirewallRules({ action, programs, quicPrograms })].join('\r\n') + '\r\n';
+export function buildFirewallOnlyScript({ action, programs = [], quicPrograms = [], blockStunDnsUdp = true, blockIpv6 = true }) {
+  return ['$ErrorActionPreference = "Stop"', ...buildWindowsFirewallRules({ action, programs, quicPrograms, blockStunDnsUdp, blockIpv6 })].join('\r\n') + '\r\n';
 }
 
 function isProcessAlive(pid) {
@@ -62,17 +63,25 @@ export function createGuardWorkerServer({
   parentPid = null,
   readText = (file) => readFile(file, 'utf8'),
   writeText = (file, content) => writeFile(file, content, 'utf8'),
-  runFirewall = async ({ action, programs, quicPrograms = [] }) => {
+  runFirewall = async ({ action, programs, quicPrograms = [], blockStunDnsUdp = true, blockIpv6 = true }) => {
     const psExe = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
-    const script = buildFirewallOnlyScript({ action, programs, quicPrograms });
+    const script = buildFirewallOnlyScript({ action, programs, quicPrograms, blockStunDnsUdp, blockIpv6 });
     const encoded = Buffer.from(script, 'utf16le').toString('base64');
-    await execFileAsync(psExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
-      windowsHide: true,
-      timeout: 30000,
-    });
+    try {
+      await execFileAsync(psExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+        windowsHide: true,
+        timeout: 30000,
+      });
+    } catch (error) {
+      throw new Error(formatPowerShellExecError(error, {
+        actionLabel: '更新 Windows 防火墙规则',
+        timeoutMessage: '更新 Windows 防火墙规则超时，请重试。',
+      }));
+    }
   },
   isParentAlive = isProcessAlive,
   pollIntervalMs = PARENT_POLL_MS,
+  readFirewallDrops = ({ sinceMs = 0 } = {}) => readWindowsFirewallDrops({ platform: 'win32', sinceMs }),
   onShutdown = null,
 } = {}) {
   if (!token || !/^[a-f0-9]{64}$/.test(token)) {
@@ -92,7 +101,7 @@ export function createGuardWorkerServer({
     return next;
   };
 
-  async function applyOperation({ action, hostsContent, programs = [], quicPrograms = [] }) {
+  async function applyOperation({ action, hostsContent, programs = [], quicPrograms = [], blockStunDnsUdp = true, blockIpv6 = true }) {
     if (action !== 'engage' && action !== 'release') {
       throw new Error('不支持的防误连操作。');
     }
@@ -106,6 +115,8 @@ export function createGuardWorkerServer({
       action,
       programs: action === 'engage' ? safePrograms : [],
       quicPrograms: action === 'release' ? safeQuicPrograms : [],
+      blockStunDnsUdp: blockStunDnsUdp !== false,
+      blockIpv6: blockIpv6 !== false,
     });
   }
 
@@ -146,6 +157,17 @@ export function createGuardWorkerServer({
 
     if (req.method === 'GET' && req.url === '/health') {
       return send(200, { ok: true, pid: process.pid });
+    }
+
+    if (req.method === 'GET' && req.url?.startsWith('/firewall-drops')) {
+      try {
+        const parsedUrl = new URL(req.url, 'http://127.0.0.1');
+        const sinceMs = Math.max(0, Math.floor(Number(parsedUrl.searchParams.get('since') || '0') || 0));
+        const items = await readFirewallDrops({ sinceMs });
+        return send(200, { ok: true, items: Array.isArray(items) ? items : [] });
+      } catch {
+        return send(200, { ok: true, items: [] });
+      }
     }
 
     if (req.method === 'POST' && req.url === '/apply') {

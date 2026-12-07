@@ -555,7 +555,7 @@ test('Windows 提权工作进程仅首次启动弹窗一次，后续反复启停
   await guard.release();
   await guard.engage();
   await guard.release();
-  await guard.shutdown();
+  await guard.shutdown({ keepEngaged: false });
 
   assert.equal(spawnCount, 1, '整个会话只允许触发一次 UAC 拉起工作进程');
   assert.deepEqual(
@@ -863,7 +863,7 @@ test('开启保护时生成 Claude 与受管浏览器的 UDP 443 (QUIC) 阻断�
   // 再次开启保护放行后直接退出应用：必须清理全部 EnvGuardCC-QuicGuard-* 规则，绝不残留
   await guard.release({ blockQuic: true });
   assert.equal(workerCalls.at(-1).quicPrograms.length, 4);
-  await guard.shutdown();
+  await guard.shutdown({ keepEngaged: false });
   assert.equal(workerCalls.at(-1).action, 'release');
   assert.deepEqual(workerCalls.at(-1).quicPrograms, []);
 

@@ -188,6 +188,7 @@ export function createLocalGatekeeper({
   driftCheckIntervalMs = DEFAULT_DRIFT_CHECK_INTERVAL_MS,
   probeLoopbackPort = isLoopbackPortAlive,
   onDriftRepair = null,
+  onBlocked = null,
   run = execFileSync,
   spawnImpl = spawn,
 } = {}) {
@@ -385,6 +386,15 @@ export function createLocalGatekeeper({
     }
   }
 
+  function notifyBlocked(info) {
+    if (typeof onBlocked !== 'function') return;
+    try {
+      onBlocked(info);
+    } catch {
+      // 回调异常不得影响代理请求处理
+    }
+  }
+
   function handleConnect(req, clientSocket, head) {
     clientSocket.on('error', () => {});
     const target = parseAuthority(req.url);
@@ -393,6 +403,13 @@ export function createLocalGatekeeper({
       return;
     }
     if (blocked && isBlockedHost(target.host, resolveSuffixes())) {
+      notifyBlocked({
+        host: target.host,
+        port: target.port,
+        method: 'CONNECT',
+        proto: 'TCP',
+        reason: '本地门卫拦截（环境防护未开启或 TUN 未就绪）',
+      });
       clientSocket.end('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nBlocked by EnvGuardCC local guard.');
       return;
     }
@@ -435,6 +452,13 @@ export function createLocalGatekeeper({
       return;
     }
     if (blocked && isBlockedHost(targetUrl.hostname, resolveSuffixes())) {
+      notifyBlocked({
+        host: targetUrl.hostname,
+        port: Number(targetUrl.port) || (targetUrl.protocol === 'https:' ? 443 : 80),
+        method: req.method || 'GET',
+        proto: 'TCP',
+        reason: '本地门卫拦截（环境防护未开启或 TUN 未就绪）',
+      });
       res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' });
       res.end('Blocked by EnvGuardCC local guard.');
       return;

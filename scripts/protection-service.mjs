@@ -7,6 +7,14 @@ import { selectedProxy } from './gateway-proxy.mjs';
 import { collectNetworkDiagnostics } from './gateway-diagnostics.mjs';
 import { assertClaudeSupportedExit } from '../src/detection/claude-regions.mjs';
 import { isHostingExit } from '../src/detection/exit-quality.mjs';
+import {
+  confirmExitAnchor,
+  ensureExitAnchorBound,
+  evaluateExitPolicy,
+  readExitPolicy,
+  recordExitCircuitBreak,
+  updateExitPolicySettings,
+} from './exit-policy-store.mjs';
 import { setTimeout as pause } from 'node:timers/promises';
 const regions = JSON.parse(await readFile(new URL('../src/detection/region-data.json', import.meta.url), 'utf8'));
 const { COUNTRY_LANGUAGES, COUNTRY_TIMEZONES, FALLBACK_COUNTRY_NAMES, WINDOWS_ZONES } = regions;
@@ -32,6 +40,7 @@ export function targetFromExit(exit) {
   const timezone = geo.timezone ?? COUNTRY_TIMEZONES[geo.countryCode] ?? null;
   return {
     ip: geo.ip, countryCode: geo.countryCode, countryName: FALLBACK_COUNTRY_NAMES[geo.countryCode] ?? geo.countryCode,
+    region: geo.region ?? geo.regionName ?? null,
     city: geo.city, timezone, windowsTimezone: WINDOWS_ZONES[timezone] ?? null, language, locale: language,
     // 云机房/托管 IP 即使国家正确也可能被 Claude 拒绝；界面据此给出警告。
     asn: geo.asn ?? null, org: geo.org ?? null, isp: geo.isp ?? null, domain: geo.domain ?? null,
@@ -39,7 +48,14 @@ export function targetFromExit(exit) {
   };
 }
 
-export function createProtectionService({ stateDir, runtime, browserCloak, currentZone, setZone, restoreTimezone, canTest, detectExit, localGuard, tun, claudeLocaleSettings, platform = process.platform, gatewayRequest = gateway }) {
+export function createProtectionService({ stateDir, runtime, browserCloak, currentZone, setZone, restoreTimezone, canTest, detectExit, localGuard, tun, claudeLocaleSettings, sessionMonitor, platform = process.platform, gatewayRequest = gateway }) {
+  const exitContextFromTarget = (target) => target?.ip ? {
+    ip: target.ip,
+    countryCode: target.countryCode ?? null,
+    city: target.city ?? null,
+    org: target.org ?? target.asn ?? target.isp ?? null,
+    networkType: target.hosting === true ? 'datacenter' : 'unknown',
+  } : null;
   const profileFile = path.join(stateDir, 'region-profile.json');
   const timezoneBackup = path.join(stateDir, 'timezone-backup.json');
   const policyFile = path.join(stateDir, 'environment-policy.json');
@@ -50,6 +66,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   let engagePromise = null;
   let tunnelCheck;
   let tunnelRecoveryVersion;
+  let sleepSuspended = false;
   let recoveryRunner = resume => resume();
   const tunReady = () => tun?.status().state === 'ready';
   const requireTun = async () => {
@@ -91,10 +108,46 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     beforeRestore: async ({ shutdown = false }) => {
       if (tun && !shutdown) await engageGuard();
     },
+    onStarted: async (target) => {
+      const exitContext = exitContextFromTarget(target);
+      const tunState = tun?.status?.().state ?? 'unknown';
+      if (sessionMonitor?.snapshot?.().active) {
+        await sessionMonitor.sampleNow?.({ currentExit: exitContext, tunState });
+      } else {
+        await sessionMonitor?.startSession?.({ currentExit: exitContext, tunState });
+      }
+    },
+    onExitChanged: async (previousTarget, nextTarget) => {
+      await sessionMonitor?.notifyExitChanged?.(
+        exitContextFromTarget(previousTarget),
+        exitContextFromTarget(nextTarget),
+      );
+      const policy = await readExitPolicy(stateDir);
+      const evaluation = evaluateExitPolicy(policy, nextTarget);
+      if (!evaluation.allowed && policy.autoCircuitBreak !== false) {
+        await session.triggerExitCircuitBreak(evaluation, { closeBrowser: policy.closeBrowserOnBreak });
+      }
+    },
+    onStopped: async ({ shutdown = false, preserveIntent = false, rollback = false } = {}) => {
+      if (!preserveIntent) sleepSuspended = false;
+      if (preserveIntent || rollback) return;
+      await sessionMonitor?.stopSession?.({ reason: shutdown ? 'shutdown' : 'manual' });
+    },
     detect: async () => {
       const exit = detectExit ? await detectExit() : (await collectNetworkDiagnostics(new URL(process.env.CHECKCC_UPSTREAM || 'https://api.anthropic.com'), { signalId: 'country', proxy: selectedProxy({ stateDir }) })).exit;
       const target = targetFromExit(exit);
       assertClaudeSupportedExit(exit.primary);
+      const policy = await readExitPolicy(stateDir);
+      const evaluation = evaluateExitPolicy(policy, { ...exit.primary, ...target });
+      if (!evaluation.allowed) {
+        if (policy.autoCircuitBreak !== false && (evaluation.violation === 'mainland_cn' || evaluation.violation?.endsWith('_drift'))) {
+          await session.triggerExitCircuitBreak(evaluation, { closeBrowser: policy.closeBrowserOnBreak, stopSession: false });
+        }
+        throw new Error(evaluation.reason || '当前出口不符合已配置的出口锚定策略。');
+      }
+      if (evaluation.needsAnchorBind) {
+        await ensureExitAnchorBound(stateDir, { ...exit.primary, ...target }).catch(() => {});
+      }
       await recordExit(stateDir, target.ip, { countryCode: target.countryCode }).catch(() => {});
       return target;
     },
@@ -162,7 +215,11 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       }
       if (localGuard) {
         if (shutdown) {
-          await attempt('本地防误连释放', () => localGuard.release());
+          if (localGuard.getLockOnExit?.()) {
+            await attempt('本地防误连保持锁定', () => localGuard.engage());
+          } else {
+            await attempt('本地防误连释放', () => localGuard.release());
+          }
         } else if (!tun && localGuard.isEnabled()) {
           await attempt('本地防误连启用', () => localGuard.engage());
         }
@@ -192,6 +249,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       return;
     }
     session.event('虚拟网卡路由不可用，已停止放行，等待路由恢复');
+    void sessionMonitor?.notifyTunDropped?.('虚拟网卡路由不可用，已停止放行，等待路由恢复。')?.catch?.(() => {});
     const suspended = session.stop({ preserveIntent: true });
     // 之后的手动关闭、重启或退出会让本次自动恢复失效。
     tunnelRecoveryVersion = session.intentVersion;
@@ -245,11 +303,13 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       }
       if (stopped || tun.status().state !== 'ready') return;
       if (tunnelRecoveryVersion !== session.intentVersion || !session.desiredEnabled ||
-          session.state.phase !== 'idle' || session.operationCount || !session.canTest()) return;
+          (session.state.phase !== 'idle' && !sleepSuspended) || session.operationCount || !session.canTest()) return;
       const resumed = await recoveryRunner(() => session.resume(session.origin, { background: true }));
-      if (resumed.enabled) {
+      if (resumed.enabled && resumed.testState !== 'failed') {
+        sleepSuspended = false;
         tunnelRecoveryVersion = undefined;
         session.event('虚拟网卡路由已恢复，已自动开启环境防护');
+        void sessionMonitor?.notifyTunRecovered?.('虚拟网卡路由已恢复，已自动开启环境防护。')?.catch?.(() => {});
       }
     })().finally(() => {
       tunnelCheck = undefined;
@@ -260,6 +320,70 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     });
     return tunnelCheck;
   };
+  session.suspendForSleep = async () => {
+    if (stopped || (!session.state.enabled && !session.desiredEnabled)) return session.report();
+    sleepSuspended = true;
+    if (tun && session.desiredEnabled) {
+      tunnelRecoveryVersion = session.intentVersion;
+    }
+    const engaged = engageGuard().catch(() => {});
+    const blocked = localGuard?.blockProxy?.();
+    session.event('系统即将休眠，已提前合上防误连保护，唤醒后将在虚拟网卡就绪时自动恢复');
+    await Promise.all([engaged, blocked]);
+    return session.report();
+  };
+  session.resumeFromWake = async (origin) => {
+    if (stopped || (!session.state.enabled && !session.desiredEnabled)) {
+      sleepSuspended = false;
+      return session.report();
+    }
+    // 唤醒先锁门禁：无论休眠前是否成功合闸，唤醒瞬间先强制锁定本地防误连与代理阻断，
+    // 待 TUN 路由与出口锚定复检通过后再放行，避免唤醒瞬间长连接直连漏流。
+    session.event('系统唤醒：已先锁定防误连门禁，正在复检虚拟网卡与出口锚定');
+    await Promise.all([
+      engageGuard().catch(() => {}),
+      localGuard?.blockProxy?.(),
+    ]);
+    if (tun) {
+      await tun.refresh();
+      const { state } = tun.status();
+      if (state === 'missing') {
+        await handleTunMissing();
+        return session.report();
+      }
+      if (state !== 'ready') {
+        if (session.desiredEnabled) tunnelRecoveryVersion = session.intentVersion;
+        return session.report();
+      }
+    }
+    const resumed = await recoveryRunner(() => session.resume(origin || session.origin, { background: true }));
+    if (resumed.enabled && resumed.testState !== 'failed') {
+      sleepSuspended = false;
+      tunnelRecoveryVersion = undefined;
+    }
+    return resumed;
+  };
+  session.triggerExitCircuitBreak = async (evaluation, { closeBrowser = false, stopSession = true } = {}) => {
+    const reason = evaluation?.reason || '检测到出口偏离锚点或命中中国大陆网段，已触发硬熔断。';
+    session.event(`出口硬熔断：${reason}`);
+    await recordExitCircuitBreak(stateDir, evaluation || { violation: 'drift', reason }).catch(() => {});
+    const tasks = [
+      engageGuard().catch(() => {}),
+      localGuard?.blockProxy?.(),
+      sessionMonitor?.recordCircuitBreak?.(evaluation || { violation: 'drift', reason })?.catch?.(() => {}),
+    ];
+    if (closeBrowser) {
+      tasks.push(runtime?.close?.().catch?.(() => {}));
+    }
+    await Promise.all(tasks);
+    if (stopSession && session.state.enabled) {
+      await session.stop({ preserveIntent: false }).catch(() => {});
+    }
+    return readExitPolicy(stateDir);
+  };
+  session.getExitPolicy = () => readExitPolicy(stateDir);
+  session.updateExitPolicy = (patch) => updateExitPolicySettings(stateDir, patch);
+  session.confirmExitAnchor = (exit) => confirmExitAnchor(stateDir, exit);
   session.refreshBrowser = report => {
     const remaining = session.report().issues.filter(issue => !browserIssues.includes(issue));
     browserIssues = browserErrors(report);

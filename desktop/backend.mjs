@@ -111,6 +111,19 @@ process.on('unhandledRejection', reason => exitAfterRestore(1, '未处理的 Pro
 async function dispatch(method, params) {
   if (method === 'shutdown') { await close(); return { restored: true }; }
   if (stopping) throw new Error('应用正在退出。');
+  if (method === 'powerSuspend' || method === 'powerWake') {
+    if (!helper?.url) return { ok: false };
+    const sessionRes = await fetch(helper.url + '/session?tokenOnly=1', { headers, signal: AbortSignal.timeout(5000) });
+    const { token } = await sessionRes.json();
+    const action = method === 'powerSuspend' ? 'power-suspend' : 'power-wake';
+    const res = await fetch(helper.url + '/protection', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json', 'X-CheckCC-Token': token },
+      body: JSON.stringify({ action }),
+      signal: AbortSignal.timeout(30000),
+    });
+    return { ok: res.ok };
+  }
   if (method === 'getSettings') { if (!devURL) login = await native('get_login'); return store.get(); }
   if (method === 'updateSettings') {
     if (!devURL) login = await native('get_login');
@@ -159,7 +172,7 @@ async function dispatch(method, params) {
         resetMsixApp: Boolean(scope?.resetMsixApp),
         wslClaudeCode: Boolean(scope?.wslClaudeCode),
       };
-      const msixSelected = effectiveScope.resetMsixApp && Boolean(cached.msixPackage?.installed);
+      const msixSelected = effectiveScope.resetMsixApp && Boolean(cached.msixResetAvailable);
       const selectedWslDistros = effectiveScope.wslClaudeCode ? (cached.wslDistros || []) : [];
       expectedPlan = {
         scope: effectiveScope,
@@ -207,6 +220,25 @@ async function dispatch(method, params) {
     }
     const result = await reset.reset(expectedPlan);
     lastResetPreview = null;
+    // 清理完成后同步清空旧监测黑匣子，避免切新号后旧账号哈希/告警残留在复盘报告中
+    try {
+      if (helper?.url) {
+        const sessionRes = await fetch(helper.url + '/session?tokenOnly=1', { headers, signal: AbortSignal.timeout(4000) });
+        if (sessionRes.ok) {
+          const { token } = await sessionRes.json();
+          if (token) {
+            await fetch(helper.url + '/session-monitor/reset', {
+              method: 'POST',
+              headers: { ...headers, 'Content-Type': 'application/json', 'X-CheckCC-Token': token },
+              body: JSON.stringify({ reason: 'claude_reset' }),
+              signal: AbortSignal.timeout(4000),
+            }).catch(() => {});
+          }
+        }
+      }
+    } catch {
+      // 监测重置失败不影响主清理结果
+    }
     const msixFallback = result.msixReset?.attempted && !result.msixReset?.succeeded;
     const message = msixFallback
       ? '已完成常规 Claude 数据清理；MSIX 应用自动重置未成功，已保留下方手动重置提示。'

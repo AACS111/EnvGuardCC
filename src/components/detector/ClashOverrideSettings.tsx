@@ -48,98 +48,100 @@ export function ClashOverrideSettings({ locale }: { locale: LocaleCode }) {
 
   return (
     <section className="workspace-settings-group clash-override" aria-labelledby="clash-override-heading">
-      <h3 id="clash-override-heading">
-        {text('FlClash / Clash 防分裂覆写规则', 'FlClash / Clash split-prevention override')}
-      </h3>
-      <p>
-        {text(
-          '先阻断全部 Claude 与关联风控/遥测域名的 UDP 443（QUIC），再将这些域名统一锁定到你填写的节点或策略组名，防止出口分裂。',
-          'Block UDP 443 (QUIC) before pinning Claude and related verification/telemetry domains to your target node or proxy group.',
-        )}
-      </p>
-
-      <label className="clash-override__field">
-        <span>{text('固定节点或策略组名称（可自定义，默认通用占位）', 'Target node or proxy group (customizable placeholder)')}</span>
-        <input
-          type="text"
-          className="workspace-proxy-address"
-          value={targetGroup}
-          placeholder={DEFAULT_CLASH_TARGET_GROUP}
-          aria-invalid={!validation.valid}
-          aria-describedby={!validation.valid || copyError ? 'clash-override-error' : undefined}
-          onChange={(event) => {
-            setTargetGroup(event.target.value);
-            setCopiedFormat(null);
-            setCopyError('');
-          }}
-        />
-      </label>
-
-      <div className="workspace-proxy-actions">
-        <button
-          type="button"
-          className="repair-button repair-button--primary"
-          disabled={!generated}
-          onClick={() => void handleCopy('yaml')}
-        >
-          {copiedFormat === 'yaml'
-            ? text('已复制 YAML 规则', 'Copied YAML rules')
-            : text('一键复制 YAML 规则片段', 'Copy YAML rules')}
-        </button>
-        <button
-          type="button"
-          className="repair-button repair-button--quiet"
-          disabled={!generated}
-          onClick={() => void handleCopy('script')}
-        >
-          {copiedFormat === 'script'
-            ? text('已复制 FlClash JS 脚本', 'Copied FlClash JS script')
-            : text('一键复制 FlClash JS 覆写脚本', 'Copy FlClash JS script')}
-        </button>
-      </div>
-
-      {!validation.valid || copyError ? (
-        <div id="clash-override-error" className="workspace-alert" data-tone="error" role="alert">
-          <p>{!validation.valid ? validation.error : copyError}</p>
-        </div>
-      ) : null}
-
-      {copiedFormat ? (
-        <p className="workspace-meta" role="status">
-          {copiedFormat === 'yaml'
-            ? text(
-                `已将目标组「${generated?.targetGroup}」的 YAML 规则复制到剪贴板。`,
-                `Copied YAML override rules for "${generated?.targetGroup}" to clipboard.`,
-              )
-            : text(
-                `已将目标组「${generated?.targetGroup}」的 JS 覆写脚本复制到剪贴板。`,
-                `Copied JS override script for "${generated?.targetGroup}" to clipboard.`,
-              )}
+      <details className="workspace-details">
+        <summary id="clash-override-heading">
+          {text('高级：FlClash / Clash 防分裂覆写规则', 'Advanced: FlClash / Clash split-prevention override')}
+        </summary>
+        <p style={{ marginTop: 10 }}>
+          {text(
+            '先阻断全部 Claude 与关联风控/遥测域名的 UDP 443（QUIC），再将这些域名统一锁定到你填写的节点或策略组名，防止出口分裂。',
+            'Block UDP 443 (QUIC) before pinning Claude and related verification/telemetry domains to your target node or proxy group.',
+          )}
         </p>
-      ) : null}
 
-      <p className="workspace-meta">
-        {text(
-          `覆盖 ${CLASH_OVERRIDE_DOMAINS.length} 个域名（QUIC 拦截 + 固定分组共 ${CLASH_OVERRIDE_DOMAINS.length * 2} 条），当前目标：${generated ? generated.targetGroup : '—'}`,
-          `Covers ${CLASH_OVERRIDE_DOMAINS.length} domains (${CLASH_OVERRIDE_DOMAINS.length * 2} rules total), target: ${generated ? generated.targetGroup : '—'}`,
-        )}
-      </p>
+        <label className="clash-override__field">
+          <span>{text('固定节点或策略组名称（可自定义，默认通用占位）', 'Target node or proxy group (customizable placeholder)')}</span>
+          <input
+            type="text"
+            className="workspace-proxy-address"
+            value={targetGroup}
+            placeholder={DEFAULT_CLASH_TARGET_GROUP}
+            aria-invalid={!validation.valid}
+            aria-describedby={!validation.valid || copyError ? 'clash-override-error' : undefined}
+            onChange={(event) => {
+              setTargetGroup(event.target.value);
+              setCopiedFormat(null);
+              setCopyError('');
+            }}
+          />
+        </label>
 
-      {generated ? (
-        <details className="workspace-details">
-          <summary>{text('预览生成的 YAML 与 JS 覆写内容', 'Preview generated YAML & JS rules')}</summary>
-          <div className="clash-override__preview">
-            <div>
-              <strong>YAML</strong>
-              <pre className="clash-override__code"><code>{generated.yaml}</code></pre>
-            </div>
-            <div>
-              <strong>FlClash / Clash Verge JS</strong>
-              <pre className="clash-override__code"><code>{generated.script}</code></pre>
-            </div>
+        <div className="workspace-proxy-actions">
+          <button
+            type="button"
+            className="repair-button"
+            disabled={!generated}
+            onClick={() => void handleCopy('yaml')}
+          >
+            {copiedFormat === 'yaml'
+              ? text('已复制 YAML 规则', 'Copied YAML rules')
+              : text('一键复制 YAML 规则片段', 'Copy YAML rules')}
+          </button>
+          <button
+            type="button"
+            className="repair-button"
+            disabled={!generated}
+            onClick={() => void handleCopy('script')}
+          >
+            {copiedFormat === 'script'
+              ? text('已复制 FlClash JS 脚本', 'Copied FlClash JS script')
+              : text('一键复制 FlClash JS 覆写脚本', 'Copy FlClash JS script')}
+          </button>
+        </div>
+
+        {!validation.valid || copyError ? (
+          <div id="clash-override-error" className="workspace-alert" data-tone="error" role="alert">
+            <p>{!validation.valid ? validation.error : copyError}</p>
           </div>
-        </details>
-      ) : null}
+        ) : null}
+
+        {copiedFormat ? (
+          <p className="workspace-meta" role="status">
+            {copiedFormat === 'yaml'
+              ? text(
+                  `已将目标组「${generated?.targetGroup}」的 YAML 规则复制到剪贴板。`,
+                  `Copied YAML override rules for "${generated?.targetGroup}" to clipboard.`,
+                )
+              : text(
+                  `已将目标组「${generated?.targetGroup}」的 JS 覆写脚本复制到剪贴板。`,
+                  `Copied JS override script for "${generated?.targetGroup}" to clipboard.`,
+                )}
+          </p>
+        ) : null}
+
+        <p className="workspace-meta">
+          {text(
+            `覆盖 ${CLASH_OVERRIDE_DOMAINS.length} 个域名（QUIC 拦截 + 固定分组共 ${CLASH_OVERRIDE_DOMAINS.length * 2} 条），当前目标：${generated ? generated.targetGroup : '—'}`,
+            `Covers ${CLASH_OVERRIDE_DOMAINS.length} domains (${CLASH_OVERRIDE_DOMAINS.length * 2} rules total), target: ${generated ? generated.targetGroup : '—'}`,
+          )}
+        </p>
+
+        {generated ? (
+          <details className="workspace-details">
+            <summary>{text('预览生成的 YAML 与 JS 覆写内容', 'Preview generated YAML & JS rules')}</summary>
+            <div className="clash-override__preview">
+              <div>
+                <strong>YAML</strong>
+                <pre className="clash-override__code"><code>{generated.yaml}</code></pre>
+              </div>
+              <div>
+                <strong>FlClash / Clash Verge JS</strong>
+                <pre className="clash-override__code"><code>{generated.script}</code></pre>
+              </div>
+            </div>
+          </details>
+        ) : null}
+      </details>
     </section>
   );
 }

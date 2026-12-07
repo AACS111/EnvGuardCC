@@ -99,3 +99,65 @@ export function classifyAsn(org) {
   if (datacenter.test(text)) return { kind: "datacenter", label: "机房/云" };
   return { kind: "unknown", label: "未知（需人工判断）" };
 }
+
+function preResetFile(stateDir) {
+  return path.join(stateDir, "pre-reset-exits.json");
+}
+
+/** 记录重置前使用过的历史出口 IP 快照，用于封号重置后的旧 IP 撞车警告。 */
+export async function recordPreResetExitSnapshot(stateDir, { extraIps = [], now = Date.now() } = {}) {
+  if (!stateDir) return null;
+  const history = await readExitHistory(stateDir, { now });
+  const existing = await readPreResetExitSnapshot(stateDir);
+  const merged = new Set([
+    ...(existing?.ips ?? []),
+    ...(history.ips ?? []),
+    ...(history.current ? [history.current] : []),
+    ...extraIps.filter(isValidIp).map((ip) => String(ip).trim()),
+  ]);
+  const snapshot = {
+    recordedAt: new Date(now).toISOString(),
+    ips: [...merged].slice(-32),
+  };
+  const target = preResetFile(stateDir);
+  await mkdir(path.dirname(target), { recursive: true });
+  const temporary = `${target}.${process.pid}.tmp`;
+  try {
+    await writeFile(temporary, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600 });
+    await rename(temporary, target);
+  } finally {
+    await rm(temporary, { force: true }).catch(() => {});
+  }
+  return snapshot;
+}
+
+export async function readPreResetExitSnapshot(stateDir) {
+  if (!stateDir) return null;
+  try {
+    const raw = JSON.parse(await readFile(preResetFile(stateDir), "utf8"));
+    const ips = Array.isArray(raw?.ips) ? raw.ips.filter(isValidIp).map((ip) => String(ip).trim()) : [];
+    return {
+      recordedAt: typeof raw?.recordedAt === "string" ? raw.recordedAt : null,
+      ips: [...new Set(ips)],
+    };
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    return null;
+  }
+}
+
+export async function checkPostResetIpCollision(stateDir, currentIp) {
+  const snapshot = await readPreResetExitSnapshot(stateDir);
+  const normalizedIp = isValidIp(currentIp) ? String(currentIp).trim() : null;
+  const previousIps = snapshot?.ips ?? [];
+  const collided = Boolean(normalizedIp && previousIps.includes(normalizedIp));
+  return {
+    collided,
+    currentIp: normalizedIp,
+    previousIps,
+    recordedAt: snapshot?.recordedAt ?? null,
+    warning: collided
+      ? `高危警告：当前出口 IP (${normalizedIp}) 与重置前使用过的历史出口 IP 重合！切勿复用被封环境的出口 IP，请立即切换代理节点。`
+      : null,
+  };
+}

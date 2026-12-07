@@ -1,7 +1,12 @@
 import { readFile, writeFile, rename, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
-export const defaultDesktopSettings = Object.freeze({ openAtLogin: false, autoStartProtection: false });
+export const defaultDesktopSettings = Object.freeze({
+  openAtLogin: false,
+  autoStartProtection: false,
+  blockIpv6: true,
+  allowDesktopDebug: false,
+});
 export function desktopSettingsPatch(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('无效的桌面设置。');
   for (const [key, setting] of Object.entries(value)) {
