@@ -436,17 +436,6 @@ function maskEmailForMarkdown(email) {
   return `${visible}***@${domain}`;
 }
 
-function emptyIdentities(scannedAt = new Date().toISOString()) {
-  return {
-    scannedAt,
-    accounts: [],
-    deviceIds: [],
-    totalAccounts: 0,
-    totalDeviceIds: 0,
-    clean: true,
-  };
-}
-
 async function listClaudeDesktopDirs({
   homeDir = homedir(),
   appDataDir = process.env.APPDATA || '',
@@ -1481,7 +1470,12 @@ export async function inspectClaudeHistory({
     }
   }
 
-  const historicalAccounts = [...histAccountMap.values()].map(({ firstSeenMs, lastSeenMs, ...rest }) => rest);
+  const historicalAccounts = [...histAccountMap.values()].map((entry) => {
+    const rest = { ...entry };
+    delete rest.firstSeenMs;
+    delete rest.lastSeenMs;
+    return rest;
+  });
   const sharedMachineIds = [...machineToAccounts.values()]
     .filter((item) => item.accounts.size > 1)
     .map((item) => ({
