@@ -30,6 +30,13 @@ export function useProtection() {
       wasConnected.current = true; setConnected(true); setReport(next);
       const wanted = next.desiredEnabled ?? next.enabled;
       if (!wanted || (next.enabled && !wakePending.current)) { wakePending.current = false; recovery.current = { needed: false, retryAt: 0, delay: 3000 }; setError(''); return; }
+      if (!next.enabled && next.tun && next.tun.state !== 'ready') {
+        // 代理客户端（如 FlClash）尚未开启虚拟网卡时，等待 TUN 就绪再自动恢复，
+        // 避免反复触发 resume 报错和指数退避，TUN 就绪后下一次轮询立即拉起保护。
+        recovery.current = { needed: true, retryAt: 0, delay: 3000 };
+        setError('');
+        return;
+      }
       if (next.phase === 'idle') recovery.current.needed = true;
       if (!recovery.current.needed || Date.now() < recovery.current.retryAt || (next.testing && !wakePending.current) || ['starting', 'stopping', 'restore_failed'].includes(next.phase)) return;
       mutating.current = true; setBusy(true);

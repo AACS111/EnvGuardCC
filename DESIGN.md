@@ -1,5 +1,12 @@
 # EnvGuardCC 设计约定
 
+## Claude 订阅与 Notion 实时价格表（2026-12-07）
+- 左侧栏底部「自建节点推荐」上方新增「Claude 订阅」入口，打开居中原生 dialog（上限 760px），复用 Esc、背景点击关闭、滚动锁定与焦点恢复。
+- 按用户给定草图组织：以 Notion 表格的「分组」列纵向分节（`pro`、`max` 等），节内桌面双列、640px 以下单列展示可多选套餐（名称 + 右对齐等宽价格 + 下方备注）。
+- 底部固定汇总条实时组合已选套餐总价（`--workspace-title` 700 + `--repair-accent` 为弹窗内唯一视觉焦点），支持一键复制组合与清空；空价条目显式标注「待定报价」并禁用勾选，不伪造 0 元。
+- 数据通过本机网关 `GET /__checkcc/subscriptions` 走当前代理读取公开 Notion 页面的 `loadPageChunk` 表格块；打开弹窗强制刷新，支持 `CHECKCC_SUBSCRIPTION_NOTION_URL` / `package.json` 覆盖或设为 `off` 停用；断网时保留上次成功快照并提示过期原因。
+- 严格复用现有 `--repair-*` / `--workspace-*` token，选中态价格与备注分别使用 `--repair-accent-hover` 与 `--workspace-count-ink` 以满足 WCAG AA 对比度，无新增动效或硬编码色值。
+
 ## 桌面外部代理
 
 - 设置弹窗依次展示本地代理和出口监测，概览的「当前出口」卡片显示生效的代理端口，沿用现有按钮和字段 token。

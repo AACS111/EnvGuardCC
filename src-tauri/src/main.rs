@@ -691,7 +691,13 @@ fn main() {
                     .remote(format!("{}/*", origin()))
                     .permission("allow-desktop-call"),
             )?;
-            power::start(app.handle().clone());
+            let power_backend = setup_backend.clone();
+            power::start(app.handle().clone(), move |method| {
+                let backend = power_backend.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = backend.request(method, json!({})).await;
+                });
+            });
             let show_item =
                 MenuItem::with_id(app, "show", "显示主界面", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(

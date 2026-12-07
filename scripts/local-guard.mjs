@@ -598,6 +598,7 @@ export function createLocalGuard({
   }
   let lastQuicTargets = [];
   let windowsRulesApplied = false;
+  let windowsEverApplied = false;
   const workerClient = platform === 'win32' && !runWindowsScript
     ? (windowsWorker ?? createWindowsGuardWorkerClient({ stateDir, hostsPath }))
     : null;
@@ -632,10 +633,12 @@ export function createLocalGuard({
         hostsContent,
       });
       await runWindowsScript(script);
+      windowsEverApplied = true;
       return;
     }
     if (workerClient) {
       await workerClient.apply({ action, programs, quicPrograms, blockStunDnsUdp, blockIpv6, hostsContent });
+      windowsEverApplied = true;
       return;
     }
     const script = buildWindowsFirewallScript({
@@ -648,6 +651,7 @@ export function createLocalGuard({
       hostsContent,
     });
     await runWindowsGuardScript(script);
+    windowsEverApplied = true;
   }
 
   async function currentHostsContent() {
@@ -776,7 +780,14 @@ export function createLocalGuard({
   async function shutdown({ keepEngaged = lockOnExit } = {}) {
     try {
       if (keepEngaged) {
-        await engage();
+        const hasSystemSession = platform === 'win32'
+          ? (windowsEverApplied || hasHostsBlock(await currentHostsContent()) || windowsRulesApplied || lastTargets.length > 0 || lastQuicTargets.length > 0 || Boolean(workerClient?.hasSession?.()))
+          : true;
+        if (hasSystemSession) {
+          await engage();
+        } else {
+          await gatekeeper?.setBlocked(false);
+        }
       } else {
         await release();
       }

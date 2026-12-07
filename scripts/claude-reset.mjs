@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { recordPreResetExitSnapshot } from './exit-history.mjs';
 
 const exec = promisify(execFile);
 const bundle = 'com.anthropic.claudefordesktop';
@@ -738,9 +739,38 @@ export async function detectWindowsHeliumPaths({ platform = process.platform, ho
   return [...new Set(found)];
 }
 
+export function isMsixResetSupported(msixPackage) {
+  return Boolean(msixPackage?.installed && msixPackage?.resetSupported !== false);
+}
+
+export function formatMsixResetError(error) {
+  const parts = [error?.stderr, error?.stdout, error?.message, typeof error === 'string' ? error : '']
+    .map(part => (Buffer.isBuffer(part) ? part.toString('utf8') : String(part ?? '')))
+    .filter(Boolean);
+  const raw = parts.join('\n');
+  if (
+    /MSIX_RESET_UNSUPPORTED/i.test(raw)
+    || /CommandNotFoundException/i.test(raw)
+    || (/Reset-AppxPackage/i.test(raw) && /(not recognized|ObjectNotFound|cmdlet|无法将)/i.test(raw))
+  ) {
+    return '当前 Windows 版本不支持 Reset-AppxPackage（需 Windows 11 或 Windows 10 Build 20175+）';
+  }
+  if (/MSIX_PACKAGE_NOT_FOUND/i.test(raw) || /未检测到已安装的\s*Claude\s*MSIX\s*应用包/.test(raw)) {
+    return '未检测到已安装的 Claude MSIX 应用包';
+  }
+  const cleanedLines = raw
+    .replace(/^Command failed:[^\r\n]*/gim, '')
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line && !/^(\+|At line:|所在位置|所在行|CategoryInfo|FullyQualifiedErrorId|~+)/i.test(line) && !line.includes('\uFFFD'));
+  const summary = cleanedLines[0] || '';
+  if (!summary) return 'PowerShell 执行 Reset-AppxPackage 失败';
+  return summary.length > 200 ? `${summary.slice(0, 200)}…` : summary;
+}
+
 export async function detectWindowsMsixClaude({ platform = process.platform, run = exec } = {}) {
-  if (platform !== 'win32') return { installed: false, packageFamilyName: null, packageFullName: null };
-  const cmd = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'Stop'; $pkgs = @(Get-AppxPackage -Name Claude -ErrorAction SilentlyContinue | Where-Object { $_.PackageFamilyName -ieq 'Claude_pzs8sxrjxfjjc' }); ConvertTo-Json -Compress -InputObject @($pkgs | ForEach-Object { @{ packageFamilyName = $_.PackageFamilyName; packageFullName = $_.PackageFullName; version = [string]$_.Version } })";
+  if (platform !== 'win32') return { installed: false, packageFamilyName: null, packageFullName: null, resetSupported: false };
+  const cmd = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'Stop'; $pkgs = @(Get-AppxPackage -Name Claude -ErrorAction SilentlyContinue | Where-Object { $_.PackageFamilyName -ieq 'Claude_pzs8sxrjxfjjc' }); $canReset = [bool](Get-Command Reset-AppxPackage -ErrorAction SilentlyContinue); ConvertTo-Json -Compress -InputObject @{ resetSupported = $canReset; packages = @($pkgs | ForEach-Object { @{ packageFamilyName = $_.PackageFamilyName; packageFullName = $_.PackageFullName; version = [string]$_.Version } }) }";
   try {
     const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
       windowsHide: true,
@@ -748,10 +778,16 @@ export async function detectWindowsMsixClaude({ platform = process.platform, run
       maxBuffer: 256 * 1024,
     });
     const text = String(stdout ?? '').trim().replace(/^\uFEFF/, '');
-    if (!text) return { installed: false, packageFamilyName: null, packageFullName: null };
+    if (!text) return { installed: false, packageFamilyName: null, packageFullName: null, resetSupported: false };
     try {
       const parsed = JSON.parse(text);
-      const list = Array.isArray(parsed) ? parsed : [parsed];
+      const hasResetFlag = Boolean(parsed && !Array.isArray(parsed) && typeof parsed === 'object' && typeof parsed.resetSupported === 'boolean');
+      const resetSupported = hasResetFlag ? parsed.resetSupported : true;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.packages)
+          ? parsed.packages
+          : [parsed];
       const hit = list.find(item => typeof item?.packageFamilyName === 'string' && item.packageFamilyName.toLowerCase() === MSIX_CLAUDE_PACKAGE_FAMILY.toLowerCase());
       if (hit) {
         return {
@@ -759,28 +795,33 @@ export async function detectWindowsMsixClaude({ platform = process.platform, run
           packageFamilyName: hit.packageFamilyName,
           packageFullName: typeof hit.packageFullName === 'string' ? hit.packageFullName : null,
           version: typeof hit.version === 'string' ? hit.version : null,
+          resetSupported,
         };
       }
-      return { installed: false, packageFamilyName: null, packageFullName: null };
+      return { installed: false, packageFamilyName: null, packageFullName: null, resetSupported };
     } catch {
       if (text.toLowerCase().includes(MSIX_CLAUDE_PACKAGE_FAMILY.toLowerCase())) {
-        return { installed: true, packageFamilyName: MSIX_CLAUDE_PACKAGE_FAMILY, packageFullName: null };
+        return { installed: true, packageFamilyName: MSIX_CLAUDE_PACKAGE_FAMILY, packageFullName: null, resetSupported: true };
       }
-      return { installed: false, packageFamilyName: null, packageFullName: null };
+      return { installed: false, packageFamilyName: null, packageFullName: null, resetSupported: false };
     }
   } catch {
-    return { installed: false, packageFamilyName: null, packageFullName: null };
+    return { installed: false, packageFamilyName: null, packageFullName: null, resetSupported: false };
   }
 }
 
 export async function resetWindowsMsixClaude({ platform = process.platform, run = exec } = {}) {
   if (platform !== 'win32') throw new Error('MSIX 应用重置仅支持 Windows。');
-  const cmd = "$ErrorActionPreference = 'Stop'; $pkgs = @(Get-AppxPackage -Name Claude | Where-Object { $_.PackageFamilyName -ieq 'Claude_pzs8sxrjxfjjc' }); if ($pkgs.Count -eq 0) { throw '未检测到已安装的 Claude MSIX 应用包。' }; Get-AppxPackage -Name Claude | Reset-AppxPackage";
-  await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
-    windowsHide: true,
-    timeout: 60000,
-    maxBuffer: 512 * 1024,
-  });
+  const cmd = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'Stop'; $pkgs = @(Get-AppxPackage -Name Claude | Where-Object { $_.PackageFamilyName -ieq 'Claude_pzs8sxrjxfjjc' }); if ($pkgs.Count -eq 0) { throw 'MSIX_PACKAGE_NOT_FOUND' }; if (-not (Get-Command Reset-AppxPackage -ErrorAction SilentlyContinue)) { throw 'MSIX_RESET_UNSUPPORTED' }; $pkgs | Reset-AppxPackage";
+  try {
+    await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
+      windowsHide: true,
+      timeout: 60000,
+      maxBuffer: 512 * 1024,
+    });
+  } catch (error) {
+    throw new Error(formatMsixResetError(error));
+  }
 }
 
 export function decodeWslOutput(stdout) {
@@ -848,6 +889,17 @@ function isMsixPackagePath(targetPath) {
   return typeof targetPath === 'string' && /[\\/]packages[\\/]claude_pzs8sxrjxfjjc(?:[\\/]|$)/i.test(targetPath);
 }
 
+function escapePowerShellSingleQuoted(value) {
+  return String(value ?? '').replace(/'/g, "''");
+}
+
+function escapePosixSingleQuoted(value) {
+  return String(value ?? '').replace(/'/g, "'\\''");
+}
+
+const MSIX_MANUAL_RESET_SCRIPT = "if (Get-Command Reset-AppxPackage -ErrorAction SilentlyContinue) { Get-AppxPackage -Name Claude | Where-Object { $_.PackageFamilyName -ieq 'Claude_pzs8sxrjxfjjc' } | Reset-AppxPackage } else { Start-Process 'ms-settings:appsfeatures'; Write-Host '当前系统不支持 Reset-AppxPackage，已打开「应用和功能」，请找到 Claude → 高级选项 → 重置。' }";
+const WSL_MANUAL_CLEANUP_SCRIPT = "wsl -l -q | ForEach-Object { $_.Trim([char]0, ' ', \"`r\", \"`n\") } | Where-Object { $_ -and $_ -notlike 'docker-desktop*' } | ForEach-Object { wsl -d $_ -- sh -c 'rm -rf \"$HOME/.claude\" \"$HOME/.claude.json\"' }";
+
 export function buildManualReminders({
   platform = process.platform,
   skippedSymlinkEntries = [],
@@ -863,12 +915,17 @@ export function buildManualReminders({
     const linkPath = typeof entry === 'string' ? entry : entry.path;
     if (msixResetSucceeded && isMsixPackagePath(linkPath)) continue;
     const category = typeof entry === 'string' ? 'claudeDesktop' : (entry.category || 'claudeDesktop');
+    const escapedPath = platform === 'win32' ? escapePowerShellSingleQuoted(linkPath) : escapePosixSingleQuoted(linkPath);
     reminders.push({
       id: `skipped-symlink:${linkPath}`,
       category,
       title: '已跳过符号链接/目录联接（NTFS Junction）',
       detail: '为防止误删跨目录重定向目标，未自动删除此链接。如确认是 MSIX 沙箱联接或历史残留，请手动检查并清理其真实目标目录，或在系统应用设置中重置/卸载 Claude。',
       path: linkPath,
+      commandLabel: platform === 'win32' ? 'PowerShell 脚本（查看指向并仅移除联接）' : 'Shell 命令（查看指向并仅移除符号链接）',
+      command: platform === 'win32'
+        ? `Get-Item -LiteralPath '${escapedPath}' | Select-Object FullName, LinkType, Target; # 确认无误后执行: (Get-Item -LiteralPath '${escapedPath}').Delete()`
+        : `ls -la '${escapedPath}' # 确认无误后执行: rm '${escapedPath}'`,
     });
   }
 
@@ -882,6 +939,8 @@ export function buildManualReminders({
           ? `自动重置 MSIX 应用沙箱失败（${msixResetError}），已回退为手动提示。请打开「Windows 设置 → 应用 → 已安装的应用 → Claude → 高级选项」执行「重置」或卸载重装。`
           : 'Microsoft Store 版 Claude 的虚拟注册表通常由系统锁定，无法直接删除。若需彻底消除封号残留，建议在「Windows 设置 → 应用 → 已安装的应用 → Claude → 高级选项」中执行「重置」或卸载重装。',
         path: heliumPath,
+        commandLabel: 'PowerShell 脚本（重置或打开应用设置）',
+        command: MSIX_MANUAL_RESET_SCRIPT,
       });
     }
     if (msixResetError && heliumPaths.length === 0) {
@@ -890,6 +949,8 @@ export function buildManualReminders({
         category: 'claudeDesktop',
         title: 'MSIX 应用沙箱自动重置未成功（已回退为手动提示）',
         detail: `执行 Reset-AppxPackage 失败或当前系统版本不支持（${msixResetError}）。请打开「Windows 设置 → 应用 → 已安装的应用 → Claude → 高级选项」中执行「重置」或卸载重装。`,
+        commandLabel: 'PowerShell 脚本（重置或打开应用设置）',
+        command: MSIX_MANUAL_RESET_SCRIPT,
       });
     }
   }
@@ -906,6 +967,8 @@ export function buildManualReminders({
         ? `部分 WSL 发行版中的 Claude Code 目录未能自动删除${failedSummary}。请进入对应发行版手动删除 ~/.claude 与 ~/.claude.json。`
         : 'Windows 侧清理不会自动访问 WSL 发行版内部文件系统。如曾在 WSL 中使用 Claude Code，请进入对应发行版手动删除 ~/.claude 与 ~/.claude.json。',
       path: '\\\\wsl$\\<发行版>\\home\\<用户名>\\.claude 和 ~/.claude.json',
+      commandLabel: 'PowerShell 脚本（清理所有 WSL 发行版）',
+      command: WSL_MANUAL_CLEANUP_SCRIPT,
     });
   }
 
@@ -934,7 +997,7 @@ function planSignature(plan) {
     browserSqlTargets: (plan.browserSqlTargets || []).map(item => ({ kind: item.kind, dbPath: item.dbPath })),
     credentials: (plan.credentials || []).map(item => ({ store: item.store, target: item.target })),
     registryKeys: (plan.registryKeys || []).map(item => ({ keyPath: item.keyPath, category: item.category })),
-    msixSelected: Boolean(scope.resetMsixApp && plan.msixPackage?.installed),
+    msixSelected: Boolean(scope.resetMsixApp && isMsixResetSupported(plan.msixPackage)),
     wslDistros: scope.wslClaudeCode && Array.isArray(plan.wslDistros) ? plan.wslDistros : [],
   });
 }
@@ -1090,7 +1153,8 @@ export function createClaudeReset({
       ...(scope.claudeCode ? codeCredentials : []),
     ];
     const registryKeys = scope.claudeDesktop ? desktopRegistryKeys : [];
-    const msixResetSelected = scope.resetMsixApp && Boolean(msixPackage?.installed);
+    const msixResetAvailable = isMsixResetSupported(msixPackage);
+    const msixResetSelected = scope.resetMsixApp && msixResetAvailable;
     const selectedWslDistros = scope.wslClaudeCode ? wslDistros : [];
 
     const selectedClaudeRunning = (scope.claudeDesktop || msixResetSelected) && claudeActive;
@@ -1111,7 +1175,7 @@ export function createClaudeReset({
       skippedSymlinkEntries,
       heliumPaths,
       msixPackage,
-      msixResetAvailable: Boolean(msixPackage?.installed),
+      msixResetAvailable,
       wslDistros,
       manualReminders,
       paths,
@@ -1166,7 +1230,7 @@ export function createClaudeReset({
         }
         if (plan.paths.length && typeof trash !== 'function') throw new Error('系统废纸篓服务不可用，未清理任何数据。');
 
-        const msixSelected = scope.resetMsixApp && Boolean(plan.msixPackage?.installed);
+        const msixSelected = scope.resetMsixApp && isMsixResetSupported(plan.msixPackage);
         const ensureNotRestarted = async () => {
           const restarted = ((scope.claudeDesktop || msixSelected) && await running())
             || (scope.claudeCode && await claudeCodeRunning())
@@ -1236,7 +1300,11 @@ export function createClaudeReset({
           wslFailedDistros: wslReset.failedDistros,
         });
 
-        return { cleared, complete: true, manualReminders, msixReset, wslReset };
+        const preResetExitSnapshot = stateDir
+          ? await recordPreResetExitSnapshot(stateDir).catch(() => null)
+          : null;
+
+        return { cleared, complete: true, manualReminders, msixReset, wslReset, preResetExitSnapshot };
       } catch (error) {
         error.cleared = cleared;
         throw error;

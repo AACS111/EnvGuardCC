@@ -45,19 +45,27 @@ export function desktopLocale(value) {
 }
 
 export class DesktopLocale {
-  constructor(stateDir) {
-    this.file = path.join(stateDir, 'managed-claude-desktop', 'config.json');
-    this.preferences = path.join(stateDir, 'managed-claude-desktop', 'Preferences');
-    this.storage = path.join(stateDir, 'managed-claude-desktop', 'Local Storage', 'leveldb');
+  constructor(stateDir, { profileDir } = {}) {
+    this.stateDir = stateDir;
     this.backup = path.join(stateDir, 'desktop-locale-backup.json');
+    this.setProfileDir(profileDir || path.join(stateDir, 'managed-claude-desktop'));
+  }
+  setProfileDir(profileDir) {
+    this.profileDir = profileDir;
+    this.file = path.join(profileDir, 'config.json');
+    this.preferences = path.join(profileDir, 'Preferences');
+    this.storage = path.join(profileDir, 'Local Storage', 'leveldb');
   }
   async apply(value) {
     const locale = desktopLocale(value);
     const config = await readOptional(this.file) ?? {};
     if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Claude 桌面配置格式无效。');
     let backup = await readOptional(this.backup);
-    if (!backup) backup = { version: 1, hadLocale: Object.hasOwn(config, 'locale'), locale: config.locale ?? null };
+    if (!backup) backup = { version: 1, profileDir: this.profileDir, hadLocale: Object.hasOwn(config, 'locale'), locale: config.locale ?? null };
     if (backup.version !== 1 || typeof backup.hadLocale !== 'boolean') throw new Error('Claude 语言原始备份无效，已保留原文件。');
+    if (typeof backup.profileDir === 'string' && backup.profileDir && backup.profileDir !== this.profileDir) {
+      this.setProfileDir(backup.profileDir);
+    }
     const preferences = await readOptional(this.preferences) ?? {};
     if (!backup.preferences) backup.preferences = { hadIntl: Object.hasOwn(preferences, 'intl'), intl: Object.fromEntries(['accept_languages', 'selected_languages'].map(key => [key, { had: Object.hasOwn(preferences.intl ?? {}, key), value: preferences.intl?.[key] ?? null }])) };
     // Save the original once, before the first modification. A region switch must not replace it.
@@ -76,6 +84,9 @@ export class DesktopLocale {
     const backup = await readOptional(this.backup);
     if (!backup) return;
     if (backup.version !== 1 || typeof backup.hadLocale !== 'boolean') throw new Error('Claude 语言原始备份无效，无法自动恢复。');
+    if (typeof backup.profileDir === 'string' && backup.profileDir) {
+      this.setProfileDir(backup.profileDir);
+    }
     const config = await readOptional(this.file) ?? {};
     if (backup.hadLocale) config.locale = backup.locale; else delete config.locale;
     await save(this.file, config);

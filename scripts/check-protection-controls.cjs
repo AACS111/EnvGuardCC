@@ -486,8 +486,8 @@ test('设置弹窗移除网络出口手动配置卡片，仅保留出口监测�
 
 test('概览显示当前出口端口，系统路由时不显示端口', () => {
   const shown = workspace('active', { proxyAddress: 'socks5://[::1]:10809' });
-  assert.match(shown, /出口端口[^<]*<\/[^>]+>\s*<[^>]+>10809</);
-  assert.doesNotMatch(workspace('active', { proxyAddress: null }), /出口端口/);
+  assert.match(shown, /网络出口[\s\S]*?>端口 10809</);
+  assert.doesNotMatch(workspace('active', { proxyAddress: null }), />端口 \d+/);
 });
 
 test('设置在本机服务断开时显示连接错误状态，连接正常时不冗余展示状态条', () => {
@@ -573,7 +573,7 @@ test('检测到非受管 Claude Desktop 时概览展示可忽略的警告横幅�
       },
     },
   });
-  assert.match(flagged, /class="workspace-notices" data-tone="warning"/);
+  assert.match(flagged, /class="workspace-alert-summary" data-tone="warning"/);
   assert.match(flagged, /非 EGCC 受管启动的 Claude Desktop/);
   assert.match(flagged, /--lang=zh-CN/);
   assert.match(flagged, /class="workspace-alert__dismiss"/);
@@ -592,7 +592,7 @@ test('Claude 恢复初始化弹窗支持安全加载渲染与 MSIX/WSL 文案挂
 
 test('概览卡片挂载 Claude 受管启动按钮，未开启保护时禁用、开启保护后可点击', () => {
   const idleHtml = workspace('idle');
-  assert.match(idleHtml, /<div class="workspace-browser-actions">[\s\S]*?启动保护浏览器[\s\S]*?选择浏览器[\s\S]*?aria-describedby="claude-launch-status"[^>]*>Claude启动<\/button>/);
+  assert.match(idleHtml, /<div class="workspace-browser-actions">[\s\S]*?启动保护浏览器[\s\S]*?选择浏览器[\s\S]*?aria-describedby="claude-launch-status"[^>]*>Claude 启动<\/button>/);
   const idleBtn = idleHtml.match(/<button[^>]*aria-describedby="claude-launch-status"[^>]*>[^<]*<\/button>/)?.[0];
   assert.ok(idleBtn, 'idle 状态应渲染 Claude 启动按钮');
   assert.match(idleBtn, /\bdisabled\b/);

@@ -1,10 +1,21 @@
 "use client";
 import Image from 'next/image';
 import { DocumentationDialog } from './DocumentationDialog';
+import { HealthReportDialog } from './HealthReportDialog';
 import { AppUpdateNotice } from './AppUpdateNotice';
 import { WorkspaceIcon, type WorkspaceIconName } from './WorkspaceIcon';
 import { WorkspaceSettingsDialog } from './WorkspaceSettingsDialog';
+import { AccountProfilesDialog, type AccountDialogMode } from './AccountProfilesDialog';
+import { NegativeProbesPanel } from './NegativeProbesPanel';
 import { VpsRecommendDialog } from './VpsRecommendDialog';
+import { ClaudeSubscriptionDialog } from './ClaudeSubscriptionDialog';
+import {
+  accountProfilesRequest,
+  confirmExitAnchorRequest,
+  exitPolicyRequest,
+  type AccountProfilesState,
+  type ExitPolicyConfig,
+} from '@/detection/anti-ban';
 import { BrowserCloakStatus } from './BrowserCloakStatus';
 import { ClaudeDesktopLaunch } from './ClaudeDesktopLaunch';
 import { ProtectionFlow } from './ProtectionFlow';
@@ -18,10 +29,11 @@ import { EnvironmentIcon } from './EnvironmentIcon';
 import { ScoreMeter } from './ScoreMeter';
 import { exitNetworkType } from '@/detection/network-type';
 import { proxyPort } from '@/detection/external-proxy';
-import { useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { SignalView } from '@/detection/client-engine';
 import { windowsTimezoneFor, type ExitGeo, type ExitTarget } from '@/detection/exit-geo';
 import type { ProtectionReport } from '@/detection/protection';
+import { formatMonitorDuration, generateHealthReport, resetSessionMonitorHistory, type HealthReportResponse, type SessionMonitorSnapshot } from '@/detection/session-monitor';
 import type { LocaleCode } from '@/i18n/messages';
 import type { ReactNode } from 'react';
 
@@ -38,6 +50,8 @@ type Props = {
   onProxyAddress: (address: string | null) => void;
   onProxyChanged: () => void;
   browserCloak?: BrowserCloakExecution | null; linkingBrowser?: boolean; onLinkBrowser?: () => void; onOpenBrowserPicker?: () => void;
+  sessionMonitor?: SessionMonitorSnapshot | null;
+  onGenerateHealthReport?: () => Promise<HealthReportResponse>;
 };
 type WorkspaceNotice = { id: string; message: string; tone: 'info' | 'warning' | 'error'; action?: { label: string; onClick: () => void } };
 
@@ -143,11 +157,149 @@ export function ProtectionWorkspace(props: Props) {
   const exitOperator = currentExitGeo?.org ?? currentExitGeo?.asn;
   const networkType = exitNetworkType(currentExitGeo?.org, locale, currentExitGeo?.asn, displayedExitIp, currentExitGeo?.networkEvidence);
   const [tab, setTab] = useState('basic');
+  const mainScrollRef = useRef<HTMLDivElement>(null);
+  const contentScrollRef = useRef<HTMLDivElement>(null);
+  const resetScrollPosition = () => {
+    if (contentScrollRef.current) contentScrollRef.current.scrollTop = 0;
+    if (mainScrollRef.current) mainScrollRef.current.scrollTop = 0;
+    if (typeof document !== 'undefined') {
+      document.documentElement.scrollTop = 0;
+      document.body.scrollTop = 0;
+      if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
+    }
+    if (typeof window !== 'undefined') window.scrollTo({ top: 0 });
+  };
+  useEffect(() => {
+    resetScrollPosition();
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(resetScrollPosition) : 0;
+    return () => { if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf); };
+  }, [tab]);
+  const selectTab = (nextTab: string) => {
+    setTab(nextTab);
+    resetScrollPosition();
+  };
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [accountDialogMode, setAccountDialogMode] = useState<AccountDialogMode | null>(null);
+  const [profilesState, setProfilesState] = useState<AccountProfilesState | null>(null);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
+  const [exitPolicy, setExitPolicy] = useState<ExitPolicyConfig | null>(null);
+  const [confirmingAnchor, setConfirmingAnchor] = useState(false);
   const [docsOpen, setDocsOpen] = useState(false);
+  const [subscriptionOpen, setSubscriptionOpen] = useState(false);
   const [vpsOpen, setVpsOpen] = useState(false);
+  const [healthOpen, setHealthOpen] = useState(false);
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [healthError, setHealthError] = useState('');
+  const [healthData, setHealthData] = useState<HealthReportResponse | null>(null);
+  const [resettingMonitor, setResettingMonitor] = useState(false);
+  const [monitorOverride, setMonitorOverride] = useState<SessionMonitorSnapshot | null>(null);
   const [onlyChanges, setOnlyChanges] = useState(true);
   const [compareSide, setCompareSide] = useState<'browser' | 'claude'>('browser');
+  const [compareView, setCompareView] = useState<'monitor' | 'diff'>('monitor');
+  const [noticesExpanded, setNoticesExpanded] = useState(false);
+  useEffect(() => {
+    if (!connected) return;
+    let alive = true;
+    void exitPolicyRequest().then((value) => { if (alive) setExitPolicy(value); }).catch(() => {});
+    return () => { alive = false; };
+  }, [connected, report?.lastTestAt, report?.phase, settingsOpen]);
+  useEffect(() => {
+    if (!connected) return;
+    let alive = true;
+    void accountProfilesRequest()
+      .then((res) => { if (alive) setProfilesState(res); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [connected, accountMenuOpen]);
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (accountMenuRef.current && !accountMenuRef.current.contains(event.target as Node)) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setAccountMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [accountMenuOpen]);
+  const handleConfirmAnchorFromBanner = async () => {
+    if (confirmingAnchor) return;
+    setConfirmingAnchor(true);
+    try {
+      const updated = await confirmExitAnchorRequest();
+      setExitPolicy(updated);
+      props.onProxyChanged();
+    } finally {
+      setConfirmingAnchor(false);
+    }
+  };
+  const runHealthCheck = async () => {
+    setHealthOpen(true);
+    setHealthLoading(true);
+    setHealthError('');
+    try {
+      const runner = props.onGenerateHealthReport ?? generateHealthReport;
+      const response = await runner();
+      setHealthData(response);
+    } catch (failure) {
+      setHealthError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setHealthLoading(false);
+    }
+  };
+  const handleResetMonitor = async () => {
+    if (!connected || resettingMonitor) return;
+    setResettingMonitor(true);
+    try {
+      const fresh = await resetSessionMonitorHistory();
+      setMonitorOverride(fresh);
+      setHealthData(null);
+    } catch {
+      // ignore transient helper error
+    } finally {
+      setResettingMonitor(false);
+    }
+  };
+  const monitor = (monitorOverride && (!props.sessionMonitor?.updatedAt || (monitorOverride.updatedAt && monitorOverride.updatedAt >= props.sessionMonitor.updatedAt)))
+    ? monitorOverride
+    : (props.sessionMonitor ?? healthData?.snapshot ?? null);
+  const [monitorNow, setMonitorNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!monitor?.active || !monitor.startedAt) return;
+    const timer = setInterval(() => setMonitorNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [monitor?.active, monitor?.startedAt]);
+  const liveMonitorDurationMs = (() => {
+    if (!monitor) return 0;
+    if (monitor.active && monitor.startedAt) {
+      const startMs = Date.parse(monitor.startedAt);
+      if (Number.isFinite(startMs)) return Math.max(monitor.durationMs, monitorNow - startMs);
+    }
+    return monitor.durationMs;
+  })();
+  const monitorRiskTotal = (monitor?.riskCount ?? 0) + (monitor?.warningCount ?? 0);
+  const interceptionCounts = monitor?.interceptions?.counts ?? {
+    total: 0,
+    gatekeeper: 0,
+    firewall_quic: 0,
+    firewall_guard: 0,
+    direct_bypass: 0,
+  };
+  const tunStateText = (state?: SessionMonitorSnapshot['tunState']) =>
+    state === 'ready' ? text('已就绪', 'Ready')
+      : state === 'missing' ? text('未就绪', 'Missing')
+        : state === 'error' ? text('异常', 'Error')
+          : state === 'checking' ? text('检测中', 'Checking')
+            : text('未知', 'Unknown');
+  const eventLevelText = (level: 'info' | 'warning' | 'risk') =>
+    level === 'risk' ? text('风险', 'Risk') : level === 'warning' ? text('提醒', 'Warn') : text('信息', 'Info');
   const powerButton = useRef<HTMLButtonElement>(null);
   const compact = useSyncExternalStore(subscribeNavigation, compactNavigation, () => false);
   const protectionEnabled = Boolean(report?.enabled);
@@ -209,7 +361,14 @@ export function ProtectionWorkspace(props: Props) {
     timezoneNotice,
     report?.systemTimezoneError && !starting && !stopping ? { id: 'timezone-unavailable', message: text('暂时无法读取系统时区，后台将自动重试；时区一致性尚未确认。', 'System timezone is temporarily unavailable and will be retried; timezone alignment is unverified.'), tone: 'warning' as const } : null,
     !connected ? { id: 'disconnected', message: text('本机服务未连接，请先启动本机服务。', 'Local service disconnected. Start the local service first.'), tone: 'error' as const } : null,
-    report?.phase === 'restore_failed' ? { id: 'restore-failed', message: text('配置恢复未完成，备份已保留。请点击“关闭保护”重试恢复。', 'Restoration incomplete. Backup retained; select Stop protection to retry restoration.'), tone: 'error' as const } : null,
+    report?.phase === 'restore_failed'
+      ? {
+          id: 'restore-failed',
+          message: text('配置恢复未完成，备份已保留。请点击“重试恢复”或“关闭环境防护”重试。', 'Restoration incomplete. Backup retained; select Retry restore or Stop environment protection.'),
+          tone: 'error' as const,
+          action: { label: text('重试恢复', 'Retry restore'), onClick: props.onStop },
+        }
+      : null,
     report?.alarm ? { id: 'score-alarm', message: text('验证得分较上次有效检测下降至少40%，请查看异常项目。', 'Verification score dropped at least 40% since the previous valid check. Review the flagged items.'), tone: 'error' as const } : null,
     restartNotice ? { id: 'restart-required', message: restartNotice, tone: 'error' as const } : null,
     hostingWarning ? { id: 'hosting-exit', message: hostingWarning, tone: 'warning' as const } : null,
@@ -244,39 +403,150 @@ export function ProtectionWorkspace(props: Props) {
     : tun ? text('虚拟网卡和环境防护均就绪后，才会放行 Claude 等受保护站点。', 'Protected sites such as Claude require both an active TUN and environment protection.')
       : text('未开启防护时阻止 Claude 误连，开启后自动放行并适配环境', 'Blocks unguarded Claude access while off; enables and adapts when on');
   const exitLabel = report?.target?.countryName ?? geo?.countryName ?? null;
+  const localAccounts = monitor?.identities?.accounts ?? [];
+  const primaryLocalAccount = localAccounts[0] ?? null;
+  const activeProfile =
+    profilesState?.profiles.find((p) => p.id === profilesState.activeId) ??
+    profilesState?.profiles[0] ??
+    null;
+  const sidebarAccountPrimary =
+    activeProfile && !activeProfile.builtin
+      ? activeProfile.name
+      : primaryLocalAccount
+        ? (primaryLocalAccount.email || primaryLocalAccount.displayName || text('本地账号记录', 'Local account'))
+        : !monitor?.identities
+          ? text('读取账号中…', 'Reading account…')
+          : (activeProfile?.name || text('未登录账号', 'No account'));
+  const sidebarAccountSecondary = localAccounts.length > 1
+    ? text(`本机检测到 ${localAccounts.length} 个账号`, `${localAccounts.length} local accounts`)
+    : activeProfile && !activeProfile.builtin
+      ? ([activeProfile.boundExitIp, primaryLocalAccount?.email].filter(Boolean).join(' · ') || text('当前账号配置', 'Active profile'))
+      : primaryLocalAccount
+        ? ([primaryLocalAccount.email ? primaryLocalAccount.displayName : null, primaryLocalAccount.billingType, primaryLocalAccount.seatTier].filter(Boolean).join(' · ') || text('切换或管理账号', 'Switch or manage accounts'))
+        : text('切换或管理账号', 'Switch or manage accounts');
+  const currentAccountCheck = healthData?.report?.accountCheck ?? healthData?.snapshot?.accountCheck ?? monitor?.accountCheck ?? null;
+  const handleAccountCheckUpdated = (updated: HealthReportResponse) => {
+    setHealthData(updated);
+    if (updated.snapshot) setMonitorOverride(updated.snapshot);
+  };
+  const openAccountProfile = (profileId: string) => {
+    setAccountMenuOpen(false);
+    setAccountDialogMode({ kind: 'profile', profileId });
+  };
+  const openCreateAccount = () => {
+    setAccountMenuOpen(false);
+    setAccountDialogMode({ kind: 'create' });
+  };
+  const sidebarAccountTitle = primaryLocalAccount
+    ? [activeProfile?.name, primaryLocalAccount.email, primaryLocalAccount.displayName].filter(Boolean).join(' · ')
+    : sidebarAccountPrimary;
+  const sidebarAccountInitial = (sidebarAccountPrimary.replace(/^[^A-Za-z0-9\u4e00-\u9fa5]+/, '').slice(0, 1) || 'A').toUpperCase();
 
   return <section className="protection-workspace">
     <header className="workspace-global">
       <div className="workspace-brand"><Image className="workspace-brandmark" src="/envguardcc-icon.png" alt="" width={32} height={32} /><strong>EnvGuardCC</strong></div>
       <div className="workspace-header-actions">
+        <button type="button" className="repair-button workspace-mobile-tool" aria-label={text('账号信息与多账号配置', 'Account info & profiles')} aria-haspopup="dialog" onClick={() => openAccountProfile(activeProfile?.id ?? 'default')}><WorkspaceIcon name="browser" /><span>{text('账号', 'Account')}</span></button>
         <button type="button" className="repair-button workspace-mobile-settings" aria-label={text('设置', 'Settings')} aria-haspopup="dialog" onClick={() => setSettingsOpen(true)}><WorkspaceIcon name="settings" /></button>
         <span className="workspace-connection" data-connected={connected}><span aria-hidden="true" />{connected ? text('本机服务已连接', 'Local service connected') : text('本机服务未连接', 'Local service disconnected')}</span>
-        <button type="button" className="repair-button repair-button--primary" disabled={busy || checking} aria-busy={checking} onClick={props.onRefresh}>{checking ? text('检测中…', 'Checking…') : text('检测', 'Check')}</button>
+        <button type="button" className="repair-button" disabled={busy || checking} aria-busy={checking} onClick={props.onRefresh}>{checking ? text('检测中…', 'Checking…') : text('检测', 'Check')}</button>
         <button ref={powerButton} type="button" className="repair-button workspace-power" data-enabled={protectionEnabled} onClick={turnOff ? props.onStop : props.onToggle} disabled={tunUnavailable && !turnOff && !starting} aria-busy={stopping || starting} aria-label={text('环境防护：', 'Environment protection: ') + action}>{action}</button>
       </div>
     </header>
     <aside className="workspace-sidebar">
       <div className="workspace-side-label">{text('工作台', 'Workspace')}</div>
       <div className="workspace-tabs" role="tablist" aria-orientation={compact ? 'horizontal' : 'vertical'} aria-label={text('工作区页面', 'Workspace pages')}>
-        {tabs.map(([id, label], index) => <button key={id} id={`tab-${id}`} type="button" role="tab" aria-selected={tab === id} aria-controls={`panel-${id}`} tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)} onKeyDown={(event) => {
+        {tabs.map(([id, label], index) => <button key={id} id={`tab-${id}`} type="button" role="tab" aria-selected={tab === id} aria-controls={`panel-${id}`} tabIndex={tab === id ? 0 : -1} onClick={() => selectTab(id)} onKeyDown={(event) => {
           const next = event.key === 'ArrowDown' || event.key === 'ArrowRight' ? (index + 1) % tabs.length : event.key === 'ArrowUp' || event.key === 'ArrowLeft' ? (index + tabs.length - 1) % tabs.length : event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : null;
-          if (next !== null) { event.preventDefault(); setTab(tabs[next][0]); document.getElementById(`tab-${tabs[next][0]}`)?.focus(); }
+          if (next !== null) { event.preventDefault(); selectTab(tabs[next][0]); document.getElementById(`tab-${tabs[next][0]}`)?.focus(); }
         }}><WorkspaceIcon name={id as WorkspaceIconName} /><span className="workspace-tab-label">{label}</span>{id === 'tests' && <span className="workspace-nav-count">{signals.length}</span>}</button>)}
       </div>
       <div className="workspace-side-footer">
+        <button type="button" className="workspace-text-link" aria-haspopup="dialog" onClick={() => setSubscriptionOpen(true)}><WorkspaceIcon name="subscription" />{text('Claude 订阅', 'Claude plans')}</button>
         <button type="button" className="workspace-text-link" aria-haspopup="dialog" onClick={() => setVpsOpen(true)}><WorkspaceIcon name="server" />{text('自建节点推荐', 'Self-host a node')}</button>
         <AppUpdateNotice locale={locale} connected={connected} />
         <button type="button" className="workspace-text-link" aria-haspopup="dialog" onClick={() => setSettingsOpen(true)}><WorkspaceIcon name="settings" />{text('设置', 'Settings')}</button>
-        <div className="workspace-side-links">
-          <button type="button" className="workspace-text-link" aria-haspopup="dialog" onClick={() => setDocsOpen(true)}><WorkspaceIcon name="document" />{text('使用文档', 'Documentation')}</button>
-          <a className="workspace-text-link" href={REPOSITORY} target="_blank" rel="noreferrer"><WorkspaceIcon name="github" />{text('项目地址', 'Repository')}</a>
+        <div ref={accountMenuRef} className="workspace-side-account-wrap">
+          {accountMenuOpen && (
+            <div className="workspace-account-menu" role="menu" aria-label={text('账号列表', 'Accounts')}>
+              <div className="workspace-account-menu__list">
+                {profilesState?.profiles.length ? (
+                  profilesState.profiles.map((profile) => {
+                    const isProfileActive = profile.id === profilesState.activeId;
+                    const displayLabel = profile.builtin
+                      ? (primaryLocalAccount?.email || primaryLocalAccount?.displayName || text('账号 1', 'Account 1'))
+                      : profile.name;
+                    return (
+                      <button
+                        key={profile.id}
+                        type="button"
+                        role="menuitem"
+                        className="workspace-account-menu__item"
+                        data-active={isProfileActive ? 'true' : undefined}
+                        title={displayLabel}
+                        onClick={() => openAccountProfile(profile.id)}
+                      >
+                        <span className="workspace-account-menu__name">{displayLabel}</span>
+                      </button>
+                    );
+                  })
+                ) : (
+                  <p className="workspace-account-menu__empty">
+                    {connected ? text('正在读取账号列表…', 'Loading accounts…') : text('本机服务未连接', 'Service disconnected')}
+                  </p>
+                )}
+              </div>
+              <div className="workspace-account-menu__footer">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="workspace-account-menu__add"
+                  disabled={!connected}
+                  onClick={openCreateAccount}
+                >
+                  <span aria-hidden="true">+</span>
+                  <span>{text('新增账号', 'Add account')}</span>
+                </button>
+              </div>
+            </div>
+          )}
+          <button
+            type="button"
+            className="workspace-side-account"
+            data-alert={localAccounts.length > 1 ? 'true' : undefined}
+            data-open={accountMenuOpen ? 'true' : undefined}
+            title={sidebarAccountTitle}
+            aria-haspopup="menu"
+            aria-expanded={accountMenuOpen}
+            onClick={() => setAccountMenuOpen((open) => !open)}
+          >
+            <span className="workspace-side-account__avatar" aria-hidden="true">{sidebarAccountInitial}</span>
+            <span className="workspace-side-account__text">
+              <span className="workspace-side-account__primary">{sidebarAccountPrimary}</span>
+              <span className="workspace-side-account__secondary">{sidebarAccountSecondary}</span>
+            </span>
+            <span className="workspace-side-account__chevron" aria-hidden="true">⌄</span>
+          </button>
         </div>
-        <span>{text('Claude 检测与保护', 'Claude checks & protection')}</span>
       </div>
     </aside>
-    <div className="workspace-main">
-      <div className="workspace-content">
+    <div ref={mainScrollRef} className="workspace-main">
+      <div ref={contentScrollRef} className="workspace-content">
         {tun && (tunUnavailable || tun.guardError) && <TunAlert tun={tun} busy={busy} text={text} onEnable={props.onEnableTun} onReady={() => requestAnimationFrame(() => powerButton.current?.focus())} />}
+        {connected && exitPolicy?.circuitBreak?.active && (
+          <div className="workspace-alert" data-tone="error" role="alert" style={{ marginBottom: 12 }}>
+            <strong>{text('出口硬熔断已触发（防误连已自动合闸）', 'Exit Circuit Breaker Tripped (Local Guard Engaged)')}</strong>
+            <p style={{ margin: '4px 0 8px' }}>{exitPolicy.circuitBreak.reason}</p>
+            <div className="workspace-proxy-actions">
+              <button type="button" className="repair-button repair-button--primary" disabled={confirmingAnchor || busy} onClick={() => void handleConfirmAnchorFromBanner()}>
+                {confirmingAnchor ? text('确认中…', 'Confirming…') : text('确认切换新锚点并解除熔断', 'Confirm New Anchor & Reset Breaker')}
+              </button>
+              <button type="button" className="repair-button" onClick={() => setSettingsOpen(true)}>
+                {text('出口锚定设置', 'Exit Policy Settings')}
+              </button>
+            </div>
+          </div>
+        )}
         <header className="workspace-page-heading">
           <div>
             <h1>{tabs.find(([id]) => id === tab)?.[1]}</h1>
@@ -305,18 +575,124 @@ export function ProtectionWorkspace(props: Props) {
             onOpenCompare={() => setTab('compare')}
           />
         </header>
-        {noticeItems.length > 0 && <div className="workspace-notices" data-tone={noticeTone} role={noticeTone === 'error' ? 'alert' : 'status'} aria-live={noticeTone === 'error' ? 'assertive' : 'polite'}>
-          {noticeItems.map((notice) => <div key={notice.id} className="workspace-alert" data-tone={notice.tone}>
-            <p>{notice.message}</p>
-            {notice.action && <button type="button" className="workspace-alert__action" onClick={notice.action.onClick}>{notice.action.label}</button>}
-            {notice.tone === 'warning' && <button type="button" className="workspace-alert__dismiss" aria-label={text('不再提示这条提醒', 'Dismiss this notice')} title={text('不再提示', 'Dismiss')} onClick={() => dismissNotice(notice.id)}>×</button>}
-          </div>)}
-        </div>}
+        {noticeItems.length > 0 && (
+          <div className="workspace-alert-summary" data-tone={noticeTone} role={noticeTone === 'error' ? 'alert' : 'status'} aria-live={noticeTone === 'error' ? 'assertive' : 'polite'}>
+            <div className="workspace-alert-summary__bar">
+              <div className="workspace-alert-summary__title">
+                <span className="workspace-alert-summary__dot" aria-hidden="true" />
+                <span>
+                  {noticeItems.length === 1
+                    ? noticeItems[0].message
+                    : text(`${noticeItems.length} 项运行提醒：${noticeItems[0].message}`, `${noticeItems.length} notices: ${noticeItems[0].message}`)}
+                </span>
+              </div>
+              <div className="workspace-alert-summary__actions">
+                {noticeItems[0].action && (
+                  <button type="button" className="workspace-alert__action" onClick={noticeItems[0].action.onClick}>
+                    {noticeItems[0].action.label}
+                  </button>
+                )}
+                {noticeItems.length === 1 && noticeItems[0].tone === 'warning' && (
+                  <button type="button" className="workspace-alert__dismiss" aria-label={text('不再提示这条提醒', 'Dismiss this notice')} title={text('不再提示', 'Dismiss')} onClick={() => dismissNotice(noticeItems[0].id)}>×</button>
+                )}
+                {noticeItems.length > 1 && (
+                  <button type="button" className="workspace-alert__action" aria-expanded={noticesExpanded} onClick={() => setNoticesExpanded((open) => !open)}>
+                    {noticesExpanded ? text('收起 ▴', 'Hide ▴') : text(`查看全部 (${noticeItems.length}) ▾`, `All (${noticeItems.length}) ▾`)}
+                  </button>
+                )}
+              </div>
+            </div>
+            {noticesExpanded && noticeItems.length > 1 && (
+              <div className="workspace-alert-summary__list">
+                {noticeItems.map((notice) => (
+                  <div key={notice.id} className="workspace-alert-summary__item">
+                    <p>{notice.message}</p>
+                    {notice.action && <button type="button" className="workspace-alert__action" onClick={notice.action.onClick}>{notice.action.label}</button>}
+                    {notice.tone === 'warning' && <button type="button" className="workspace-alert__dismiss" aria-label={text('不再提示这条提醒', 'Dismiss this notice')} title={text('不再提示', 'Dismiss')} onClick={() => dismissNotice(notice.id)}>×</button>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         <div id="panel-basic" role="tabpanel" aria-labelledby="tab-basic" tabIndex={0} hidden={tab !== 'basic'}>
           <section className="workspace-panel workspace-hero">
-            <div><span className="netcore-pill" data-tone={protectionEnabled ? 'ok' : 'muted'}>{protectionEnabled ? text('环境防护运行中', 'Environment protection is on') : text('环境防护未开启', 'Environment protection is off')}</span>
+            <div className="workspace-hero__content">
+              <span className="netcore-pill" data-tone={protectionEnabled ? 'ok' : 'muted'}>{protectionEnabled ? text('环境防护运行中', 'Environment protection is on') : text('环境防护未开启', 'Environment protection is off')}</span>
               <h2>{starting ? text('正在启动环境防护', 'Starting environment protection') : stopping ? text('正在关闭并恢复配置', 'Stopping and restoring settings') : protectionEnabled ? (noticeItems.length ? text(`防护已开启，有 ${noticeItems.length} 项运行提醒`, `Protection is on, with ${noticeItems.length} notices`) : text('防护已开启，查看检测结果确认状态', 'Protection is on; review results to verify')) : text('开启防护，适配当前出口环境', 'Enable protection for your current exit')}</h2>
-            </div><button type="button" className="repair-button" onClick={() => { props.onFilter('all'); props.onSearch(''); setTab('tests'); }}>{text('查看检测结果', 'View results')} →</button>
+              {monitor && (monitor.active || monitor.startedAt || monitor.recentEvents.length > 0) && (
+                <dl className="workspace-hero-metrics" aria-label={text('实时监测摘要', 'Real-time monitoring summary')}>
+                  <div>
+                    <dt>{text('监测时长', 'Duration')}</dt>
+                    <dd>{formatMonitorDuration(liveMonitorDurationMs, zh)}</dd>
+                  </div>
+                  <div>
+                    <dt>{text('出口漂移', 'Exit drift')}</dt>
+                    <dd data-alert={monitor.exitChangeCount > 0 ? 'true' : undefined}>
+                      {text(`${monitor.exitChangeCount} 次`, `${monitor.exitChangeCount}`)}
+                      {monitor.exitChangeCount > 0 ? text('（异常）', ' (Drift)') : ''}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>{text('TUN 掉线', 'TUN drops')}</dt>
+                    <dd data-alert={monitor.tunDropCount > 0 ? 'true' : undefined}>
+                      {text(`${monitor.tunDropCount} 次`, `${monitor.tunDropCount}`)}
+                      {monitor.tunDropCount > 0 ? text('（异常）', ' (Dropped)') : ''}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>{text('QUIC 防护', 'QUIC guard')}</dt>
+                    <dd>{monitor.quicBlockedPrograms > 0 ? text(`${monitor.quicBlockedPrograms} 项已拦截`, `${monitor.quicBlockedPrograms} blocked`) : text('未配置', 'None')}</dd>
+                  </div>
+                  {interceptionCounts.total > 0 && (
+                    <div>
+                      <dt>{text('拦截 / 绕行', 'Blocked / bypass')}</dt>
+                      <dd data-alert={interceptionCounts.direct_bypass > 0 ? 'true' : undefined}>
+                        {text(`已拦截 ${interceptionCounts.total} 次`, `${interceptionCounts.total} hits`)}
+                        {interceptionCounts.direct_bypass > 0 ? text(`（绕行 ${interceptionCounts.direct_bypass}）`, ` (${interceptionCounts.direct_bypass} bypass)`) : ''}
+                      </dd>
+                    </div>
+                  )}
+                  <div>
+                    <dt>{text('风险事件', 'Alerts')}</dt>
+                    <dd data-alert={monitor.riskCount > 0 ? 'true' : monitor.warningCount > 0 ? 'warn' : undefined}>
+                      {monitorRiskTotal}
+                      {monitor.riskCount > 0 ? text('（高风险）', ' (Risk)') : monitor.warningCount > 0 ? text('（注意）', ' (Warn)') : text('（正常）', ' (Clean)')}
+                    </dd>
+                  </div>
+                  {monitor.identities && (
+                    <div>
+                      <dt>{text('本机账号 / ant-did', 'Accounts / ant-did')}</dt>
+                      <dd data-alert={monitor.identities.totalAccounts > 1 ? 'true' : undefined}>
+                        {monitor.identities.clean
+                          ? text('已清理干净', 'Clean')
+                          : (() => {
+                              const antDid = monitor.identities.deviceIds.find((d) => d.key === 'ant_did');
+                              const acctPart = text(`${monitor.identities.totalAccounts} 个账号`, `${monitor.identities.totalAccounts} acct`);
+                              const idPart = antDid
+                                ? `ant-did ${antDid.value.slice(0, 8)}…`
+                                : text(`${monitor.identities.totalDeviceIds} 项设备 ID`, `${monitor.identities.totalDeviceIds} IDs`);
+                              return `${acctPart} · ${idPart}`;
+                            })()}
+                      </dd>
+                    </div>
+                  )}
+                </dl>
+              )}
+            </div>
+            <div className="workspace-hero__actions">
+              <button
+                type="button"
+                className="repair-button"
+                disabled={!connected || healthLoading}
+                aria-haspopup="dialog"
+                aria-busy={healthLoading}
+                onClick={() => void runHealthCheck()}
+              >
+                {healthLoading ? text('检测中…', 'Checking…') : text('健康检测', 'Health check')}
+              </button>
+              <button type="button" className="repair-button" onClick={() => { props.onFilter('all'); props.onSearch(''); setTab('tests'); }}>{text('查看检测结果', 'View results')} →</button>
+            </div>
           </section>
           <section className="workspace-score" aria-label={text('环境验证得分', 'Environment verification scores')}>
             <div className="workspace-section-heading"><h2>{text('环境检测得分', 'Environment check scores')}</h2><button type="button" className="workspace-text-link" onClick={() => setTab('tests')}>{text('查看检测项', 'View test items')} →</button></div>
@@ -331,21 +707,44 @@ export function ProtectionWorkspace(props: Props) {
           </section>
           <div className="workspace-overview-grid">
             <section className="workspace-panel workspace-summary-card">
-              <div className="workspace-section-heading"><h3><WorkspaceIcon name="globe" />{text('当前出口', 'Current exit')}</h3></div>
-              <div className="workspace-summary-value">{report?.target?.countryName ?? geo?.countryName ?? text('未识别', 'Unknown')}{(report?.target?.city ?? geo?.city) ? ` · ${report?.target?.city ?? geo?.city}` : ''}</div>
-              <p>{displayedExitIp ?? text('尚未采样', 'Not sampled')}</p>
-              {port && <dl className="workspace-fields"><div><dt>{text('出口端口', 'Exit port')}</dt><dd>{port}</dd></div></dl>}
-              <button type="button" className="workspace-text-link" aria-haspopup="dialog" onClick={() => setSettingsOpen(true)}>{text('出口设置', 'Exit settings')} →</button>
-              {(exitOperator || networkType.kind !== 'unknown') && <p title={networkType.detail}>
-                {networkType.kind !== 'unknown' && <span className={networkType.kind === 'datacenter' ? 'workspace-field-warning' : undefined}>{networkType.label}</span>}
-                {networkType.kind !== 'unknown' && exitOperator && ' · '}{exitOperator}
-              </p>}
-              <button className="workspace-text-link" type="button" disabled={busy || checking} aria-busy={checking} onClick={props.onRefresh}>{checking ? text('检测中…', 'Checking…') : text('刷新', 'Refresh')}</button>
+              <div className="workspace-section-heading">
+                <h3><WorkspaceIcon name="globe" />{text('当前出口与目标环境', 'Current Exit & Target Environment')}</h3>
+                <div className="workspace-header-actions">
+                  <button className="workspace-text-link" type="button" disabled={busy || checking} aria-busy={checking} onClick={props.onRefresh}>{checking ? text('检测中…', 'Checking…') : text('刷新', 'Refresh')}</button>
+                  <button type="button" className="workspace-text-link" aria-haspopup="dialog" onClick={() => setSettingsOpen(true)}>{text('出口设置', 'Exit settings')} →</button>
+                </div>
+              </div>
+              <div className="workspace-overview-subgrid">
+                <div className="workspace-overview-subcard">
+                  <span className="workspace-overview-subcard__label">{text('网络出口', 'Network exit')}</span>
+                  <div className="workspace-summary-value" style={{ margin: '2px 0' }}>{report?.target?.countryName ?? geo?.countryName ?? text('未识别', 'Unknown')}{(report?.target?.city ?? geo?.city) ? ` · ${report?.target?.city ?? geo?.city}` : ''}</div>
+                  <span className="workspace-overview-subcard__ip">{displayedExitIp ?? text('尚未采样', 'Not sampled')}</span>
+                  <p title={networkType.detail}>
+                    {port ? `${text('端口', 'Port')} ${port}` : ''}
+                    {port && (networkType.kind !== 'unknown' || exitOperator) ? ' · ' : ''}
+                    {networkType.kind !== 'unknown' && <span className={networkType.kind === 'datacenter' ? 'workspace-field-warning' : undefined}>{networkType.label}</span>}
+                    {networkType.kind !== 'unknown' && exitOperator && ' · '}{exitOperator}
+                  </p>
+                </div>
+                <div className="workspace-overview-subcard">
+                  <span className="workspace-overview-subcard__label">{text('目标对齐环境', 'Target environment')}</span>
+                  <div className="workspace-summary-value" style={{ margin: '2px 0', fontSize: 16 }}>{report?.target?.timezone ?? target?.timezone ?? '—'}</div>
+                  <p>{text('系统时区', 'System timezone')} {systemTimezone ?? '—'}{timezoneMismatch && <span className="workspace-field-warning"> · {text('与目标不一致', 'Mismatch')}</span>}</p>
+                  <p>{text('语言 / 区域', 'Language / locale')} {report?.target?.language ?? target?.language ?? '—'}</p>
+                </div>
+              </div>
             </section>
-            <section className="workspace-panel workspace-summary-card"><h3><WorkspaceIcon name="sliders" />{text('目标环境', 'Target environment')}</h3><div className="workspace-summary-value">{report?.target?.timezone ?? target?.timezone ?? '—'}</div><p>{text('系统时区', 'System timezone')} {systemTimezone ?? '—'}{timezoneMismatch && <span className="workspace-field-warning"> · {text('与目标不一致', 'Mismatch')}</span>}</p><p>{text('语言 / 区域', 'Language / locale')} {report?.target?.language ?? target?.language ?? '—'}</p><p>{text('配置目标与实测结果分别呈现', 'Configuration and measurements are shown separately')}</p></section>
-            <section className="workspace-panel workspace-summary-card workspace-browser-card"><h3><WorkspaceIcon name="browser" />{text('浏览器保护', 'Browser protection')}</h3><BrowserCloakStatus report={props.browserCloak ?? null} locale={locale} /><div className="workspace-browser-actions"><button type="button" className="repair-button repair-button--primary" disabled={busy || props.linkingBrowser || !props.onLinkBrowser} onClick={() => props.onLinkBrowser?.()}>{props.linkingBrowser ? text('启动中…', 'Starting…') : text('启动保护浏览器', 'Launch protected browser')}</button><button type="button" className="repair-button" disabled={busy || !props.onOpenBrowserPicker} onClick={props.onOpenBrowserPicker} aria-haspopup="dialog">{text('选择浏览器', 'Choose browser')}</button><ClaudeDesktopLaunch locale={locale} connected={connected} protectionEnabled={protectionEnabled} /></div></section>
+            <section className="workspace-panel workspace-summary-card workspace-browser-card">
+              <h3><WorkspaceIcon name="browser" />{text('受管客户端与浏览器', 'Managed Client & Browser')}</h3>
+              <BrowserCloakStatus report={props.browserCloak ?? null} locale={locale} />
+              <div className="workspace-browser-actions">
+                <button type="button" className="repair-button repair-button--primary" disabled={busy || props.linkingBrowser || !props.onLinkBrowser} onClick={() => props.onLinkBrowser?.()}>{props.linkingBrowser ? text('启动中…', 'Starting…') : text('启动保护浏览器', 'Launch protected browser')}</button>
+                <button type="button" className="repair-button" disabled={busy || !props.onOpenBrowserPicker} onClick={props.onOpenBrowserPicker} aria-haspopup="dialog">{text('选择浏览器', 'Choose browser')}</button>
+                <ClaudeDesktopLaunch locale={locale} connected={connected} protectionEnabled={protectionEnabled} />
+              </div>
+            </section>
           </div>
-          <section className="workspace-panel"><div className="workspace-section-heading"><h2>{text('需要关注', 'Needs attention')}<span className="workspace-heading-count">{actionable.length}</span></h2><button type="button" className="repair-button repair-button--quiet" onClick={() => { props.onFilter('issues'); props.onSearch(''); setTab('tests'); }}>{text('查看全部', 'View all')} →</button></div>{actionable.length ? <div className="workspace-issue-list">{actionable.slice(0, 6).map((signal) => <button type="button" key={signal.id} onClick={() => props.onSelect(signal.id)}><span className="workspace-issue-name">{signal.label}{issueSides(signal)}</span><span>{failed(signal) ? text("检测失败", "Failed") : text('未通过', 'Not passed')} →</span></button>)}</div> : <p>{measured ? text('可保护项暂无异常', 'No protectable items flagged') : text('尚未检测，请启动保护或刷新环境。', 'Start protection or refresh to run tests.')}</p>}
+          <section className="workspace-panel"><div className="workspace-section-heading"><h2>{text('需要关注', 'Needs attention')}<span className="workspace-heading-count">{actionable.length}</span></h2><button type="button" className="repair-button repair-button--quiet" onClick={() => { props.onFilter('issues'); props.onSearch(''); selectTab('tests'); }}>{text('查看全部', 'View all')} →</button></div>{actionable.length ? <div className="workspace-issue-list">{actionable.slice(0, 6).map((signal) => <button type="button" key={signal.id} onClick={() => props.onSelect(signal.id)}><span className="workspace-issue-name">{signal.label}{issueSides(signal)}</span><span>{failed(signal) ? text("检测失败", "Failed") : text('未通过', 'Not passed')} →</span></button>)}</div> : <p>{measured ? text('可保护项暂无异常', 'No protectable items flagged') : text('尚未检测，请启动保护或刷新环境。', 'Start protection or refresh to run tests.')}</p>}
             {beyondProtection.length > 0 && <details className="workspace-details" data-beyond-protection={beyondProtection.length}>
               <summary>{text(`保护范围外 · ${beyondProtection.length}`, `Outside protection · ${beyondProtection.length}`)}</summary>
               <p className="workspace-meta">{text('这些项不是声明面能改的：字体/Emoji 是系统事实，出口与可达性取决于节点和网络。', 'These are not declaration-layer items: fonts and emoji are system facts; exit and reachability depend on the node and network.')}</p>
@@ -356,11 +755,165 @@ export function ProtectionWorkspace(props: Props) {
         </div>
         <div id="panel-tests" role="tabpanel" aria-labelledby="tab-tests" tabIndex={0} hidden={tab !== 'tests'}>
           <section className="workspace-panel workspace-test-overview"><div className="workspace-section-heading"><h2>{text('检测结果', 'Test results')}</h2><span className="netcore-pill">{text(`检测目录 · ${signals.length} 项`, `Test catalog · ${signals.length} items`)}</span></div><div className="workspace-test-coverage">{(['browser', 'claude'] as const).map(side => <div key={side}><strong>{side === 'browser' ? text('浏览器', 'Browser') : text('客户端', 'Client')}</strong><span>{coverageText(side)}</span></div>)}</div><p>{text('绿色表示通过，红色表示未通过；未判定与不适用分别标注。', 'Green indicates passed; red indicates not passed. Unresolved and inapplicable results are labeled separately.')}</p></section>
+          <NegativeProbesPanel locale={locale} connected={connected} />
           <div className="workspace-toolbar"><div className="workspace-filters" role="group" aria-label={text('检测状态筛选', 'Filter tests')}>{[['all',text('全部','All')],['issues',text('异常','Issues')],['pending',text('未判定','Unresolved')],['passed',text('通过','Passed')]].map(([id,label]) => <button key={id} className="repair-button repair-button--quiet" type="button" aria-pressed={props.filter === id} onClick={() => props.onFilter(id)}>{label}</button>)}</div><input type="search" aria-label={text('搜索检测项','Search tests')} placeholder={text('搜索检测项','Search tests')} value={props.search} onChange={(event) => props.onSearch(event.target.value)} /></div>
           <div className="workspace-test-summary"><p className="workspace-meta">{text(`已测 ${measured} / ${signals.length} · 可保护 ${actionable.length} · 保护范围外 ${beyondProtection.length} · 未判定 ${signals.length - measured}`, `Measured ${measured} / ${signals.length} · Protectable ${actionable.length} · Outside ${beyondProtection.length} · Unresolved ${signals.length - measured}`)}</p><div className="workspace-legend" aria-label={text('检测状态图例', 'Test status legend')}><span data-kind="measured">{text('原生通过', 'Native pass')}</span><span data-kind="simulated">{text('保护后通过', 'Protected pass')}</span><span data-kind="flagged">{text('异常', 'Flagged')}</span><span data-kind="pending">{text('未判定', 'Unresolved')}</span><span className="workspace-source-legend" data-environment="browser"><EnvironmentIcon client={false} label={text('浏览器', 'Browser')} />{text('浏览器', 'Browser')}</span><span className="workspace-source-legend" data-environment="client"><EnvironmentIcon client label={text('客户端', 'Client')} />{text('客户端', 'Client')}</span></div></div>
           {cards}
         </div>
         <div id="panel-compare" role="tabpanel" aria-labelledby="tab-compare" tabIndex={0} hidden={tab !== 'compare'}>
+          <div className="workspace-toolbar" style={{ marginBottom: 4 }}>
+            <div className="workspace-segmented" role="tablist" aria-label={text('保护对比视图', 'Comparison views')}>
+              <button type="button" role="tab" aria-selected={compareView === 'monitor'} onClick={() => setCompareView('monitor')}>{text('实时运行监测', 'Live Monitor')}</button>
+              <button type="button" role="tab" aria-selected={compareView === 'diff'} onClick={() => setCompareView('diff')}>{text('前后基线对比', 'Baseline Diff')}</button>
+            </div>
+          </div>
+          {compareView === 'monitor' && (
+          <section className="workspace-panel workspace-monitor-panel" aria-labelledby="monitor-panel-heading">
+            <div className="workspace-section-heading">
+              <div className="workspace-monitor-panel__title">
+                <h2 id="monitor-panel-heading">{text('实时环境监测', 'Real-time Environment Monitor')}</h2>
+                <span className="netcore-pill" data-tone={monitor?.active ? 'ok' : 'muted'}>
+                  {monitor?.active ? text('实时监测中', 'Monitoring live') : text('待启动监测', 'Standby')}
+                </span>
+              </div>
+              <div className="workspace-monitor-panel__actions">
+                <button
+                  type="button"
+                  className="repair-button"
+                  disabled={!connected || resettingMonitor}
+                  aria-busy={resettingMonitor}
+                  onClick={() => void handleResetMonitor()}
+                >
+                  {resettingMonitor ? text('清空中…', 'Clearing…') : text('清空监测历史', 'Clear history')}
+                </button>
+                <button
+                  type="button"
+                  className="repair-button repair-button--primary"
+                  disabled={!connected || healthLoading}
+                  aria-haspopup="dialog"
+                  aria-busy={healthLoading}
+                  onClick={() => void runHealthCheck()}
+                >
+                  {healthLoading ? text('生成报告中…', 'Generating…') : text('健康检测', 'Health check')}
+                </button>
+              </div>
+            </div>
+            <dl className="workspace-monitor-grid">
+              <div className="workspace-monitor-stat">
+                <dt>{text('出口 IP 与漂移', 'Exit IP & drift')}</dt>
+                <dd>{monitor?.currentExit?.ip ?? displayedExitIp ?? '—'}</dd>
+                <dd className="workspace-monitor-stat__note" data-alert={(monitor?.exitChangeCount ?? 0) > 0 ? 'true' : undefined}>
+                  {text(`漂移 ${monitor?.exitChangeCount ?? 0} 次`, `Drift: ${monitor?.exitChangeCount ?? 0}`)}
+                  {(monitor?.exitChangeCount ?? 0) > 0 ? text(' · 异常', ' · Alert') : text(' · 稳定', ' · Stable')}
+                </dd>
+              </div>
+              <div className="workspace-monitor-stat">
+                <dt>{text('TUN 路由与掉线', 'TUN route & drops')}</dt>
+                <dd>{tunStateText(monitor?.tunState ?? tun?.state)}</dd>
+                <dd className="workspace-monitor-stat__note" data-alert={(monitor?.tunDropCount ?? 0) > 0 ? 'true' : undefined}>
+                  {text(`掉线 ${monitor?.tunDropCount ?? 0} 次`, `Drops: ${monitor?.tunDropCount ?? 0}`)}
+                  {(monitor?.tunDropCount ?? 0) > 0 ? text(' · 异常', ' · Alert') : text(' · 正常', ' · OK')}
+                </dd>
+              </div>
+              <div className="workspace-monitor-stat">
+                <dt>{text('QUIC 防火墙规则', 'QUIC firewall rules')}</dt>
+                <dd>{text(`${monitor?.quicBlockedPrograms ?? 0} 个程序`, `${monitor?.quicBlockedPrograms ?? 0} apps`)}</dd>
+                <dd className="workspace-monitor-stat__note" data-alert={interceptionCounts.direct_bypass > 0 ? 'true' : undefined}>
+                  {interceptionCounts.total > 0
+                    ? text(
+                        `已拦截 ${interceptionCounts.total} 次${interceptionCounts.direct_bypass > 0 ? ` · 绕行 ${interceptionCounts.direct_bypass} 次` : ''}`,
+                        `${interceptionCounts.total} intercepted${interceptionCounts.direct_bypass > 0 ? ` · ${interceptionCounts.direct_bypass} bypass` : ''}`,
+                      )
+                    : (monitor?.quicBlockedPrograms ?? 0) > 0
+                      ? text('UDP/443 已拦截', 'UDP/443 blocked')
+                      : text('尚未生效', 'Not active')}
+                </dd>
+              </div>
+              <div className="workspace-monitor-stat">
+                <dt>{text('并发进程 (当前 / 峰值)', 'Claude processes (cur / peak)')}</dt>
+                <dd data-alert={(monitor?.claudeProcessPeak ?? 0) >= 5 ? 'true' : undefined}>
+                  {monitor?.claudeProcessCount ?? 0} / {monitor?.claudeProcessPeak ?? 0}
+                </dd>
+                <dd className="workspace-monitor-stat__note" data-alert={(monitor?.claudeProcessPeak ?? 0) >= 5 ? 'true' : undefined}>
+                  {monitor?.claudeInstances
+                    ? text(
+                        `桌面端 ${monitor.claudeInstances.desktop} · Claude Code ${monitor.claudeInstances.claudeCode} · 受管网页 ${monitor.claudeInstances.web}`,
+                        `Desktop ${monitor.claudeInstances.desktop} · Code ${monitor.claudeInstances.claudeCode} · Web ${monitor.claudeInstances.web}`,
+                      )
+                    : (monitor?.claudeProcessPeak ?? 0) >= 5
+                      ? text('超过高并发阈值', 'Above threshold')
+                      : text('并发正常', 'Normal')}
+                </dd>
+              </div>
+              <div className="workspace-monitor-stat">
+                <dt>{text('非受管桌面端', 'Unmanaged desktop')}</dt>
+                <dd data-alert={monitor?.unmanagedDesktopActive || (monitor?.unmanagedDesktopCount ?? 0) > 0 ? 'true' : undefined}>
+                  {monitor?.unmanagedDesktopActive ? text('运行中', 'Active') : text('未检测到', 'None')}
+                </dd>
+                <dd className="workspace-monitor-stat__note" data-alert={monitor?.unmanagedDesktopActive || (monitor?.unmanagedDesktopCount ?? 0) > 0 ? 'true' : undefined}>
+                  {text(`累计 ${monitor?.unmanagedDesktopCount ?? 0} 次`, `Detected: ${monitor?.unmanagedDesktopCount ?? 0}`)}
+                </dd>
+              </div>
+              <div className="workspace-monitor-stat">
+                <dt style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                  <span>{text('本机账号指纹', 'Account fingerprints')}</span>
+                  <button type="button" className="workspace-text-link" style={{ fontSize: 11 }} onClick={() => openAccountProfile(activeProfile?.id ?? 'default')}>{text('详情 →', 'Details →')}</button>
+                </dt>
+                <dd data-alert={(monitor?.fingerprintAccountsSeen ?? 0) > 1 ? 'true' : undefined}>
+                  {text(`${monitor?.fingerprintAccountsSeen ?? 0} 个`, `${monitor?.fingerprintAccountsSeen ?? 0}`)}
+                </dd>
+                <dd className="workspace-monitor-stat__note" data-alert={(monitor?.fingerprintAccountsSeen ?? 0) > 1 ? 'true' : undefined}>
+                  {monitor?.identities?.clean
+                    ? text('已清理干净', 'Clean')
+                    : (monitor?.fingerprintAccountsSeen ?? 0) > 1
+                      ? text('存在多号共享风险', 'Multi-account risk')
+                      : text(
+                          `设备标识 ${monitor?.identities?.totalDeviceIds ?? 0} 项`,
+                          `${monitor?.identities?.totalDeviceIds ?? 0} device IDs`,
+                        )}
+                </dd>
+              </div>
+            </dl>
+            {Boolean(monitor?.environmentConflicts?.length) && (
+              <div className="workspace-conflicts" role="status">
+                <h3>{text('多网卡 / 代理环境提醒', 'Network & Proxy Environment Notices')}</h3>
+                <ul>
+                  {monitor!.environmentConflicts!.map((item) => (
+                    <li key={item.id} data-level={item.level}>
+                      <strong>{zh ? item.title : (item.titleEn || item.title)}</strong>
+                      <span>{zh ? item.detail : (item.detailEn || item.detail)}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <div className="workspace-monitor-timeline">
+              <h3>{text('近期监测事件', 'Recent monitoring events')}</h3>
+              {monitor?.recentEvents.length ? (
+                <ol className="workspace-monitor-events">
+                  {monitor.recentEvents.slice(0, 30).map((event) => (
+                    <li key={event.id}>
+                      <time dateTime={event.at}>{time(event.at)}</time>
+                      <span className="workspace-monitor-level" data-level={event.level}>
+                        {eventLevelText(event.level)}
+                      </span>
+                      <div className="workspace-monitor-event-text">
+                        <strong>{event.title}</strong>
+                        {event.detail && <span>{event.detail}</span>}
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              ) : (
+                <p className="workspace-meta">
+                  {text('开启环境防护后将自动记录出口漂移、TUN 掉线、进程并发与非受管桌面端事件。', 'Start environment protection to record exit drift, TUN drops, concurrency, and unmanaged desktop events.')}
+                </p>
+              )}
+            </div>
+          </section>
+          )}
+          {compareView === 'diff' && (
+          <>
           <section className="workspace-panel workspace-compare-overview"><div className="workspace-section-heading"><h2>{text('本次保护带来的变化', 'Changes during this protection session')}</h2><span className="netcore-pill">{text('同一会话', 'Same session')}</span></div><div className="workspace-compare-period"><div><span>{text('启动前 · 基线', 'Before activation · baseline')}</span><strong>{time(baseline?.at)}</strong></div><span aria-hidden="true">→</span><div><span>{text('当前检测', 'Current check')}</span><strong>{time(report?.lastTestAt)}</strong></div></div><div className="workspace-compare-counts"><div><span>{text('检测到变化', 'Changed')}</span><strong>{baseline ? changedRows.length : '—'}</strong></div><div><span>{text('仍需关注', 'Needs attention')}</span><strong>{attentionRows.length}</strong></div><div><span>{text('缺少基线', 'Missing baseline')}</span><strong>{missingRows.length}</strong></div></div><p>{text('仅对比前后均有采样的实测值；变化数量不代表保护成功率。', 'Only sampled measurements can establish a change; change counts are not a success rate.')}</p></section>
           <div className="workspace-toolbar"><div className="workspace-filters" role="group" aria-label={text('对比环境', 'Comparison environment')}>{(['browser', 'claude'] as const).map(side => <button key={side} type="button" className="repair-button" aria-pressed={compareSide === side} onClick={() => setCompareSide(side)}>{side === 'browser' ? text('浏览器', 'Browser') : text('客户端', 'Client')}</button>)}</div><label className="workspace-monitor"><input type="checkbox" role="switch" checked={onlyChanges} onChange={event => setOnlyChanges(event.target.checked)} />{text('只看差异与未通过项', 'Only changes and unresolved items')}</label></div>
           {!baseline && <section className="workspace-panel"><p>{text('启动保护后查看前后对比。', 'Start protection to capture a baseline and compare results.')}</p></section>}
@@ -369,12 +922,34 @@ export function ProtectionWorkspace(props: Props) {
           <details className="workspace-panel workspace-details"><summary>{text('缺少基线', 'Missing baseline')} · {missingRows.length}</summary><p>{text('启动前没有有效采样，无法判断是否发生变化。', 'No valid sample before activation; changes cannot be determined.')}</p>{diffList(missingRows, text('所有项目均有基线。', 'All items have a baseline.'))}</details>
           {onlyChanges ? <details className="workspace-panel workspace-details"><summary>{text('未变化项目', 'Unchanged items')} · {unchangedRows.length}</summary>{diffList(unchangedRows, text('没有未变化项目。', 'No unchanged items.'))}</details> : <section className="workspace-panel"><h2>{text('未变化项目', 'Unchanged items')}</h2>{diffList(unchangedRows, text('没有未变化项目。', 'No unchanged items.'))}</section>}
           <details className="workspace-panel workspace-details"><summary>{text('检测与恢复记录','Test and restoration history')}{report?.history.length ? ` · ${report.history.length}` : ''}</summary>{report?.history.length ? <ol className="workspace-history">{report.history.map((event, index) => <li key={`${event.at}-${index}`}><time dateTime={event.at}>{time(event.at)}</time><span>{event.message}</span></li>)}</ol> : <p>{text('暂无记录','No events yet')}</p>}</details>
+          </>
+          )}
         </div>
         <footer className="workspace-footer"><span>{text('本机会话 · 检测结果仅反映采样时的环境', 'Local session · results reflect the sampled environment')}</span><span>{text('环境设置与实际验证分别呈现', 'Configuration and verification are shown separately')}</span></footer>
       </div>
     </div>
-    {settingsOpen && <WorkspaceSettingsDialog locale={locale} onClose={() => setSettingsOpen(false)} report={report} connected={connected} busy={busy} onMonitor={props.onMonitor} onProxyAddress={props.onProxyAddress} onProxyChanged={props.onProxyChanged} dismissedNoticeCount={dismissedNotices.length} onRestoreNotices={restoreDismissedNotices} />}
+    {settingsOpen && <WorkspaceSettingsDialog locale={locale} onClose={() => setSettingsOpen(false)} report={report} connected={connected} busy={busy} onMonitor={props.onMonitor} onProxyAddress={props.onProxyAddress} onProxyChanged={props.onProxyChanged} dismissedNoticeCount={dismissedNotices.length} onRestoreNotices={restoreDismissedNotices} repositoryUrl={REPOSITORY} onOpenDocs={() => { setSettingsOpen(false); setDocsOpen(true); }} />}
+    {accountDialogMode && (
+      <AccountProfilesDialog
+        locale={locale}
+        connected={connected}
+        mode={accountDialogMode}
+        initialState={profilesState}
+        identities={monitor?.identities}
+        accountCheck={currentAccountCheck}
+        onProfilesChanged={(next) => setProfilesState(next)}
+        onProfileSwitched={(next) => {
+          setProfilesState(next);
+          setHealthData(null);
+          props.onProxyChanged();
+        }}
+        onAccountCheckUpdated={handleAccountCheckUpdated}
+        onClose={() => setAccountDialogMode(null)}
+      />
+    )}
     {docsOpen && <DocumentationDialog locale={locale} onClose={() => setDocsOpen(false)} />}
+    {subscriptionOpen && <ClaudeSubscriptionDialog locale={locale} onClose={() => setSubscriptionOpen(false)} />}
     {vpsOpen && <VpsRecommendDialog locale={locale} onClose={() => setVpsOpen(false)} />}
+    {healthOpen && <HealthReportDialog locale={locale} loading={healthLoading} error={healthError} data={healthData} onReportUpdated={handleAccountCheckUpdated} onRefresh={() => void runHealthCheck()} onClose={() => setHealthOpen(false)} />}
   </section>;
 }

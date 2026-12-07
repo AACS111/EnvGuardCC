@@ -6,17 +6,30 @@ use tauri::Manager;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+static ON_EVENT: OnceLock<Box<dyn Fn(&'static str) + Send + Sync>> = OnceLock::new();
 
 pub fn set_active(active: bool) {
     ACTIVE.store(active, Ordering::SeqCst);
 }
+fn suspend() {
+    if let Some(handler) = ON_EVENT.get() {
+        handler("powerSuspend");
+    }
+}
 fn wake() {
+    if let Some(handler) = ON_EVENT.get() {
+        handler("powerWake");
+    }
     if let Some(window) = APP.get().and_then(|app| app.get_webview_window("main")) {
         let _ = window.eval("window.dispatchEvent(new Event('checkcc:resume'))");
     }
 }
-pub fn start(app: tauri::AppHandle) {
+pub fn start<F>(app: tauri::AppHandle, on_event: F)
+where
+    F: Fn(&'static str) + Send + Sync + 'static,
+{
     let _ = APP.set(app);
+    let _ = ON_EVENT.set(Box::new(on_event));
     #[cfg(target_os = "macos")]
     unsafe {
         mac_observers();
@@ -41,7 +54,9 @@ fn platform_loop() {
         w: usize,
         l: isize,
     ) -> isize {
-        if (message == WM_POWERBROADCAST && matches!(w, 7 | 18))
+        if message == WM_POWERBROADCAST && w == 4 {
+            suspend();
+        } else if (message == WM_POWERBROADCAST && matches!(w, 7 | 18))
             || (message == WM_WTSSESSION_CHANGE && w == 8)
         {
             wake();
@@ -114,10 +129,17 @@ unsafe fn mac_observers() {
         runtime::{Object, Sel},
         sel, sel_impl,
     };
+    extern "C" fn suspended(_: &Object, _: Sel, _: *mut Object) {
+        suspend();
+    }
     extern "C" fn resumed(_: &Object, _: Sel, _: *mut Object) {
         wake();
     }
     let mut declaration = ClassDecl::new("EnvGuardCCPowerObserver", class!(NSObject)).unwrap();
+    declaration.add_method(
+        sel!(suspended:),
+        suspended as extern "C" fn(&Object, Sel, *mut Object),
+    );
     declaration.add_method(
         sel!(resumed:),
         resumed as extern "C" fn(&Object, Sel, *mut Object),
@@ -125,6 +147,8 @@ unsafe fn mac_observers() {
     let observer: *mut Object = msg_send![declaration.register(), new];
     let workspace: *mut Object = msg_send![class!(NSWorkspace), sharedWorkspace];
     let center: *mut Object = msg_send![workspace, notificationCenter];
+    let sleep_name: *mut Object = msg_send![class!(NSString), stringWithUTF8String: b"NSWorkspaceWillSleepNotification\0".as_ptr()];
+    let _: () = msg_send![center, addObserver: observer selector: sel!(suspended:) name: sleep_name object: std::ptr::null_mut::<Object>()];
     for name in [
         "NSWorkspaceDidWakeNotification\0",
         "NSWorkspaceSessionDidBecomeActiveNotification\0",
