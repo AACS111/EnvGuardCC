@@ -53,14 +53,13 @@ export function HealthReportDialog({
   const [domainCheck, setDomainCheck] = useState<RiskDomainCheckResult | null>(null);
   const [domainChecking, setDomainChecking] = useState(false);
   const [domainError, setDomainError] = useState('');
-  const [localUpdatedData, setLocalUpdatedData] = useState<HealthReportResponse | null>(null);
+  const [localOverride, setLocalOverride] = useState<{
+    baseData: HealthReportResponse | null;
+    updated: HealthReportResponse;
+  } | null>(null);
   const [resetting, setResetting] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [resetError, setResetError] = useState('');
-
-  useEffect(() => {
-    setLocalUpdatedData(null);
-  }, [data]);
 
   const handleResetHistory = async () => {
     if (resetting || loading) return;
@@ -127,7 +126,7 @@ export function HealthReportDialog({
     };
   }, []);
 
-  const effectiveData = localUpdatedData ?? data;
+  const effectiveData = localOverride && localOverride.baseData === data ? localOverride.updated : data;
   const report = effectiveData?.report ?? null;
   const snap = effectiveData?.snapshot ?? null;
   const accountCheck: ClaudeAccountCheckResult | null = report?.accountCheck ?? snap?.accountCheck ?? null;
@@ -394,7 +393,7 @@ export function HealthReportDialog({
                   headingId="health-account-check-heading"
                   variant="health"
                   onResult={(updated) => {
-                    setLocalUpdatedData(updated);
+                    setLocalOverride({ baseData: data, updated });
                     onReportUpdated?.(updated);
                   }}
                 />
