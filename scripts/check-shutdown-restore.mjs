@@ -209,6 +209,7 @@ test('失效脚本注册不阻止撤销语言和接口覆盖，仍必须核对�
   assert.equal((await runtime.restore()).results[0].state, 'restored');
   assert.ok(methods.includes('Emulation.setUserAgentOverride'));
   assert.ok(methods.includes('Emulation.setLocaleOverride'));
+  assert.ok(methods.includes('Emulation.clearGeolocationOverride'));
   nativeMatches = false;
   assert.equal((await runtime.restore()).results[0].state, 'unverified');
 });

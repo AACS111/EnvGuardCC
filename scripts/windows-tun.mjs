@@ -428,13 +428,23 @@ export function createWindowsTun({
     stopWatch();
     watchStopped = false;
     const unsubscribe = typeof onStateChange === 'function' ? subscribe(onStateChange) : null;
-    const ms = Number.isFinite(intervalMs) && intervalMs >= 10 ? intervalMs : 250;
+    const baseMs = Number.isFinite(intervalMs) && intervalMs >= 10 ? intervalMs : 250;
+    const idleMs = baseMs >= 200 ? Math.max(baseMs, 1000) : baseMs;
+    let lastObservedState = state;
+    let stableTicks = 0;
     const scheduleNext = () => {
       if (watchStopped) return;
+      const delay = stableTicks >= 8 ? idleMs : baseMs;
       watchTimer = setTimeout(async () => {
         await watchTick();
+        if (state === lastObservedState) {
+          stableTicks = Math.min(stableTicks + 1, 16);
+        } else {
+          lastObservedState = state;
+          stableTicks = 0;
+        }
         scheduleNext();
-      }, ms);
+      }, delay);
       watchTimer.unref?.();
     };
     scheduleNext();

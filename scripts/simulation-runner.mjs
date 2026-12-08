@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFile, mkdir } from "node:fs/promises";
+import { readFile, mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { simulationCases } from "./simulation-catalog.mjs";
@@ -64,6 +64,7 @@ export function createSimulationRunner({ root = projectRoot, timeoutMs = 60000, 
       run.error = run.state === "failed" ? error ?? "部分本地自检未通过，请重试或查看测试报告。" : null;
       run.finishedAt = new Date().toISOString();
       child = null;
+      await rm(output, { recursive: true, force: true }).catch(() => {});
     };
     let timer;
     try {

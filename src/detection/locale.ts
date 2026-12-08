@@ -29,7 +29,7 @@ export const detectorLocaleText: Record<LocaleCode, DetectorLocaleText> = {
     signalLabels: {
       timezone: "系统时区", language: "浏览器语言", languageVariant: "语言文字特征", chineseFonts: "字体地区特征",
       vendorFonts: "厂商字体异常", domesticBrowser: "浏览器地区特征", domesticDevice: "设备地区特征", locale: "Intl 区域设置",
-      timezoneOffset: "时区偏移", emojiStyle: "Emoji 渲染风格", country: "网络出口", proxyCountry: "代理出口国家",
+      timezoneOffset: "时区偏移", geolocation: "浏览器地理位置", emojiStyle: "Emoji 渲染风格", country: "网络出口", proxyCountry: "代理出口国家",
       ipv4: "IPv4", browserIpLocation: "IP 位置", browserIpOrg: "网络组织", os: "操作系统",
       claudeReachability: "claude.ai 可达性", anthropicReachability: "Anthropic 官网可达性",
       apiReachability: "Anthropic API 浏览器侧可达性", claudeTrigger: "Claude 浏览器侧触发状态",
@@ -69,7 +69,7 @@ export const detectorLocaleText: Record<LocaleCode, DetectorLocaleText> = {
     signalLabels: {
       timezone: "系統時區", language: "瀏覽器語言", languageVariant: "語言文字特徵", chineseFonts: "字體地區特徵",
       vendorFonts: "廠商字體異常", domesticBrowser: "瀏覽器地區特徵", domesticDevice: "設備地區特徵", locale: "Intl 區域設定",
-      timezoneOffset: "時區偏移", emojiStyle: "Emoji 渲染風格", country: "網絡出口", proxyCountry: "代理出口國家",
+      timezoneOffset: "時區偏移", geolocation: "瀏覽器地理位置", emojiStyle: "Emoji 渲染風格", country: "網絡出口", proxyCountry: "代理出口國家",
       ipv4: "IPv4", browserIpLocation: "IP 位置", browserIpOrg: "網絡組織", os: "作業系統",
       claudeReachability: "claude.ai 可達性", anthropicReachability: "Anthropic 官網可達性",
       apiReachability: "Anthropic API 瀏覽器側可達性", claudeTrigger: "Claude 瀏覽器側觸發狀態",
@@ -109,7 +109,7 @@ export const detectorLocaleText: Record<LocaleCode, DetectorLocaleText> = {
     signalLabels: {
       timezone: "Часовой пояс", language: "Язык браузера", languageVariant: "Языковые признаки", chineseFonts: "Региональные шрифты",
       vendorFonts: "Шрифты производителя", domesticBrowser: "Регион браузера", domesticDevice: "Регион устройства", locale: "Intl locale",
-      timezoneOffset: "Смещение времени", emojiStyle: "Стиль Emoji", country: "Сетевой выход", proxyCountry: "Страна прокси",
+      timezoneOffset: "Смещение времени", geolocation: "Геолокация браузера", emojiStyle: "Стиль Emoji", country: "Сетевой выход", proxyCountry: "Страна прокси",
       ipv4: "IPv4", browserIpLocation: "IP-локация", browserIpOrg: "Сетевая организация", os: "ОС",
       claudeReachability: "Доступность claude.ai", anthropicReachability: "Доступность сайта Anthropic",
       apiReachability: "Доступность Anthropic API", claudeTrigger: "Срабатывание Claude в браузере",
@@ -149,7 +149,7 @@ export const detectorLocaleText: Record<LocaleCode, DetectorLocaleText> = {
     signalLabels: {
       timezone: "System timezone", language: "Browser language", languageVariant: "Language variant", chineseFonts: "Regional fonts",
       vendorFonts: "Vendor fonts", domesticBrowser: "Browser region traits", domesticDevice: "Device region traits", locale: "Intl locale",
-      timezoneOffset: "Timezone offset", emojiStyle: "Emoji rendering style", country: "Network exit", proxyCountry: "Proxy exit country",
+      timezoneOffset: "Timezone offset", geolocation: "Browser geolocation", emojiStyle: "Emoji rendering style", country: "Network exit", proxyCountry: "Proxy exit country",
       ipv4: "IPv4", browserIpLocation: "IP location", browserIpOrg: "Network organization", os: "Operating system",
       claudeReachability: "claude.ai reachability", anthropicReachability: "Anthropic website reachability",
       apiReachability: "Anthropic API browser reachability", claudeTrigger: "Claude browser-side trigger",

@@ -45,6 +45,7 @@ export function createDesktopGateway({ proxy = null } = {}) {
     try { url = destination(request.url, false); } catch { response.writeHead(400); response.end(); return; }
     const forwarded = proxyRequest(url, { method: request.method, headers: { ...headers(request.headers), host: url.host }, signal: AbortSignal.timeout(10000) }, received => {
       stats.requests++; record(url, 'connected');
+      received.on('error', () => response.destroy());
       response.writeHead(received.statusCode ?? 502, headers(received.headers));
       received.pipe(response);
     }, proxy);

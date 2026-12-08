@@ -14,6 +14,7 @@ import { activeRuntimePolicy, synchronizeBrowserCloak, watchBrowserCloak, type B
 import { installRuntimePolicy, restoreRuntimePolicy } from "@/detection/runtime-policy.mjs";
 import { protectionRequest } from "@/detection/protection";
 import { fetchSessionMonitor, generateHealthReport, type SessionMonitorSnapshot } from "@/detection/session-monitor";
+import { isAppWindowHidden, subscribeAppVisibility } from "@/detection/page-visibility";
 import { proxyRequest } from "@/detection/external-proxy";
 import { buildGatewayCheck } from "@/detection/gateway-check";
 import { BrowserPickerDialog } from "./BrowserPickerDialog";
@@ -404,11 +405,15 @@ export function Detector({ locale = "zh" }: { locale?: LocaleCode }) {
     if (!protection.connected) return;
     let active = true;
     const poll = () => {
+      if (isAppWindowHidden()) return;
       void fetchSessionMonitor().then((snap) => { if (active) setSessionMonitor(snap); }).catch(() => {});
     };
     poll();
     const timer = setInterval(poll, 5000);
-    return () => { active = false; clearInterval(timer); };
+    const unsubVisibility = subscribeAppVisibility(() => {
+      if (!isAppWindowHidden()) poll();
+    });
+    return () => { active = false; clearInterval(timer); unsubVisibility(); };
   }, [protection.connected, protection.report?.enabled, protection.report?.phase]);
   const handleGenerateHealthReport = useCallback(async () => {
     const result = await generateHealthReport();

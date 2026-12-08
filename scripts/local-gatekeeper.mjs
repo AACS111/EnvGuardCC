@@ -160,6 +160,7 @@ function connectViaHttpProxy(proxyUrl, targetHost, targetPort) {
         reject(new Error(`Upstream proxy CONNECT HTTP ${res.statusCode}`));
         return;
       }
+      socket.setTimeout(0);
       resolve({ socket, head });
     });
     req.end();
@@ -484,8 +485,13 @@ export function createLocalGatekeeper({
           headers,
         };
     const proxyReq = http.request(options, (proxyRes) => {
+      proxyRes.on('error', () => res.destroy());
       res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
       proxyRes.pipe(res);
+    });
+    proxyReq.setTimeout(30000, () => proxyReq.destroy(new Error('Upstream HTTP request timed out')));
+    res.once('close', () => {
+      if (!res.writableEnded) proxyReq.destroy();
     });
     proxyReq.on('error', () => {
       if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });

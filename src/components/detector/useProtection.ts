@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { protectionRequest, type ProtectionReport } from '@/detection/protection';
 import { watchProtectionConnection } from '@/detection/protection-connection.mjs';
+import { isAppWindowHidden, subscribeAppVisibility } from '@/detection/page-visibility';
 
 export function useProtection() {
   const [report, setReport] = useState<ProtectionReport | null>(null);
@@ -64,14 +65,30 @@ export function useProtection() {
   }, []);
   useEffect(() => {
     alive.current = true;
+    let hiddenTick = 0;
     const first = setTimeout(() => void refresh(), 0);
-    const timer = setInterval(() => void refresh(), 2500);
+    // 窗口隐藏到托盘时降频到 ~15s（仍保留断线自动恢复能力），回到前台立即刷新。
+    const timer = setInterval(() => {
+      if (isAppWindowHidden()) {
+        hiddenTick = (hiddenTick + 1) % 6;
+        if (hiddenTick !== 0) return;
+      } else {
+        hiddenTick = 0;
+      }
+      void refresh();
+    }, 2500);
+    const unsubVisibility = subscribeAppVisibility(() => {
+      if (!isAppWindowHidden()) {
+        hiddenTick = 0;
+        void refresh();
+      }
+    });
     const unwatch = watchProtectionConnection((event: { resume?: boolean } = {}) => {
       if (event.resume) { wakePending.current = true; wakeVersion.current++; }
       recovery.current.needed = true; recovery.current.retryAt = 0;
       void refresh();
     });
-    return () => { alive.current = false; actionController.current?.abort(); clearTimeout(first); clearInterval(timer); unwatch(); };
+    return () => { alive.current = false; actionController.current?.abort(); clearTimeout(first); clearInterval(timer); unsubVisibility(); unwatch(); };
   }, [refresh]);
   const act = async (action: string, data: object = {}) => {
     if (mutating.current && action !== 'restart' && action !== 'stop') throw new Error('已有配置操作正在执行，请稍后重试。');

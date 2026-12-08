@@ -99,7 +99,12 @@ export function AccountProfilesDialog({
   const [statusMessage, setStatusMessage] = useState('');
   const [error, setError] = useState('');
   const [copiedPath, setCopiedPath] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [exitByProfile, setExitByProfile] = useState<Record<string, VerifiedExitInfo>>({});
+
+  useEffect(() => () => {
+    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+  }, []);
 
   useEffect(() => {
     const element = dialog.current;
@@ -556,7 +561,11 @@ export function AccountProfilesDialog({
                       void copyText(selectedProfile.claudeConfigDir).then((ok) => {
                         if (!ok) return;
                         setCopiedPath(true);
-                        setTimeout(() => setCopiedPath(false), 1800);
+                        if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+                        copiedTimerRef.current = setTimeout(() => {
+                          copiedTimerRef.current = null;
+                          setCopiedPath(false);
+                        }, 1800);
                       });
                     }}
                   >

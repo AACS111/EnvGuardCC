@@ -254,6 +254,8 @@ export type SessionMonitorSnapshot = {
   claudeProcessCount: number;
   claudeProcessPeak: number;
   claudeInstances?: ClaudeInstanceBreakdown;
+  claudePeakInstances?: ClaudeInstanceBreakdown;
+  claudePeakAt?: string;
   fingerprintAccountsSeen: number;
   warningCount: number;
   riskCount: number;

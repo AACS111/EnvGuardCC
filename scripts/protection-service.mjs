@@ -38,10 +38,14 @@ export function targetFromExit(exit) {
   const language = COUNTRY_LANGUAGES[geo.countryCode]?.[0];
   if (!language) throw new Error('当前出口国家暂无可靠的语言适配规则。');
   const timezone = geo.timezone ?? COUNTRY_TIMEZONES[geo.countryCode] ?? null;
+  const validCoord = (value, max) => typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= max ? value : null;
   return {
     ip: geo.ip, countryCode: geo.countryCode, countryName: FALLBACK_COUNTRY_NAMES[geo.countryCode] ?? geo.countryCode,
+    geoSource: geo.source ?? null,
     region: geo.region ?? geo.regionName ?? null,
     city: geo.city, timezone, windowsTimezone: WINDOWS_ZONES[timezone] ?? null, language, locale: language,
+    latitude: validCoord(geo.latitude, 90),
+    longitude: validCoord(geo.longitude, 180),
     // 云机房/托管 IP 即使国家正确也可能被 Claude 拒绝；界面据此给出警告。
     asn: geo.asn ?? null, org: geo.org ?? null, isp: geo.isp ?? null, domain: geo.domain ?? null,
     hosting: typeof geo.hosting === "boolean" ? geo.hosting : isHostingExit(geo),

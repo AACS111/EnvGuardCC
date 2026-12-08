@@ -4,18 +4,19 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import type { LocaleCode } from '@/i18n/messages';
 import type { BrowserCloakExecution } from '@/detection/environment-runtime';
+import { isAppWindowHidden, subscribeAppVisibility } from '@/detection/page-visibility';
 
 function subscribeMotion(listener: () => void) {
   const media = window.matchMedia('(prefers-reduced-motion: reduce)');
   media.addEventListener('change', listener);
-  document.addEventListener('visibilitychange', listener);
+  const unsubscribeVisibility = subscribeAppVisibility(listener);
   return () => {
     media.removeEventListener('change', listener);
-    document.removeEventListener('visibilitychange', listener);
+    unsubscribeVisibility();
   };
 }
 
-const canAnimate = () => !document.hidden && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const canAnimate = () => !isAppWindowHidden() && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 type LatLon = { lat: number; lon: number };
 
@@ -232,11 +233,12 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
   const guardLabel = guardUnknown ? text('本地拦截状态待确认', 'Local blocking status is unverified')
     : active ? text('受保护通道已就绪', 'Protected session ready') : text('Claude 直连已阻断', 'Direct Claude access blocked');
 
-  // 实时时钟（客户端每秒更新；服务端渲染占位，避免 hydration mismatch）
+  // 实时时钟（客户端每秒更新；窗口隐藏到托盘时暂停更新以减少后台重渲染）
   const [clockText, setClockText] = useState<string>('--:--:--');
   const [utcOffset, setUtcOffset] = useState<string>('');
   useEffect(() => {
     const update = () => {
+      if (isAppWindowHidden()) return;
       if (active && targetTimezone) {
         setClockText(formatClock(targetTimezone));
         setUtcOffset(formatUtcOffset(targetTimezone));
@@ -247,7 +249,13 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
     };
     update();
     const timer = window.setInterval(update, 1000);
-    return () => window.clearInterval(timer);
+    const unsubVisibility = subscribeAppVisibility(() => {
+      if (!isAppWindowHidden()) update();
+    });
+    return () => {
+      window.clearInterval(timer);
+      unsubVisibility();
+    };
   }, [active, targetTimezone]);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -310,6 +318,66 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
     const cx = W / 2;
     const cy = H / 2 - 2;
     let rafId = 0;
+    let inViewport = true;
+    let lastDrawTime = 0;
+
+    // 预创建并复用静态渐变，避免每帧重复分配 GPU/Skia 渐变对象。
+    const shadowGrad = ctx.createRadialGradient(cx, cy + R + 7, 3, cx, cy + R + 7, 42);
+    shadowGrad.addColorStop(0, 'rgba(65,55,42,0.13)');
+    shadowGrad.addColorStop(1, 'rgba(65,55,42,0)');
+
+    const sphereGradOn = ctx.createRadialGradient(cx - 14, cy - 16, 6, cx, cy, R);
+    sphereGradOn.addColorStop(0, 'rgba(255,254,250,0.92)');
+    sphereGradOn.addColorStop(1, 'rgba(226,232,224,0.82)');
+
+    const sphereGradOff = ctx.createRadialGradient(cx - 14, cy - 16, 6, cx, cy, R);
+    sphereGradOff.addColorStop(0, 'rgba(255,254,250,0.92)');
+    sphereGradOff.addColorStop(1, 'rgba(232,223,216,0.86)');
+
+    const glassGrad = ctx.createRadialGradient(cx - 18, cy - 20, 4, cx, cy, R);
+    glassGrad.addColorStop(0, 'rgba(255,255,255,0.34)');
+    glassGrad.addColorStop(0.55, 'rgba(255,254,250,0.06)');
+    glassGrad.addColorStop(1, 'rgba(66,100,81,0.12)');
+
+    const arcGrad = ctx.createLinearGradient(cx - 40, cy + 20, cx + 40, cy - 30);
+    arcGrad.addColorStop(0, '#9b5b45');
+    arcGrad.addColorStop(1, '#426451');
+
+    // 按透明度分桶批量绘制球面点阵，将每帧 240 次独立 fill 降为少量路径提交。
+    const ALPHA_BUCKETS = 5;
+    const bucketColorsOn = Array.from({ length: ALPHA_BUCKETS }, (_, i) =>
+      `rgba(66, 100, 81, ${(0.12 + (i / (ALPHA_BUCKETS - 1)) * 0.78).toFixed(2)})`
+    );
+    const bucketColorsOff = Array.from({ length: ALPHA_BUCKETS }, (_, i) =>
+      `rgba(145, 110, 96, ${(0.12 + (i / (ALPHA_BUCKETS - 1)) * 0.78).toFixed(2)})`
+    );
+    const backBuckets: Array<Array<{ x: number; y: number; r: number }>> = Array.from(
+      { length: ALPHA_BUCKETS },
+      () => []
+    );
+    const frontBuckets: Array<Array<{ x: number; y: number; r: number }>> = Array.from(
+      { length: ALPHA_BUCKETS },
+      () => []
+    );
+
+    const flushDotBuckets = (
+      buckets: Array<Array<{ x: number; y: number; r: number }>>,
+      palette: string[]
+    ) => {
+      for (let b = 0; b < buckets.length; b++) {
+        const list = buckets[b];
+        if (list.length === 0) continue;
+        ctx.beginPath();
+        for (let i = 0; i < list.length; i++) {
+          const d = list[i];
+          ctx.moveTo(d.x + d.r, d.y);
+          ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+        }
+        ctx.fillStyle = palette[b];
+        ctx.fill();
+        list.length = 0;
+      }
+    };
 
     const rotYFn = (p: { x: number; y: number; z: number }, a: number) => {
       const c = Math.cos(a);
@@ -361,29 +429,42 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
     };
 
     const scheduleFrame = () => {
-      if (rafId === 0) {
+      if (rafId === 0 && inViewport && !isAppWindowHidden()) {
         rafId = window.requestAnimationFrame(renderFrame);
       }
     };
 
-    const renderFrame = () => {
+    const renderFrame = (now: number) => {
       rafId = 0;
+      if (!inViewport || isAppWindowHidden()) return;
       const s = stateRef.current;
+      // 空闲自转按 ~30fps 节流，拖拽或波纹反馈时保持 60fps 流畅度。
+      const interactive = s.dragging || s.burst > 0 || Math.abs(s.velY) > 0.002 || Math.abs(s.velX) > 0.002;
+      const minInterval = interactive ? 14 : 32;
+      if (lastDrawTime > 0 && now - lastDrawTime < minInterval) {
+        if (s.motion || s.dragging) scheduleFrame();
+        return;
+      }
+      const dtScale = lastDrawTime > 0 ? Math.min(3, Math.max(0.5, (now - lastDrawTime) / 16.67)) : 1;
+      lastDrawTime = now;
+
       if (s.motion) {
-        s.phase += 0.016;
-        s.orbitAng = (s.orbitAng + 0.0135) % (Math.PI * 2);
+        s.phase += 0.016 * dtScale;
+        s.orbitAng = (s.orbitAng + 0.0135 * dtScale) % (Math.PI * 2);
       }
 
       if (!s.dragging) {
         if (s.motion) {
-          s.rotY += s.velY + (s.active ? 0.005 : 0.0012);
-          s.tiltX += s.velX;
-          s.velY *= 0.93;
-          s.velX *= 0.9;
+          s.rotY += (s.velY + (s.active ? 0.005 : 0.0012)) * dtScale;
+          s.tiltX += s.velX * dtScale;
+          const dampY = Math.pow(0.93, dtScale);
+          const dampX = Math.pow(0.9, dtScale);
+          s.velY *= dampY;
+          s.velX *= dampX;
           // 轻微回弹至舒适倾角，悬停时向鼠标微倾
           const targetTilt = 0.26 + (s.hovering ? s.hoverY * 0.18 : 0);
           if (Math.abs(s.velX) < 0.002) {
-            s.tiltX += (targetTilt - s.tiltX) * 0.04;
+            s.tiltX += (targetTilt - s.tiltX) * Math.min(1, 0.04 * dtScale);
           }
         } else {
           s.velY = 0;
@@ -391,8 +472,8 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
         }
       }
       s.tiltX = Math.max(-0.85, Math.min(0.85, s.tiltX));
-      s.mix += ((s.active ? 1 : 0) - s.mix) * (s.motion ? 0.08 : 1);
-      if (s.burst > 0) s.burst = s.motion ? Math.max(0, s.burst - 0.025) : 0;
+      s.mix += ((s.active ? 1 : 0) - s.mix) * (s.motion ? Math.min(1, 0.08 * dtScale) : 1);
+      if (s.burst > 0) s.burst = s.motion ? Math.max(0, s.burst - 0.025 * dtScale) : 0;
 
       const mix = s.mix;
       const emix = easeInOutCubic(mix);
@@ -427,11 +508,8 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
 
       ctx.clearRect(0, 0, W, H);
 
-      // 1. 底部立体投影
-      const sh = ctx.createRadialGradient(cx, cy + R + 7, 3, cx, cy + R + 7, 42);
-      sh.addColorStop(0, 'rgba(65,55,42,0.13)');
-      sh.addColorStop(1, 'rgba(65,55,42,0)');
-      ctx.fillStyle = sh;
+      // 1. 底部立体投影（复用预创建渐变）
+      ctx.fillStyle = shadowGrad;
       ctx.beginPath();
       ctx.ellipse(cx, cy + R + 7, 42, 7.5, 0, 0, Math.PI * 2);
       ctx.fill();
@@ -447,29 +525,24 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
         drawClaudeCrab(ctx, crabX, crabY, crabScale, crabOpts);
       }
 
-      // 3. 半透明纸面球体底
-      const grad = ctx.createRadialGradient(cx - 14, cy - 16, 6, cx, cy, R);
-      grad.addColorStop(0, 'rgba(255,254,250,0.92)');
-      grad.addColorStop(1, mix > 0.5 ? 'rgba(226,232,224,0.82)' : 'rgba(232,223,216,0.86)');
+      // 3. 半透明纸面球体底（复用预创建渐变）
       ctx.beginPath();
       ctx.arc(cx, cy, R, 0, Math.PI * 2);
-      ctx.fillStyle = grad;
+      ctx.fillStyle = mix > 0.5 ? sphereGradOn : sphereGradOff;
       ctx.fill();
 
-      // 4. 背面半球点阵（z < 0，位于球内小螃蟹后方）
+      // 4. 背面半球点阵（z < 0，位于球内小螃蟹后方；按透明度分桶批量绘制）
+      const dotPalette = mix > 0.5 ? bucketColorsOn : bucketColorsOff;
       for (const p of SPHERE_POINTS) {
         const pr = project(p);
         if (pr.z >= 0) continue;
         const depth = (pr.z + 1) / 2;
         const alpha = 0.08 + depth * 0.22;
         const size = 0.72 + depth * 0.7;
-        ctx.beginPath();
-        ctx.arc(pr.sx, pr.sy, size, 0, Math.PI * 2);
-        ctx.fillStyle = mix > 0.5
-          ? `rgba(66, 100, 81, ${alpha.toFixed(2)})`
-          : `rgba(145, 110, 96, ${alpha.toFixed(2)})`;
-        ctx.fill();
+        const bucket = Math.min(ALPHA_BUCKETS - 1, Math.max(0, Math.floor(((alpha - 0.08) / 0.87) * ALPHA_BUCKETS)));
+        backBuckets[bucket].push({ x: pr.sx, y: pr.sy, r: size });
       }
+      flushDotBuckets(backBuckets, dotPalette);
 
       // 5. 开启态：小螃蟹收束至防护球内部核心 + 柔和保护罩玻璃反光
       if (crabLayer === 'inside') {
@@ -480,12 +553,9 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
         ctx.clip();
 
         if (glassMix > 0.01) {
-          const aura = ctx.createRadialGradient(crabX, crabY, 2, crabX, crabY, 26);
-          aura.addColorStop(0, `rgba(66,100,81,${(0.16 * glassMix).toFixed(2)})`);
-          aura.addColorStop(1, 'rgba(66,100,81,0)');
-          ctx.fillStyle = aura;
+          ctx.fillStyle = `rgba(66,100,81,${(0.1 * glassMix).toFixed(2)})`;
           ctx.beginPath();
-          ctx.arc(crabX, crabY, 26, 0, Math.PI * 2);
+          ctx.arc(crabX, crabY, 22, 0, Math.PI * 2);
           ctx.fill();
         }
 
@@ -493,17 +563,13 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
 
         if (glassMix > 0.01) {
           ctx.globalAlpha = glassMix;
-          const glass = ctx.createRadialGradient(cx - 18, cy - 20, 4, cx, cy, R);
-          glass.addColorStop(0, 'rgba(255,255,255,0.34)');
-          glass.addColorStop(0.55, 'rgba(255,254,250,0.06)');
-          glass.addColorStop(1, 'rgba(66,100,81,0.12)');
-          ctx.fillStyle = glass;
+          ctx.fillStyle = glassGrad;
           ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
         }
         ctx.restore();
       }
 
-      // 6. 正面半球点阵（z >= 0，从球内小螃蟹身前掠过，建立真实“在内部”的景深）
+      // 6. 正面半球点阵（z >= 0，从球内小螃蟹身前掠过，建立真实“在内部”的景深；分桶批量绘制）
       const pointerPx = cx + s.hoverX * R;
       const pointerPy = cy + s.hoverY * R;
       for (const p of SPHERE_POINTS) {
@@ -517,13 +583,10 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
         }
         const alpha = Math.min(0.95, 0.14 + depth * (0.46 * mix + 0.32 * (1 - mix)) + boost);
         const size = 0.8 + depth * 1.05 + boost * 0.75;
-        ctx.beginPath();
-        ctx.arc(pr.sx, pr.sy, size, 0, Math.PI * 2);
-        ctx.fillStyle = mix > 0.5
-          ? `rgba(66, 100, 81, ${alpha.toFixed(2)})`
-          : `rgba(145, 110, 96, ${alpha.toFixed(2)})`;
-        ctx.fill();
+        const bucket = Math.min(ALPHA_BUCKETS - 1, Math.max(0, Math.floor(((alpha - 0.08) / 0.87) * ALPHA_BUCKETS)));
+        frontBuckets[bucket].push({ x: pr.sx, y: pr.sy, r: size });
       }
+      flushDotBuckets(frontBuckets, dotPalette);
 
       // 7. 球体轮廓与左上角高光弧
       ctx.save();
@@ -558,10 +621,7 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
           if (i === 0) ctx.moveTo(pr.sx, pr.sy);
           else ctx.lineTo(pr.sx, pr.sy);
         }
-        const aGrad = ctx.createLinearGradient(cx - 40, cy + 20, cx + 40, cy - 30);
-        aGrad.addColorStop(0, '#9b5b45');
-        aGrad.addColorStop(1, '#426451');
-        ctx.strokeStyle = aGrad;
+        ctx.strokeStyle = arcGrad;
         ctx.lineWidth = 2.15;
         ctx.lineCap = 'round';
         ctx.stroke();
@@ -650,10 +710,40 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
       }
     };
 
+    let observer: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      observer = new IntersectionObserver((entries) => {
+        const visible = entries.some((entry) => entry.isIntersecting);
+        inViewport = visible;
+        if (visible) {
+          lastDrawTime = 0;
+          scheduleFrame();
+        } else if (rafId !== 0) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      });
+      observer.observe(canvas);
+    }
+
+    const unsubVisibility = subscribeAppVisibility(() => {
+      if (isAppWindowHidden()) {
+        if (rafId !== 0) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else {
+        lastDrawTime = 0;
+        scheduleFrame();
+      }
+    });
+
     scheduleFrameRef.current = scheduleFrame;
     scheduleFrame();
     return () => {
       scheduleFrameRef.current = null;
+      observer?.disconnect();
+      unsubVisibility();
       if (rafId !== 0) window.cancelAnimationFrame(rafId);
     };
   }, []);

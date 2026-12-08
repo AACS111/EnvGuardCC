@@ -97,15 +97,16 @@ test('网关网络类型保留住宅、机房、未知三态及原有风险权�
   }
 });
 
-test('49 enabled signals exclude the removed API check; offline and non-applicable are not passes',()=>{
-  assert.equal(Object.values(signalConfig).filter(config=>config.enabled).length,49);
+test('50 enabled signals exclude the removed API check; offline and non-applicable are not passes',()=>{
+  assert.equal(Object.values(signalConfig).filter(config=>config.enabled).length,50);
   const result = buildGatewayCheck(null,'zh','offline');
   const signals = index(result);
-  assert.equal(result.signals.length,49);
+  assert.equal(result.signals.length,50);
   assert.equal(signals.apiReachability,undefined);
   assert.equal(signals.claudeReachability.assessment,'unknown');
   assert.equal(signals.country.assessment,'unknown');
   assert.equal(signals.webrtcLeak.assessment,'not_applicable');
+  assert.equal(signals.geolocation.assessment,'not_applicable');
   assert.equal(signals.chineseFonts.assessment,'not_applicable');
   assert.equal(result.signals.reduce((sum,signal)=>sum+signal.contribution,0),0);
   assert.equal(result.verifiedRequest,false);
@@ -886,9 +887,9 @@ test('verification score separates full passing credit from provisional half cre
   for (const patch of [{testedAt:undefined},{testedAt:'invalid'},{value:null},{assessment:'unknown'},{observation:'review'},{observation:'inconclusive'},{state:'running'}]) assert.equal(verificationPoint({...good,...patch}),10);
   for (const patch of [{assessment:'error'},{assessment:'warning'},{contribution:5}]) assert.equal(verificationPoint({...good,...patch}),0);
   const passed = Object.keys(signalConfig).map(id=>({...good,id}));
-  assert.equal(verificationScores(passed,passed).combined,256);
+  assert.equal(verificationScores(passed,passed).combined,257);
   const absent = verificationScores(null,null);
-  assert.equal(absent.combined,128); assert.equal(absent.coverage.combined.provisional,128); assert.equal(absent.coverage.combined.passed,0);
+  assert.equal(absent.combined,128.5); assert.equal(absent.coverage.combined.provisional,128.5); assert.equal(absent.coverage.combined.passed,0);
   const partial = verificationScores([good],null);
   assert.equal(partial.coverage.browser.passed,1);
   assert.equal(partial.coverage.combined.passed,0,'a shared item needs both applicable sides');
@@ -897,9 +898,9 @@ test('verification score separates full passing credit from provisional half cre
   assert.equal(both.coverage.combined.passed,1);
   assert.ok(both.combined>0 && both.combined<both.coverage.combined.maximum);
   const failed = verificationScores(passed,passed.map(s=>s.id==='language'?{...s,contribution:5,assessment:'warning'}:s));
-  assert.equal(failed.coverage.combined.passed,48); assert.equal(failed.combined,236);
+  assert.equal(failed.coverage.combined.passed,49); assert.equal(failed.combined,237);
   const na = verificationScores(passed.map(s=>s.id==='language'?{...s,assessment:'not_applicable'}:s),passed.map(s=>s.id==='language'?{...s,assessment:'not_applicable'}:s));
-  assert.equal(na.coverage.combined.possible,48); assert.equal(na.coverage.combined.passed,48); assert.equal(na.combined,236);
+  assert.equal(na.coverage.combined.possible,49); assert.equal(na.coverage.combined.passed,49); assert.equal(na.combined,237);
   assert.equal(verificationPoint({...good,contribution:NaN}),10);
   assert.equal(verificationPoint({...good,assessment:'not_applicable'}),null);
 });
@@ -945,8 +946,8 @@ test('reference weights, pass credit and card state require the same evidence',(
   assert.equal(verificationPoint({...good,id:'requestHeaders'}),1,'extended items receive baseline credit');
   const font={...good,id:'chineseFonts'};
   const result=verificationScores([font,good],[good]);
-  assert.equal(result.browser,110.5); assert.equal(result.claude,88.5); assert.equal(result.combined,146,'shared language counted once and pending gets half credit');
-  assert.equal(verificationScores([{...good,id:'os'}],null).browser,93,'a measured extended item replaces half credit with full baseline credit');
+  assert.equal(result.browser,111); assert.equal(result.claude,88.5); assert.equal(result.combined,146.5,'shared language counted once and pending gets half credit');
+  assert.equal(verificationScores([{...good,id:'os'}],null).browser,93.5,'a measured extended item replaces half credit with full baseline credit');
 });
 
 test('double risk rings use the same weighted score deficit as the score meters',()=>{
@@ -957,7 +958,7 @@ test('double risk rings use the same weighted score deficit as the score meters'
   const flagged={...good,score:1,contribution:20,assessment:'warning'};
   const estimate=environmentRiskEstimates([flagged,unknown],[]).browser;
   assert.equal(estimate.value,55,'failed language gets zero credit; unresolved items retain half credit');
-  assert.equal(estimate.observedWeight,20); assert.equal(estimate.totalWeight,185);
+  assert.equal(estimate.observedWeight,20); assert.equal(estimate.totalWeight,186);
   assert.equal(environmentRiskEstimates([{...flagged,assessment:'error'}],[]).browser.value,55,'failed diagnostics earn zero credit');
   assert.equal(environmentRiskEstimates([good],[]).browser.value,45,'a passed language does not erase unresolved items');
   assert.equal(environmentRiskEstimates([{...flagged,id:'emojiStyle'}],[]).browser.value,51,'emoji uses the same verification weight as the score meter');
@@ -1016,7 +1017,7 @@ test('failed enabled reachability lowers credit while removed API evidence is ex
   const passed=Object.entries(signalConfig).filter(([,config])=>config.enabled).map(([id])=>({id,value:'measured',score:0,weight:signalConfig[id].weight,contribution:0,assessment:'ok',testedAt:'2026-10-24T00:00:00Z'}));
   const full=verificationScores(passed,passed);
   assert.equal(full.claude,157); assert.equal(full.coverage.claude.maximum,157);
-  assert.equal(full.combined,256);
+  assert.equal(full.combined,257);
   assert.equal(verificationWeight('apiReachability'),0);
   const removed={id:'apiReachability',value:'old failed API check',assessment:'error',testedAt:'2026-10-24T00:00:00Z',contribution:0};
   assert.equal(verificationScores([...passed,removed],[...passed,removed]).combined,full.combined);
@@ -1027,7 +1028,7 @@ test('failed enabled reachability lowers credit while removed API evidence is ex
     const client=passed.map(sample=>sample.id==='anthropicReachability'?{...sample,assessment}:sample);
     const score=verificationScores(passed,client);
     assert.equal(score.claude,156); assert.equal(score.coverage.claude.failed,1);
-    assert.equal(score.combined,255,'the shared failed item is counted once');
+    assert.equal(score.combined,256,'the shared failed item is counted once');
     assert.equal(verificationPoint(client.find(sample=>sample.id==='anthropicReachability')),0);
     assert.ok(environmentRiskEstimates(passed,client).claude.value>0,'known failures cannot produce a clear indicator');
   }
@@ -1210,4 +1211,66 @@ test('normalized score display preserves the original weighted measurement and e
   assert.match(measured, /width:50%/);
   assert.doesNotMatch(render(null), /aria-valuenow/);
   assert.match(render(null), /Not tested/);
+});
+
+test('browser geolocation signal checks permission without prompting and flags physical mismatch', async () => {
+  const { runBrowserScan } = require(path.join(root, 'src/detection/browser-scan.ts'));
+  const { detectorLocaleText } = require(path.join(root, 'src/detection/locale.ts'));
+  const navDesc = Object.getOwnPropertyDescriptor(global, 'navigator');
+  const fetchOrig = global.fetch;
+  try {
+    let getPosCalled = 0;
+    global.fetch = async (url) => {
+      if (String(url).includes('ipwho.is')) {
+        return { ok: true, json: async () => ({ ip: '203.0.113.10', country_code: 'JP', city: 'Tokyo', region: 'Tokyo', latitude: 35.6895, longitude: 139.6917, timezone: { id: 'Asia/Tokyo' }, connection: { asn: 2516, org: 'KDDI' } }) };
+      }
+      return { ok: false, status: 503 };
+    };
+    // 1. prompt 状态不调用 getCurrentPosition，不弹权限窗，判为 ok
+    Object.defineProperty(global, 'navigator', {
+      configurable: true,
+      value: {
+        languages: ['en-US'], language: 'en-US', userAgent: 'Mozilla/5.0 Chrome/130.0', platform: 'Win32',
+        permissions: { query: async () => ({ state: 'prompt' }) },
+        geolocation: { getCurrentPosition: () => { getPosCalled++; } },
+      },
+    });
+    const promptScan = await runBrowserScan('auto', 'zh', detectorLocaleText.zh, 'geolocation');
+    const promptSignal = promptScan.signals.find((s) => s.id === 'geolocation');
+    assert.equal(getPosCalled, 0);
+    assert.equal(promptSignal.assessment, 'ok');
+    assert.match(promptSignal.value, /未静默暴露/);
+
+    // 2. granted 且坐标与出口 IP（东京）一致 -> ok
+    Object.defineProperty(global, 'navigator', {
+      configurable: true,
+      value: {
+        languages: ['en-US'], language: 'en-US', userAgent: 'Mozilla/5.0 Chrome/130.0', platform: 'Win32',
+        permissions: { query: async () => ({ state: 'granted' }) },
+        geolocation: { getCurrentPosition: (ok) => ok({ coords: { latitude: 35.68, longitude: 139.70, accuracy: 150 } }) },
+      },
+    });
+    const alignedScan = await runBrowserScan('auto', 'zh', detectorLocaleText.zh, 'geolocation');
+    const alignedSignal = alignedScan.signals.find((s) => s.id === 'geolocation');
+    assert.equal(alignedSignal.assessment, 'ok');
+    assert.match(alignedSignal.value, /一致/);
+
+    // 3. granted 且坐标在上海（距东京 ~1760 km） -> warning
+    Object.defineProperty(global, 'navigator', {
+      configurable: true,
+      value: {
+        languages: ['en-US'], language: 'en-US', userAgent: 'Mozilla/5.0 Chrome/130.0', platform: 'Win32',
+        permissions: { query: async () => ({ state: 'granted' }) },
+        geolocation: { getCurrentPosition: (ok) => ok({ coords: { latitude: 31.2304, longitude: 121.4737, accuracy: 50 } }) },
+      },
+    });
+    const mismatchScan = await runBrowserScan('auto', 'zh', detectorLocaleText.zh, 'geolocation');
+    const mismatchSignal = mismatchScan.signals.find((s) => s.id === 'geolocation');
+    assert.equal(mismatchSignal.assessment, 'warning');
+    assert.match(mismatchSignal.value, /不一致/);
+  } finally {
+    global.fetch = fetchOrig;
+    if (navDesc) Object.defineProperty(global, 'navigator', navDesc);
+    else delete global.navigator;
+  }
 });

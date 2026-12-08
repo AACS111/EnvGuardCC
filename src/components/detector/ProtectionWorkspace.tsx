@@ -20,6 +20,7 @@ import { BrowserCloakStatus } from './BrowserCloakStatus';
 import { ClaudeDesktopLaunch } from './ClaudeDesktopLaunch';
 import { ProtectionFlow } from './ProtectionFlow';
 import type { BrowserCloakExecution } from '@/detection/environment-runtime';
+import { isAppWindowHidden, subscribeAppVisibility } from '@/detection/page-visibility';
 import { describeExit } from '@/detection/exit-quality.mjs';
 import { measurementStatus, measurementPoints } from '@/detection/measurement-status';
 import { signalPolicy } from '@/detection/signal-policy';
@@ -273,8 +274,15 @@ export function ProtectionWorkspace(props: Props) {
   const [monitorNow, setMonitorNow] = useState(() => Date.now());
   useEffect(() => {
     if (!monitor?.active || !monitor.startedAt) return;
-    const timer = setInterval(() => setMonitorNow(Date.now()), 1000);
-    return () => clearInterval(timer);
+    const tick = () => {
+      if (!isAppWindowHidden()) setMonitorNow(Date.now());
+    };
+    const timer = setInterval(tick, 1000);
+    const unsubVisibility = subscribeAppVisibility(tick);
+    return () => {
+      clearInterval(timer);
+      unsubVisibility();
+    };
   }, [monitor?.active, monitor?.startedAt]);
   const liveMonitorDurationMs = (() => {
     if (!monitor) return 0;
@@ -837,8 +845,16 @@ export function ProtectionWorkspace(props: Props) {
                 <dd className="workspace-monitor-stat__note" data-alert={(monitor?.claudeProcessPeak ?? 0) >= 5 ? 'true' : undefined}>
                   {monitor?.claudeInstances
                     ? text(
-                        `桌面端 ${monitor.claudeInstances.desktop} · Claude Code ${monitor.claudeInstances.claudeCode} · 受管网页 ${monitor.claudeInstances.web}`,
-                        `Desktop ${monitor.claudeInstances.desktop} · Code ${monitor.claudeInstances.claudeCode} · Web ${monitor.claudeInstances.web}`,
+                        `桌面端 ${monitor.claudeInstances.desktop} · Claude Code ${monitor.claudeInstances.claudeCode} · 受管网页 ${monitor.claudeInstances.web}${
+                          monitor.claudePeakInstances && (monitor.claudeProcessPeak ?? 0) > (monitor.claudeProcessCount ?? 0)
+                            ? `（峰：桌 ${monitor.claudePeakInstances.desktop} / Code ${monitor.claudePeakInstances.claudeCode} / 网 ${monitor.claudePeakInstances.web}）`
+                            : ''
+                        }`,
+                        `Desktop ${monitor.claudeInstances.desktop} · Code ${monitor.claudeInstances.claudeCode} · Web ${monitor.claudeInstances.web}${
+                          monitor.claudePeakInstances && (monitor.claudeProcessPeak ?? 0) > (monitor.claudeProcessCount ?? 0)
+                            ? ` (peak: D ${monitor.claudePeakInstances.desktop} / C ${monitor.claudePeakInstances.claudeCode} / W ${monitor.claudePeakInstances.web})`
+                            : ''
+                        }`,
                       )
                     : (monitor?.claudeProcessPeak ?? 0) >= 5
                       ? text('超过高并发阈值', 'Above threshold')

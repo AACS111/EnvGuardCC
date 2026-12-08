@@ -2,7 +2,7 @@
 // 输出按 signalConfig 的 50 项顺序排列，便于与 Claude 网关侧逐项对比。
 import { collectBrowserEnvironment, makeSignal, makeSignalScore, type BrowserEnvironmentSnapshot } from "./client-engine";
 import { detectionConfig, getSignalConfig } from "./config";
-import { collectBrowserIpIntel, collectBrowserReachability, probeWebrtc, RISK_COUNTRIES, type BrowserIpIntelligence, type BrowserReachability, type WebrtcProbe } from "./browser-probes";
+import { collectBrowserIpIntel, collectBrowserReachability, haversineKm, probeGeolocation, probeWebrtc, RISK_COUNTRIES, type BrowserIpIntelligence, type BrowserReachability, type GeolocationProbe, type WebrtcProbe } from "./browser-probes";
 import type { DetectorLocaleText } from "./locale";
 import type { LocaleCode } from "@/i18n/messages";
 import type { RegionCode, SignalResult } from "./types";
@@ -23,11 +23,12 @@ const DATACENTER_PATTERN = /(cloud|amazon|aws|google|azure|digitalocean|ovh|hetz
 
 export async function runBrowserScan(region: RegionCode, locale: LocaleCode, text: DetectorLocaleText, signalId?: string): Promise<BrowserScan> {
   const snapshot = collectBrowserEnvironment(text);
-  // 三项并行：WebRTC 候选、出口情报、可达性；任一失败都不阻塞其它信号。
-  const [webrtc, ipIntel, reachability] = await Promise.all([
+  // 四项并行：WebRTC 候选、出口情报、可达性、浏览器地理位置权限/坐标；任一失败都不阻塞其它信号。
+  const [webrtc, ipIntel, reachability, geolocation] = await Promise.all([
     !signalId || signalId.startsWith("webrtc") ? probeWebrtc() : Promise.resolve({ supported: false, candidates: 0, publicIps: [], hostCount: 0, srflxCount: 0, mdnsCount: 0, error: null } as WebrtcProbe),
-    !signalId || ["country", "ipv4", "browserIpLocation", "browserIpOrg", "claudeAccessRisk", "webrtcConsistency"].includes(signalId) || signalId.startsWith("webrtc") ? collectBrowserIpIntel(locale).catch(() => null) : Promise.resolve(null),
+    !signalId || ["country", "ipv4", "browserIpLocation", "browserIpOrg", "claudeAccessRisk", "webrtcConsistency", "geolocation"].includes(signalId) || signalId.startsWith("webrtc") ? collectBrowserIpIntel(locale).catch(() => null) : Promise.resolve(null),
     !signalId || ["claudeReachability", "anthropicReachability", "claudeAccessRisk"].includes(signalId) ? collectBrowserReachability().catch(() => null) : Promise.resolve(null),
+    !signalId || signalId === "geolocation" ? probeGeolocation().catch(() => ({ supported: false, permission: "unknown", latitude: null, longitude: null, accuracy: null, error: null } as GeolocationProbe)) : Promise.resolve(null),
   ]);
 
   const base = collectBrowserSignals(region, text, detectionConfig, snapshot, { webrtc, signalId }).signals;
@@ -133,7 +134,66 @@ export async function runBrowserScan(region: RegionCode, locale: LocaleCode, tex
     environment: "browser",
   });
 
-  // 按 50 项顺序输出；浏览器侧无法测的项明确标注需要切换环境。
+  const activePolicy = activeRuntimePolicy();
+  if (geolocation) {
+    const zh = locale.startsWith("zh");
+    const fmt = (lat: number, lon: number) => `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+    const policyGeo = activePolicy.geolocation;
+    if (!geolocation.supported) {
+      put("geolocation", {
+        ...makeSignal("geolocation", label.geolocation, zh ? "浏览器不支持 Geolocation 接口" : "Geolocation API unavailable", 0, false, text, detectionConfig),
+        assessment: "not_applicable",
+        environment: "browser",
+      });
+    } else if (geolocation.permission === "granted" && geolocation.latitude !== null && geolocation.longitude !== null) {
+      const coordsText = fmt(geolocation.latitude, geolocation.longitude);
+      if (typeof primary?.latitude === "number" && typeof primary?.longitude === "number") {
+        const km = Math.round(haversineKm(geolocation.latitude, geolocation.longitude, primary.latitude, primary.longitude));
+        const consistent = km <= 150;
+        put("geolocation", {
+          ...makeSignalScore("geolocation", label.geolocation, zh ? `${coordsText}（距出口约 ${km} km，${consistent ? "一致" : "与出口不一致"}）` : `${coordsText} (~${km} km from exit, ${consistent ? "aligned" : "mismatch"})`, 0, consistent ? 0 : 1, text, detectionConfig),
+          assessment: consistent ? "ok" : "warning",
+          detail: zh
+            ? (consistent ? "浏览器已授权定位，当前坐标与出口 IP 所在区域一致。" : `浏览器实际定位（${coordsText}）与出口 IP 位置（${fmt(primary.latitude, primary.longitude)}）相距约 ${km} km，可能通过 Wi-Fi/系统定位暴露真实物理位置。请使用受管浏览器并开启环境防护，或关闭该站点的定位权限。`)
+            : (consistent ? "Browser geolocation is granted and matches the exit IP region." : `Browser geolocation (${coordsText}) is ~${km} km away from exit IP (${fmt(primary.latitude, primary.longitude)}). Use the managed browser with protection enabled or revoke location permission.`),
+          environment: "browser",
+        });
+      } else {
+        put("geolocation", {
+          ...makeSignal("geolocation", label.geolocation, zh ? `${coordsText}（出口坐标缺失，无法核对）` : `${coordsText} (exit coordinates unavailable)`, 0, false, text, detectionConfig),
+          assessment: "unknown",
+          observation: "inconclusive",
+          detail: zh ? "已读取浏览器坐标，但出口 IP 未返回经纬度，暂无法核对一致性。" : "Browser coordinates read, but exit IP coordinates are unavailable for comparison.",
+          environment: "browser",
+        });
+      }
+    } else if (geolocation.permission === "granted" && geolocation.error) {
+      put("geolocation", {
+        ...makeSignal("geolocation", label.geolocation, zh ? `定位已授权但读取失败（${geolocation.error}）` : `Location granted but read failed (${geolocation.error})`, 0, false, text, detectionConfig),
+        assessment: "unknown",
+        observation: "unavailable",
+        environment: "browser",
+      });
+    } else if (policyGeo) {
+      const coordsText = fmt(policyGeo.latitude, policyGeo.longitude);
+      put("geolocation", {
+        ...makeSignal("geolocation", label.geolocation, zh ? `已对齐出口 IP 坐标（${coordsText}）` : `Aligned to exit IP (${coordsText})`, 0, false, text, detectionConfig),
+        assessment: "ok",
+        detail: zh ? "受管浏览器已通过原生 CDP 覆写 Geolocation，受保护站点获取定位时将返回出口 IP 坐标，不读取真实物理位置。" : "Managed browser overrides Geolocation via native CDP; protected sites receive exit IP coordinates instead of physical location.",
+        environment: "browser",
+      });
+    } else {
+      const denied = geolocation.permission === "denied";
+      put("geolocation", {
+        ...makeSignal("geolocation", label.geolocation, zh ? (denied ? "定位权限已拒绝（未暴露物理位置）" : "权限未放行（需询问，未静默暴露）") : (denied ? "Location denied (physical location not exposed)" : "Prompt required (no silent exposure)"), 0, false, text, detectionConfig),
+        assessment: "ok",
+        detail: zh ? "当前页面未获得静默定位权限；开启环境防护后，受管浏览器会自动将受保护站点读到的定位覆盖为出口 IP 坐标。" : "No silent location access on this page; with protection enabled, the managed browser overrides geolocation to the exit IP coordinates.",
+        environment: "browser",
+      });
+    }
+  }
+
+  // 按配置顺序输出；浏览器侧无法测的项明确标注需要切换环境。
   const signals = Object.entries(detectionConfig.signals)
     .filter(([, config]) => config.enabled)
     .sort(([, a], [, b]) => a.order - b.order)
@@ -148,7 +208,6 @@ export async function runBrowserScan(region: RegionCode, locale: LocaleCode, tex
       };
     });
 
-  const activePolicy = activeRuntimePolicy();
   if (activePolicy.webrtcDisabled && typeof window !== "undefined" && !window.RTCPeerConnection && !(window as unknown as { webkitRTCPeerConnection?: unknown }).webkitRTCPeerConnection) {
     const sample = signals.find((signal) => signal.id === "webrtcLeak");
     if (sample) Object.assign(sample, { value: locale.startsWith("zh") ? "WebRTC 已屏蔽（浏览器接口）" : "WebRTC blocked at browser interface", assessment: "ok", score: 0, contribution: 0 });

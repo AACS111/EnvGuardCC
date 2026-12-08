@@ -170,11 +170,27 @@ impl Backend {
     }
 }
 
+fn notify_window_visibility(window: &WebviewWindow, visible: bool) {
+    if !window
+        .url()
+        .ok()
+        .is_some_and(|url| trusted_url(window.label(), &url))
+    {
+        return;
+    }
+    let hidden = if visible { "false" } else { "true" };
+    let script = format!(
+        "globalThis.__ENVGUARD_WINDOW_HIDDEN__ = {hidden}; window.dispatchEvent(new CustomEvent('envguardcc:visibility', {{ detail: {{ hidden: {hidden} }} }}));"
+    );
+    let _ = window.eval(&script);
+}
+
 fn show(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        notify_window_visibility(&window, true);
     }
 }
 
@@ -545,6 +561,9 @@ fn start(app: &tauri::AppHandle, backend: Arc<Backend>) -> Result<(), Box<dyn st
                 {
                     // Retry after navigation has committed so early renderer reads can recover.
                     let _ = window.eval(bridge(&ports));
+                    let visible = window.is_visible().unwrap_or(false)
+                        && !window.is_minimized().unwrap_or(false);
+                    notify_window_visibility(&window, visible);
                     if std::env::var("CHECKCC_DESKTOP_SMOKE").as_deref() == Ok("1") {
                         let _ = window.eval(include_str!("../../desktop/smoke.js"));
                     }
@@ -567,7 +586,10 @@ fn start(app: &tauri::AppHandle, backend: Arc<Backend>) -> Result<(), Box<dyn st
             tauri::webview::NewWindowResponse::Deny
         });
         #[cfg(windows)]
-        let builder = builder.data_directory(user_data.join("webview"));
+        let builder = builder
+            .data_directory(user_data.join("webview"))
+            // 禁用 2D Canvas 硬件加速，避免 Windows WebView2 GPU 进程在长期运行或隐藏后持续泄漏显存/共享内存。
+            .additional_browser_args("--disable-accelerated-2d-canvas");
         let result = builder.build();
         match result {
             Ok(window) => {
@@ -575,6 +597,9 @@ fn start(app: &tauri::AppHandle, backend: Arc<Backend>) -> Result<(), Box<dyn st
                     && std::env::var("CHECKCC_DESKTOP_SMOKE").as_deref() != Ok("1")
                 {
                     let _ = window.show();
+                    notify_window_visibility(&window, true);
+                } else {
+                    notify_window_visibility(&window, false);
                 }
                 if backend.stopping.load(Ordering::SeqCst) {
                     quit(&handle, backend);
@@ -752,12 +777,15 @@ pub fn run() {
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 let state = window.state::<Arc<Backend>>();
                 if !state.quitting.load(Ordering::SeqCst) {
                     api.prevent_close();
                     if !state.stopping.load(Ordering::SeqCst) {
+                        if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+                            notify_window_visibility(&webview, false);
+                        }
                         if state.has_tray.load(Ordering::SeqCst) {
                             let _ = window.hide();
                         } else {
@@ -766,6 +794,14 @@ pub fn run() {
                     }
                 }
             }
+            tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(_) => {
+                if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+                    let visible = window.is_visible().unwrap_or(false)
+                        && !window.is_minimized().unwrap_or(false);
+                    notify_window_visibility(&webview, visible);
+                }
+            }
+            _ => {}
         })
         .build(context)
         .expect("无法初始化 EnvGuardCC");
