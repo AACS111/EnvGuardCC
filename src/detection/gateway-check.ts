@@ -13,7 +13,7 @@ import { signalTestKind } from "./signal-policy";
 import { exitNetworkType } from "./network-type";
 
 type Probe = { status: number | null; error?: string; elapsedMs: number; tls?: { authorized: boolean; protocol: string | null } | null };
-type GeoSource = { source: string; ip: string; countryCode: string; city: string | null; regionName: string | null; timezone: string | null; asn: string | null; org: string | null };
+type GeoSource = { source: string; ip: string; countryCode: string; city: string | null; regionName: string | null; timezone: string | null; latitude?: number | null; longitude?: number | null; asn: string | null; org: string | null };
 
 // 注册局名称不能说明运营商归属；仅以同 IP、同 ASN 的其它源补充分类依据，保留原始情报。
 function networkOrganizationSource(primary: GeoSource | null | undefined, sources: GeoSource[]): GeoSource | null {
@@ -30,12 +30,12 @@ function networkOrganizationSource(primary: GeoSource | null | undefined, source
 export type CloakState = {
   enabled: boolean;
   updatedAt: string | null;
-  target: { language: string; locale: string; timezone: string | null; countryName: string | null; updatedAt?: string | null } | null;
+  target: { language: string; locale: string; timezone: string | null; countryName: string | null; latitude?: number | null; longitude?: number | null; updatedAt?: string | null } | null;
 };
 
 export type GatewayReport = {
   version: 1; upstream: string; platform: string; profileError: string | null;
-  profile: { language: string; locale: string; timezone: string | null; countryName: string | null; city: string | null; updatedAt: string | null } | null;
+  profile: { language: string; locale: string; timezone: string | null; countryName: string | null; city: string | null; latitude?: number | null; longitude?: number | null; updatedAt: string | null } | null;
   proxy?: { mode: "direct" | "http-connect" | "socks5" | "unavailable"; source: string; address: string | null };
   transport: string; proxyEnvironmentDetected: boolean; rewrites: number; previewHeaders: Record<string, string>;
   lastRequest: { startedAt: string; headers: Record<string, string>; intentHeaders?: Record<string, string>; originalHeaders?: Record<string, string>; profileUpdatedAt: string | null; status: number | null; elapsedMs: number | null; tls: Probe["tls"] } | null;
@@ -57,6 +57,7 @@ export type GatewayCheck = { signals: SignalResult[]; geo: ExitGeo | null; repor
 
 const labels: Record<string, [string, string]> = {
   timezone: ["Claude 环境时区（不转发）", "Claude environment timezone (not forwarded)"],
+  geolocation: ["浏览器地理位置", "Browser geolocation"],
   language: ["Claude 出站语言头", "Claude outbound Accept-Language"],
   languageVariant: ["出站语言文字特征", "Outbound language variant"],
   locale: ["网关区域声明头", "Gateway locale declaration"],
@@ -122,7 +123,7 @@ export function gatewayExitGeo(report: GatewayReport, locale: LocaleCode): ExitG
   };
 }
 
-const BROWSER_ONLY = ["timezone", "chineseFonts", "vendorFonts", "domesticBrowser", "domesticDevice", "timezoneOffset", "emojiStyle", "webrtcSupport", "webrtcCandidates", "webrtcLeak", "webrtcLeakCount", "webrtcFirstIp", "webrtcRegion", "webrtcConsistency", "browser", "device"];
+const BROWSER_ONLY = ["timezone", "geolocation", "chineseFonts", "vendorFonts", "domesticBrowser", "domesticDevice", "timezoneOffset", "emojiStyle", "webrtcSupport", "webrtcCandidates", "webrtcLeak", "webrtcLeakCount", "webrtcFirstIp", "webrtcRegion", "webrtcConsistency", "browser", "device"];
 
 export function buildGatewayCheck(report: GatewayReport | null, locale: LocaleCode, error: string | null = null): GatewayCheck {
   const zh = locale.startsWith("zh");

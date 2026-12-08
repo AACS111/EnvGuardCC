@@ -29,6 +29,18 @@ export function validatePolicy(delta) {
     }
     else if (key === "offsetMinutes" && Number.isInteger(value) && value >= -720 && value <= 840) result[key] = value;
     else if (key === "uaPlatform" && ["Windows", "macOS", "Linux", "Android", "iOS", "Chrome OS"].includes(value)) result[key] = value;
+    else if (key === "geolocation") {
+      if (value === null) {
+        result[key] = null;
+      } else if (value && typeof value === "object" && !Array.isArray(value)
+        && typeof value.latitude === "number" && Number.isFinite(value.latitude) && Math.abs(value.latitude) <= 90
+        && typeof value.longitude === "number" && Number.isFinite(value.longitude) && Math.abs(value.longitude) <= 180
+        && (value.accuracy === undefined || (typeof value.accuracy === "number" && Number.isFinite(value.accuracy) && value.accuracy >= 1 && value.accuracy <= 100000))) {
+        result[key] = { latitude: value.latitude, longitude: value.longitude, accuracy: value.accuracy ?? 150 };
+      } else {
+        throw new Error("无效的地理位置覆盖参数。");
+      }
+    }
     else if ((key === "webrtcDisabled" || key === "webrtcRelayOnly") && typeof value === "boolean") result[key] = value;
     else throw new Error(`不支持自动应用的字段：${key}`);
   }
@@ -288,7 +300,10 @@ export class EnvironmentRuntime {
                   await client.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId).catch(() => {});
                   await client.send("Runtime.runIfWaitingForDebugger", {}, sessionId);
                 }
-              } catch (error) { instance.errors.push(error.message); }
+              } catch (error) {
+          if (instance.errors.length >= 50) instance.errors.shift();
+          instance.errors.push(error.message);
+        }
               finally { await client.send("Runtime.runIfWaitingForDebugger", {}, sessionId).catch(() => {}); }
             })();
             instance.tasks.add(task); task.finally(() => instance.tasks.delete(task));
@@ -380,20 +395,26 @@ export class EnvironmentRuntime {
       child = this.spawnProcess(executable, args, { env: childEnv, windowsHide: this.headless, stdio: "ignore" });
       child.on("error", (error) => { spawnError = error; });
       child.unref();
-      let endpoint;
-      for (let attempt = 0; attempt < 30; attempt++) {
-        try { const info = await (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(300) })).json(); const url = new URL(info.webSocketDebuggerUrl); if (url.hostname === "127.0.0.1" || url.hostname === "localhost") { if (Number(url.port) === port && url.pathname.startsWith("/devtools/browser/")) { endpoint = url.href; break; } } } catch { /* Wait for this explicitly launched instance. */ }
-        if (child.exitCode !== null || spawnError) break;
-        await new Promise((resolve) => setTimeout(resolve, 200));
-      }
-      if (!endpoint) throw new Error(kind === "web" ? "受管浏览器未开放脚本接入：请先关闭使用同一配置目录的浏览器后重试。" : "桌面端未开放脚本接入。若客户端已运行，请先正常退出后重试；当前版本也可能禁用了调试接入。未修改桌面端或系统字体。");
-      const socket = new WebSocket(endpoint);
-      await new Promise((resolve, reject) => { const timeout = setTimeout(() => { socket.close(); reject(new Error(kind === "web" ? "受管浏览器接入超时" : "桌面端接入超时")); }, 3000); socket.addEventListener("open", () => { clearTimeout(timeout); resolve(); }, { once: true }); socket.addEventListener("error", () => { clearTimeout(timeout); reject(new Error(kind === "web" ? "受管浏览器接入失败" : "桌面端接入失败")); }, { once: true }); });
-      client = new DebugConnection((text) => socket.send(text), () => socket.close());
-      socket.addEventListener("message", (event) => client.receive(event.data));
-      socket.addEventListener("close", () => { if (this.clients.get(kind)?.client === client) this.clients.delete(kind); });
-      if (kind === "web" && !options.incognito) {
-        await writeFile(debugMetaFile, JSON.stringify({ port, networkKey: expectedNetworkKey }), { mode: 0o600 }).catch(() => {});
+      try {
+        let endpoint;
+        for (let attempt = 0; attempt < 30; attempt++) {
+          try { const info = await (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(300) })).json(); const url = new URL(info.webSocketDebuggerUrl); if (url.hostname === "127.0.0.1" || url.hostname === "localhost") { if (Number(url.port) === port && url.pathname.startsWith("/devtools/browser/")) { endpoint = url.href; break; } } } catch { /* Wait for this explicitly launched instance. */ }
+          if (child.exitCode !== null || spawnError) break;
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+        if (!endpoint) throw new Error(kind === "web" ? "受管浏览器未开放脚本接入：请先关闭使用同一配置目录的浏览器后重试。" : "桌面端未开放脚本接入。若客户端已运行，请先正常退出后重试；当前版本也可能禁用了调试接入。未修改桌面端或系统字体。");
+        const socket = new WebSocket(endpoint);
+        await new Promise((resolve, reject) => { const timeout = setTimeout(() => { socket.close(); reject(new Error(kind === "web" ? "受管浏览器接入超时" : "桌面端接入超时")); }, 3000); socket.addEventListener("open", () => { clearTimeout(timeout); resolve(); }, { once: true }); socket.addEventListener("error", () => { clearTimeout(timeout); reject(new Error(kind === "web" ? "受管浏览器接入失败" : "桌面端接入失败")); }, { once: true }); });
+        client = new DebugConnection((text) => socket.send(text), () => socket.close());
+        socket.addEventListener("message", (event) => client.receive(event.data));
+        socket.addEventListener("close", () => { if (this.clients.get(kind)?.client === client) this.clients.delete(kind); });
+        if (kind === "web" && !options.incognito) {
+          await writeFile(debugMetaFile, JSON.stringify({ port, networkKey: expectedNetworkKey }), { mode: 0o600 }).catch(() => {});
+        }
+      } catch (handshakeError) {
+        // CDP 握手失败时清理已拉起的子进程，避免遗留孤儿浏览器/桌面进程。
+        await stopManagedProcess(child).catch(() => {});
+        throw handshakeError;
       }
     }
     child.on("error", () => { client?.disconnect(); });
@@ -420,7 +441,10 @@ export class EnvironmentRuntime {
             await client.send("Runtime.runIfWaitingForDebugger", {}, sessionId);
             await client.send("Runtime.evaluate", { expression: this.source(origin), returnByValue: true }, sessionId);
           }
-        } catch (error) { instance.errors.push(error.message); }
+        } catch (error) {
+          if (instance.errors.length >= 50) instance.errors.shift();
+          instance.errors.push(error.message);
+        }
         finally { await client.send("Runtime.runIfWaitingForDebugger", {}, sessionId).catch(() => {}); }
       })();
       instance.tasks.add(task); task.finally(() => instance.tasks.delete(task));
@@ -465,6 +489,12 @@ export class EnvironmentRuntime {
       await client.send("Emulation.setUserAgentOverride", { userAgent, acceptLanguage: this.policy.languages.join(",") }, sessionId);
     }
     if (this.enabled && this.policy.locale) await client.send("Emulation.setLocaleOverride", { locale: this.policy.locale }, sessionId);
+    if (this.enabled && this.policy.geolocation) {
+      const { latitude, longitude, accuracy = 150 } = this.policy.geolocation;
+      await client.send("Emulation.setGeolocationOverride", { latitude, longitude, accuracy }, sessionId);
+    } else if (this.enabled) {
+      await client.send("Emulation.clearGeolocationOverride", {}, sessionId).catch(() => {});
+    }
     if (evaluate) return client.send("Runtime.evaluate", { expression: this.source(instance.origin), returnByValue: true }, sessionId);
   }
   async apply(delta, origin, kinds = ["web", "desktop"]) {
@@ -528,6 +558,7 @@ export class EnvironmentRuntime {
             await removeDocumentScript(instance.client, registration.script, sessionId);
             await instance.client.send("Emulation.setUserAgentOverride", { userAgent: "" }, sessionId);
             await instance.client.send("Emulation.setLocaleOverride", { locale: "" }, sessionId);
+            await instance.client.send("Emulation.clearGeolocationOverride", {}, sessionId);
             await instance.client.send("Runtime.evaluate", { expression: `(() => { const key = Symbol.for('checkcc.runtime-policy.v1'); const s = globalThis[key]; if (s) { for (const [o,k,d] of s.originals.reverse()) Object.defineProperty(o,k,d); delete globalThis[key]; } })()` }, sessionId);
             const next = await instance.client.send("Page.addScriptToEvaluateOnNewDocument", { source: this.source(instance.origin) }, sessionId); registration.script = next.identifier;
             const observed = await instance.client.send("Runtime.evaluate", { expression: "({languages:[...navigator.languages],locale:Intl.DateTimeFormat().resolvedOptions().locale,protected:!!globalThis[Symbol.for('checkcc.runtime-policy.v1')]})", returnByValue: true }, sessionId);

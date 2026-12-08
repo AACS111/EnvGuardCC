@@ -136,6 +136,7 @@ export async function detectBypassSockets({
   if (platform !== 'win32') return [];
   try {
     const psScript = [
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
       '$ErrorActionPreference = "SilentlyContinue"',
       '$pids = @(Get-Process -Name "claude" | Select-Object -ExpandProperty Id)',
       'if ($pids.Count -eq 0) { "[]"; exit 0 }',
@@ -254,7 +255,7 @@ export async function readWindowsFirewallDrops({
   platform = process.platform,
   logPath = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'LogFiles', 'Firewall', 'pfirewall.log'),
   sinceMs = 0,
-  readText = (file) => readFile(file, 'utf8'),
+  readText = async (file) => (await readBoundedTailText(file, 256 * 1024)).text,
 } = {}) {
   if (platform !== 'win32') return [];
   try {
@@ -349,6 +350,7 @@ export async function countClaudeInstances({
   try {
     if (platform === 'win32') {
       const psScript = [
+        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
         '$ErrorActionPreference = "SilentlyContinue"',
         '$items = @(Get-CimInstance Win32_Process -Filter "Name=\'claude.exe\' OR Name=\'node.exe\' OR Name=\'bun.exe\'" | ForEach-Object { @{ name = $_.Name; exe = $_.ExecutablePath; cmd = $_.CommandLine } })',
         'ConvertTo-Json -InputObject $items -Compress',
@@ -374,7 +376,7 @@ export async function countClaudeInstances({
         if (name === 'claude.exe') {
           if (/[\\/]claude-code[\\/]/i.test(exe) || /[\\/]claude-code[\\/]/i.test(cmd)) {
             claudeCode += 1;
-          } else if (!/--type=(?:gpu-process|renderer|utility|crashpad-handler|zygote)/i.test(cmd)) {
+          } else if (!/--type=/i.test(cmd) && !/--squirrel-/i.test(cmd)) {
             desktop += 1;
           }
         } else if ((name === 'node.exe' || name === 'bun.exe')
@@ -483,6 +485,62 @@ async function listClaudeDesktopDirs({
     pushDir(path.join(stateDir, 'managed-claude-desktop'), '受管桌面端 (EnvGuardCC)');
   }
   return dirs;
+}
+
+const WSL_PROBE_CACHE_TTL_MS = 5 * 60 * 1000;
+const WSL_PROBE_IDLE_TTL_MS = 10 * 60 * 1000;
+let wslProbeCache = { checkedAt: 0, ttlMs: 0, found: [] };
+let wslProbeInFlight = null;
+
+function decodeWslListOutput(raw) {
+  if (!raw) return '';
+  const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw), 'utf8');
+  // wsl.exe --list 默认输出 UTF-16LE（带 \0 字节），兼容 UTF-8
+  if (buf.includes(0)) {
+    return buf.toString('utf16le').replace(/\0/g, '');
+  }
+  return buf.toString('utf8');
+}
+
+async function probeWslClaudeStateCached() {
+  const now = Date.now();
+  if (wslProbeCache.checkedAt > 0 && now - wslProbeCache.checkedAt < wslProbeCache.ttlMs) {
+    return wslProbeCache.found;
+  }
+  if (wslProbeInFlight) return wslProbeInFlight;
+  wslProbeInFlight = (async () => {
+    try {
+      // 先查当前正在运行的 WSL 发行版：不会拉起 wslhost.exe，也不会冷启动 vmmemWSL。
+      const running = await execFileAsync(
+        'wsl.exe',
+        ['--list', '--running', '--quiet'],
+        { windowsHide: true, timeout: 3000, maxBuffer: 64 * 1024, encoding: 'buffer' },
+      );
+      const distros = decodeWslListOutput(running?.stdout)
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => s && !/^docker-desktop/i.test(s));
+      if (distros.length === 0) {
+        wslProbeCache = { checkedAt: Date.now(), ttlMs: WSL_PROBE_IDLE_TTL_MS, found: [] };
+        return [];
+      }
+      const wslProbe = await execFileAsync(
+        'wsl.exe',
+        ['-d', distros[0], '--', 'sh', '-c', 'for f in "$HOME/.claude.json" "$HOME/.claude"; do [ -e "$f" ] && echo "$f"; done'],
+        { windowsHide: true, timeout: 5000, maxBuffer: 64 * 1024 },
+      );
+      const found = String(wslProbe?.stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      wslProbeCache = { checkedAt: Date.now(), ttlMs: WSL_PROBE_CACHE_TTL_MS, found };
+      return found;
+    } catch {
+      // WSL 未安装、未运行或超时，进入 10 分钟冷却，避免反复拉起僵尸 wslhost.exe
+      wslProbeCache = { checkedAt: Date.now(), ttlMs: WSL_PROBE_IDLE_TTL_MS, found: [] };
+      return [];
+    } finally {
+      wslProbeInFlight = null;
+    }
+  })();
+  return wslProbeInFlight;
 }
 
 /**
@@ -797,28 +855,20 @@ export async function inspectClaudeIdentities({
       // Ignore if Packages dir is absent
     }
 
-    // Check WSL ~/.claude or ~/.claude.json only when explicitly inspecting live Windows host (skip in isolated unit test dirs unless wslRoot provided)
+    // Check WSL ~/.claude or ~/.claude.json only when explicitly inspecting live Windows host
+    // (skip in isolated unit test dirs; cached & running-only so we never spawn zombie wslhost.exe or cold-start WSL2 VM)
     if (!homeDir || path.resolve(homeDir).toLowerCase() === path.resolve(homedir()).toLowerCase()) {
-      try {
-        const wslProbe = await execFileAsync(
-          'wsl.exe',
-          ['-e', 'sh', '-c', 'for f in "$HOME/.claude.json" "$HOME/.claude"; do [ -e "$f" ] && echo "$f"; done'],
-          { windowsHide: true, timeout: 2500, maxBuffer: 64 * 1024 },
-        );
-        const found = String(wslProbe?.stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-        if (found.length > 0) {
-          addDeviceId({
-            key: 'wsl_claude',
-            label: 'WSL 内 Claude Code 残留',
-            labelEn: 'WSL Claude Code state',
-            value: found.join(', '),
-            sentTo: 'WSL Linux 子系统中的 Claude Code 登录配置与机器指纹，换号时建议一并清理',
-            sentToEn: 'Claude Code credentials/config inside WSL; wipe when switching accounts',
-            source: 'WSL (~/.claude)',
-          });
-        }
-      } catch {
-        // WSL not installed, stopped, or timed out — ignore cleanly
+      const found = await probeWslClaudeStateCached();
+      if (found.length > 0) {
+        addDeviceId({
+          key: 'wsl_claude',
+          label: 'WSL 内 Claude Code 残留',
+          labelEn: 'WSL Claude Code state',
+          value: found.join(', '),
+          sentTo: 'WSL Linux 子系统中的 Claude Code 登录配置与机器指纹，换号时建议一并清理',
+          sentToEn: 'Claude Code credentials/config inside WSL; wipe when switching accounts',
+          source: 'WSL (~/.claude)',
+        });
       }
     }
   }
@@ -1555,6 +1605,7 @@ export async function inspectBootWakeRisks({
   if (platform === 'win32') {
     try {
       const psScript = [
+        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
         '$ErrorActionPreference = "SilentlyContinue"',
         '$boot = (Get-CimInstance Win32_OperatingSystem | Select-Object -First 1).LastBootUpTime',
         '$bootIso = if ($boot) { $boot.ToUniversalTime().ToString("o") } else { $null }',
@@ -1683,13 +1734,15 @@ export async function detectEnvironmentConflicts({
   if (platform !== 'win32') return conflicts;
   try {
     const psScript = [
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
       '$ErrorActionPreference = "SilentlyContinue"',
-      '$adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq "Up" } | Select-Object Name, InterfaceDescription)',
+      '$adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq "Up" } | Select-Object Name, InterfaceDescription, InterfaceIndex)',
+      '$defaultIfs = @(Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceIndex -Unique)',
       '$procs = @(Get-Process | Where-Object { $_.ProcessName -match "^(clash-core-service|clash|mihomo|v2ray|xray|sing-box|FlClashCore)$" } | Select-Object -ExpandProperty ProcessName -Unique)',
       '$ie = Get-ItemProperty "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings" -ErrorAction SilentlyContinue',
       '$proxyOn = ($ie.ProxyEnable -eq 1)',
       '$proxyServer = [string]$ie.ProxyServer',
-      'ConvertTo-Json -InputObject @{ adapters = $adapters; procs = $procs; proxyOn = $proxyOn; proxyServer = $proxyServer } -Compress -Depth 3',
+      'ConvertTo-Json -InputObject @{ adapters = $adapters; defaultRouteIfIndexes = $defaultIfs; procs = $procs; proxyOn = $proxyOn; proxyServer = $proxyServer } -Compress -Depth 3',
     ].join('; ');
     const result = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript]);
     const stdout = String(result?.stdout ?? result ?? '').trim();
@@ -1697,25 +1750,53 @@ export async function detectEnvironmentConflicts({
     const data = JSON.parse(stdout);
 
     const adapters = Array.isArray(data?.adapters) ? data.adapters : (data?.adapters ? [data.adapters] : []);
-    const corpVpnRe = /\b(SVN|Sangfor|EasyConnect|AnyConnect|GlobalProtect|Fortinet|FortiSSLVPN|Pulse Secure|Juniper|OpenVPN|TAP-Windows|ZeroTier|Tailscale)\b/i;
+    const hasDefaultRouteInfo = Array.isArray(data?.defaultRouteIfIndexes);
+    const defaultRouteIfSet = new Set(
+      (hasDefaultRouteInfo ? data.defaultRouteIfIndexes : [])
+        .map((idx) => Number(idx))
+        .filter((idx) => Number.isFinite(idx)),
+    );
+    const corpVpnRe = /\b(SVN|SecoClient|Sangfor|EasyConnect|AnyConnect|GlobalProtect|Fortinet|FortiSSLVPN|Pulse Secure|Juniper|OpenVPN|TAP-Windows|ZeroTier|Tailscale)\b/i;
     const matchedVpns = [];
     for (const adapter of adapters) {
       const name = safeString(adapter?.Name, 80) || '';
       const desc = safeString(adapter?.InterfaceDescription, 120) || '';
+      const ifIndex = Number(adapter?.InterfaceIndex);
       const combined = `${name} ${desc}`;
       if (corpVpnRe.test(combined) && !/FlClash|Mihomo|Clash/i.test(combined)) {
-        matchedVpns.push(name || desc);
+        const label = name && desc && desc.toLowerCase() !== name.toLowerCase()
+          ? `${name} (${desc})`
+          : (name || desc);
+        matchedVpns.push({
+          label,
+          hasDefaultRoute: hasDefaultRouteInfo && Number.isFinite(ifIndex)
+            ? defaultRouteIfSet.has(ifIndex)
+            : null,
+        });
       }
     }
     if (matchedVpns.length > 0) {
-      conflicts.push({
-        id: 'corp_vpn_adapter',
-        level: 'warning',
-        title: '检测到并行的企业 VPN / 虚拟网卡',
-        titleEn: 'Concurrent corporate VPN / virtual adapter detected',
-        detail: `发现已启用的额外虚拟网卡：${matchedVpns.join('、')}，可能与代理 TUN 路由争抢默认出口或 DNS。`,
-        detailEn: `Active extra virtual adapter(s): ${matchedVpns.join(', ')}, which may compete with proxy TUN routing or DNS.`,
-      });
+      const labels = matchedVpns.map((item) => item.label);
+      const allSplitTunnel = matchedVpns.every((item) => item.hasDefaultRoute === false);
+      if (allSplitTunnel) {
+        conflicts.push({
+          id: 'corp_vpn_adapter',
+          level: 'info',
+          title: '检测到并行的内网 VPN / 虚拟网卡（未抢占默认路由）',
+          titleEn: 'Concurrent intranet VPN / virtual adapter detected (split-tunnel)',
+          detail: `发现已启用的额外虚拟网卡：${labels.join('、')}。该网卡当前未接管系统默认路由 (0.0.0.0/0)，可与代理 TUN 共存；如遇域名异常可用下方分流自检确认 5 个核心风控域均命中 TUN。`,
+          detailEn: `Active extra virtual adapter(s): ${labels.join(', ')}. No default route (0.0.0.0/0) is bound to it, so split-tunnel coexistence with proxy TUN is safe; verify all 5 core risk domains resolve via TUN below.`,
+        });
+      } else {
+        conflicts.push({
+          id: 'corp_vpn_adapter',
+          level: 'warning',
+          title: '检测到并行的企业 VPN / 虚拟网卡',
+          titleEn: 'Concurrent corporate VPN / virtual adapter detected',
+          detail: `发现已启用的额外虚拟网卡：${labels.join('、')}，可能与代理 TUN 路由争抢默认出口或 DNS。`,
+          detailEn: `Active extra virtual adapter(s): ${labels.join(', ')}, which may compete with proxy TUN routing or DNS.`,
+        });
+      }
     }
 
     const procs = Array.isArray(data?.procs) ? data.procs.map((p) => String(p).toLowerCase()) : [];
@@ -1880,6 +1961,8 @@ function defaultState() {
     claudeProcessCount: 0,
     claudeProcessPeak: 0,
     claudeInstances: { desktop: 0, claudeCode: 0, web: 0 },
+    claudePeakInstances: null,
+    claudePeakAt: null,
     seenAccountHashes: [],
     warningCount: 0,
     riskCount: 0,
@@ -1910,15 +1993,24 @@ function categoryFields(category) {
   };
 }
 
+export function formatLocalTimestamp(iso, fallback = '') {
+  if (typeof iso !== 'string' || !iso) return fallback;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso.replace('T', ' ').slice(0, 19);
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 function formatEventEvidence(event) {
-  const timeText = typeof event?.at === 'string' ? event.at.replace('T', ' ').slice(0, 19) : '';
+  const timeText = formatLocalTimestamp(event?.at);
   const title = event?.title || event?.kind || '';
   const detail = event?.detail ? ` · ${event.detail}` : '';
   return `${timeText ? `[${timeText}] ` : ''}${title}${detail}`;
 }
 
 function formatInterceptionEvidence(item) {
-  const timeText = typeof item?.at === 'string' ? item.at.replace('T', ' ').slice(0, 19) : '';
+  const timeText = formatLocalTimestamp(item?.at);
   const typeLabel = item?.type === 'direct_bypass'
     ? '绕过代理直连'
     : item?.type === 'firewall_quic'
@@ -2153,6 +2245,15 @@ export function buildHealthReport(snapshot, events = []) {
 
   // 6. High Concurrency Process Peak
   const peak = Number(safeSnapshot.claudeProcessPeak) || 0;
+  const peakInst = safeSnapshot.claudePeakInstances && typeof safeSnapshot.claudePeakInstances === 'object'
+    ? safeSnapshot.claudePeakInstances
+    : null;
+  const peakBreakdownZh = peakInst
+    ? `（峰值构成：桌面 ${Number(peakInst.desktop) || 0} / Code ${Number(peakInst.claudeCode) || 0} / 网页 ${Number(peakInst.web) || 0}）`
+    : '';
+  const peakBreakdownEn = peakInst
+    ? ` (peak split: Desk ${Number(peakInst.desktop) || 0} / Code ${Number(peakInst.claudeCode) || 0} / Web ${Number(peakInst.web) || 0})`
+    : '';
   const concurrencyEvents = eventList.filter((event) => event?.kind === 'high_concurrency');
   if (peak >= HIGH_CONCURRENCY_THRESHOLD) {
     localFindings.push({
@@ -2161,10 +2262,10 @@ export function buildHealthReport(snapshot, events = []) {
       ...categoryFields('process'),
       title: '检测到高并发 Claude 进程峰值',
       titleEn: 'High concurrent Claude process peak detected',
-      evidence: `监测期间观察到最高 ${peak} 个并发 Claude 进程（阈值 >= ${HIGH_CONCURRENCY_THRESHOLD}），容易触发频率或自动化风控。`,
-      evidenceEn: `Observed a peak of ${peak} concurrent Claude processes (threshold >= ${HIGH_CONCURRENCY_THRESHOLD}).`,
-      suggestion: '控制同时运行的 Claude Code / Desktop 实例数量，避免高频并发请求集中从同一账号与 IP 发出。',
-      suggestionEn: 'Limit simultaneous Claude Code / Desktop instances to avoid automated-abuse rate triggers.',
+      evidence: `监测期间观察到最高 ${peak} 个并发 Claude 进程${peakBreakdownZh}（阈值 >= ${HIGH_CONCURRENCY_THRESHOLD}），容易触发频率或自动化风控。`,
+      evidenceEn: `Observed a peak of ${peak} concurrent Claude processes${peakBreakdownEn} (threshold >= ${HIGH_CONCURRENCY_THRESHOLD}).`,
+      suggestion: '控制同时运行的 Claude Desktop / 内嵌及终端 Claude Code 会话与子任务数量（建议 <= 3~4 个并行），避免高频并发请求集中从同一账号与 IP 发出。',
+      suggestionEn: 'Limit simultaneous Claude Desktop / Code sessions and subagents (keep <= 3-4 parallel) to avoid automated-abuse rate triggers.',
       evidenceList: concurrencyEvents.slice(0, 20).map(formatEventEvidence),
     });
   } else {
@@ -2173,9 +2274,9 @@ export function buildHealthReport(snapshot, events = []) {
       ...categoryFields('process'),
       title: 'Claude 进程并发处于正常范围',
       titleEn: 'Claude process concurrency within normal range',
-      detail: `监测期间并发进程峰值为 ${peak}（当前 ${Number(safeSnapshot.claudeProcessCount) || 0}），低于高并发警戒线 (${HIGH_CONCURRENCY_THRESHOLD})。`,
-      detailEn: `Peak concurrent Claude processes: ${peak} (current ${Number(safeSnapshot.claudeProcessCount) || 0}), below threshold (${HIGH_CONCURRENCY_THRESHOLD}).`,
-      evidenceList: [`当前并发 ${Number(safeSnapshot.claudeProcessCount) || 0}，历史峰值 ${peak}（阈值 ${HIGH_CONCURRENCY_THRESHOLD}）。`],
+      detail: `监测期间并发进程峰值为 ${peak}${peakBreakdownZh}（当前 ${Number(safeSnapshot.claudeProcessCount) || 0}），低于高并发警戒线 (${HIGH_CONCURRENCY_THRESHOLD})。`,
+      detailEn: `Peak concurrent Claude processes: ${peak}${peakBreakdownEn} (current ${Number(safeSnapshot.claudeProcessCount) || 0}), below threshold (${HIGH_CONCURRENCY_THRESHOLD}).`,
+      evidenceList: [`当前并发 ${Number(safeSnapshot.claudeProcessCount) || 0}，历史峰值 ${peak}${peakBreakdownZh}（阈值 ${HIGH_CONCURRENCY_THRESHOLD}）。`],
     });
   }
 
@@ -2266,7 +2367,7 @@ export function buildHealthReport(snapshot, events = []) {
     const sharedMachines = Array.isArray(claudeHistory.sharedMachineIds) ? claudeHistory.sharedMachineIds : [];
     const sessStats = claudeHistory.sessionStats || { totalSessions: 0, peakConcurrentSessions: 0, peakConcurrentAt: null, peakHourlyEvents: 0, peakHourlyAt: null };
     const activeProfiles = Array.isArray(claudeHistory.activeDesktopProfiles) ? claudeHistory.activeDesktopProfiles : [];
-    const formatTs = (iso) => (typeof iso === 'string' ? iso.replace('T', ' ').slice(0, 19) : '');
+    const formatTs = (iso) => formatLocalTimestamp(iso);
 
     // 9a. Historical ban/risk/region/403/429 records in Claude logs
     if (riskEvents.length > 0) {
@@ -2440,7 +2541,7 @@ export function buildHealthReport(snapshot, events = []) {
     ? safeSnapshot.bootWake
     : null;
   if (bootWake) {
-    const formatTs = (iso) => (typeof iso === 'string' ? iso.replace('T', ' ').slice(0, 19) : '');
+    const formatTs = (iso) => formatLocalTimestamp(iso);
     let bootWakeHasRisk = false;
 
     if (bootWake.claudeAutostartEnabled) {
@@ -2721,7 +2822,7 @@ export function buildHealthReport(snapshot, events = []) {
   const mdLines = [
     '# EnvGuardCC 环境健康检测与封号复盘报告',
     '',
-    `- **生成时间**: ${generatedAt}`,
+    `- **生成时间**: ${formatLocalTimestamp(generatedAt, generatedAt)}`,
     `- **综合结论**: ${verdictLabel}`,
     `- **结论摘要**: ${summary}`,
     '',
@@ -2766,7 +2867,7 @@ export function buildHealthReport(snapshot, events = []) {
     mdLines.push('- 暂无出口采样轨迹。');
   } else {
     for (const point of exitTrail.slice(0, 20)) {
-      const t = typeof point?.at === 'string' ? point.at.replace('T', ' ').slice(0, 19) : '';
+      const t = formatLocalTimestamp(point?.at);
       const loc = [point?.countryCode, point?.city].filter(Boolean).join(' / ');
       const netType = point?.networkType === 'datacenter' ? '机房' : point?.networkType === 'residential' ? '住宅' : '未知类型';
       mdLines.push(`- [${t}] ${point?.ip || '—'}${loc ? ` (${loc})` : ''} · ${netType}${point?.org ? ` · ${point.org}` : ''}`);
@@ -2824,13 +2925,13 @@ export function buildHealthReport(snapshot, events = []) {
     const span = claudeHistory.activitySpan || {};
     mdLines.push(`- **扫描范围**: 近 ${claudeHistory.windowDays || HISTORY_DEFAULT_WINDOW_DAYS} 天 · Desktop 日志 ${s.desktopLogFiles || 0} 份 · Code 调试日志 ${s.codeDebugFiles || 0} 份 · Code 会话 ${s.codeSessionFiles || 0} 个 · 历史备份 ${s.codeBackupFiles || 0} 份 · 桌面配置目录 ${s.desktopProfiles || 0} 个`);
     if (span.earliestAt || span.latestAt) {
-      mdLines.push(`- **活跃时间线**: ${span.earliestAt ? span.earliestAt.replace('T', ' ').slice(0, 19) : '—'} 至 ${span.latestAt ? span.latestAt.replace('T', ' ').slice(0, 19) : '—'}（活跃 ${span.activeDays || 0} 天${span.numStartups != null ? ` · 累计启动 ${span.numStartups} 次` : ''}）`);
+      mdLines.push(`- **活跃时间线**: ${formatLocalTimestamp(span.earliestAt, '—')} 至 ${formatLocalTimestamp(span.latestAt, '—')}（活跃 ${span.activeDays || 0} 天${span.numStartups != null ? ` · 累计启动 ${span.numStartups} 次` : ''}）`);
     }
     mdLines.push(`- **历史风险汇总**: 风控/403/429 日志 ${claudeHistory.riskEvents?.length || 0} 条 · 网络/代理错误 ${claudeHistory.networkErrorSummary?.total || 0} 次 · 历史账号数 ${claudeHistory.historicalAccounts?.length || 0} 个 · Code 并发峰值 ${claudeHistory.sessionStats?.peakConcurrentSessions || 0} · 中文语言痕迹 ${claudeHistory.zhLocaleTraces?.length || 0} 处`);
   }
 
   if (bootWake) {
-    const fmt = (iso) => (typeof iso === 'string' ? iso.replace('T', ' ').slice(0, 19) : '—');
+    const fmt = (iso) => formatLocalTimestamp(iso, '—');
     mdLines.push(
       '',
       '## 开机自启与息屏唤醒核验',
@@ -2848,12 +2949,12 @@ export function buildHealthReport(snapshot, events = []) {
       '',
       '## Claude 账号自检（手动触发 · 仅经代理）',
       '',
-      `- **检测时间**: ${accountCheck.checkedAt || '—'}`,
+      `- **检测时间**: ${formatLocalTimestamp(accountCheck.checkedAt, '—')}`,
       `- **使用代理**: ${accountCheck.proxyAddress || '—'}`,
       `- **账号状态**: ${accountCheck.alive ? '存活' : '异常/受限'} (HTTP ${accountCheck.httpStatus ?? '—'})`,
       `- **邮箱（已脱敏）**: ${maskedEmail}`,
       `- **套餐 / 计费**: ${accountCheck.plan || '—'} · 计费类型 ${accountCheck.billingType || 'none'}${accountCheck.subscriptionChannel ? ` · 渠道 ${accountCheck.subscriptionChannel}` : ''}`,
-      `- **注册时间 / 年龄**: ${accountCheck.createdAt ? accountCheck.createdAt.replace('T', ' ').slice(0, 19) : '—'}${accountCheck.accountAgeDays != null ? `（约 ${accountCheck.accountAgeDays} 天）` : ''}`,
+      `- **注册时间 / 年龄**: ${formatLocalTimestamp(accountCheck.createdAt, '—')}${accountCheck.accountAgeDays != null ? `（约 ${accountCheck.accountAgeDays} 天）` : ''}`,
       `- **KYC 状态**: ${accountCheck.kycStatus || 'unavailable'}`,
       `- **风控挂起 (hold_notice)**: ${accountCheck.holdNotice ? accountCheck.holdNotice : accountCheck.holdNoticeChecked ? '未见限制 (null)' : '未获取'}`,
     );
@@ -3305,15 +3406,22 @@ export function createSessionMonitor({
       state.claudeProcessCount = count;
       if (count > state.claudeProcessPeak) {
         state.claudeProcessPeak = count;
+        state.claudePeakInstances = ctx.claudeInstances && typeof ctx.claudeInstances === 'object'
+          ? { ...state.claudeInstances }
+          : null;
+        state.claudePeakAt = timestamp;
       }
       if (count >= HIGH_CONCURRENCY_THRESHOLD && !state.highConcurrencyLogged) {
         state.highConcurrencyLogged = true;
+        const breakdownNote = ctx.claudeInstances && typeof ctx.claudeInstances === 'object'
+          ? `：桌面 ${state.claudeInstances.desktop} / Code ${state.claudeInstances.claudeCode} / 网页 ${state.claudeInstances.web}`
+          : '';
         await recordEvent({
           at: timestamp,
           level: 'warning',
           kind: 'high_concurrency',
           title: '检测到高并发 Claude 进程',
-          detail: `当前观察到 ${count} 个并发 Claude 进程（峰值 ${state.claudeProcessPeak}）。`,
+          detail: `当前观察到 ${count} 个并发 Claude 进程${breakdownNote}（峰值 ${state.claudeProcessPeak}）。`,
         });
       } else if (count < HIGH_CONCURRENCY_THRESHOLD) {
         state.highConcurrencyLogged = false;
@@ -3610,6 +3718,8 @@ export function createSessionMonitor({
       claudeInstances: state.claudeInstances
         ? { ...state.claudeInstances }
         : { desktop: 0, claudeCode: 0, web: 0 },
+      ...(state.claudePeakInstances ? { claudePeakInstances: { ...state.claudePeakInstances } } : {}),
+      ...(state.claudePeakAt ? { claudePeakAt: state.claudePeakAt } : {}),
       fingerprintAccountsSeen: Math.max(
         state.seenAccountHashes.length,
         Number(latestIdentities?.totalAccounts ?? latestIdentities?.accounts?.length ?? 0) || 0,

@@ -11,6 +11,7 @@ import {
   createSessionMonitor,
   detectBypassSockets,
   detectEnvironmentConflicts,
+  formatLocalTimestamp,
   inspectBootWakeRisks,
   inspectClaudeHistory,
   inspectClaudeIdentities,
@@ -1475,4 +1476,145 @@ test('EnvironmentRuntime.inspectClaudeAccount auto-opens temp tab or auto-launch
   assert.equal(browserClosed, true);
   assert.equal(disconnected, true);
   assert.equal(launchRuntime.clients.has('web'), false);
+});
+
+test('UTF-8 PowerShell encoding, split-tunnel corporate VPN info level, Electron --type filtering, and peak breakdown', async () => {
+  await withTempDir(async (stateDir) => {
+    // 1. PowerShell UTF-8 encoding + Electron arbitrary --type / --squirrel filtering
+    let capturedInstanceCmd = '';
+    const instances = await countClaudeInstances({
+      platform: 'win32',
+      webPages: 0,
+      run: async (_cmd, args) => {
+        capturedInstanceCmd = String(args?.[args.length - 1] || '');
+        return {
+          stdout: JSON.stringify([
+            { name: 'claude.exe', exe: 'C:\\WindowsApps\\Claude\\claude.exe', cmd: '"claude.exe"' },
+            { name: 'claude.exe', exe: 'C:\\WindowsApps\\Claude\\claude.exe', cmd: '"claude.exe" --type=broker' },
+            { name: 'claude.exe', exe: 'C:\\WindowsApps\\Claude\\claude.exe', cmd: '"claude.exe" --type=network' },
+            { name: 'claude.exe', exe: 'C:\\WindowsApps\\Claude\\claude.exe', cmd: '"claude.exe" --squirrel-updated 1.0.0' },
+            { name: 'claude.exe', exe: 'C:\\Claude-Data\\claude-code\\2.1\\claude.exe', cmd: '"claude.exe"' },
+          ]),
+        };
+      },
+    });
+    assert.match(capturedInstanceCmd, /OutputEncoding = \[System\.Text\.Encoding\]::UTF8/);
+    assert.deepEqual(instances, { total: 2, desktop: 1, claudeCode: 1, web: 0 });
+
+    // 2. Split-tunnel corporate VPN (not in defaultRouteIfIndexes) -> info level + UTF-8 Chinese name + description
+    let capturedConflictCmd = '';
+    const splitConflicts = await detectEnvironmentConflicts({
+      platform: 'win32',
+      tunState: 'ready',
+      run: async (_cmd, args) => {
+        capturedConflictCmd = String(args?.[args.length - 1] || '');
+        return {
+          stdout: JSON.stringify({
+            adapters: [
+              { Name: 'FlClash', InterfaceDescription: 'Wintun Userspace Tunnel', InterfaceIndex: 12 },
+              { Name: '本地连接 2', InterfaceDescription: 'Huawei SVN Virtual Adapter', InterfaceIndex: 25 },
+            ],
+            defaultRouteIfIndexes: [12],
+            procs: ['FlClashCore'],
+            proxyOn: false,
+            proxyServer: '',
+          }),
+        };
+      },
+    });
+    assert.match(capturedConflictCmd, /OutputEncoding = \[System\.Text\.Encoding\]::UTF8/);
+    assert.equal(splitConflicts.length, 1);
+    assert.equal(splitConflicts[0].id, 'corp_vpn_adapter');
+    assert.equal(splitConflicts[0].level, 'info');
+    assert.match(splitConflicts[0].detail, /本地连接 2 \(Huawei SVN Virtual Adapter\)/);
+    assert.match(splitConflicts[0].detail, /未接管系统默认路由/);
+
+    // 3. Default-route corporate VPN (in defaultRouteIfIndexes) -> warning level
+    const competingConflicts = await detectEnvironmentConflicts({
+      platform: 'win32',
+      tunState: 'ready',
+      run: async () => ({
+        stdout: JSON.stringify({
+          adapters: [
+            { Name: '本地连接 2', InterfaceDescription: 'SecoClient Virtual Adapter', InterfaceIndex: 25 },
+          ],
+          defaultRouteIfIndexes: [25],
+          procs: ['FlClashCore'],
+          proxyOn: false,
+          proxyServer: '',
+        }),
+      }),
+    });
+    assert.equal(competingConflicts.length, 1);
+    assert.equal(competingConflicts[0].level, 'warning');
+    assert.match(competingConflicts[0].detail, /本地连接 2 \(SecoClient Virtual Adapter\)/);
+
+    // 4. Peak breakdown preserved when current count drops and included in report evidence
+    let clock = Date.parse('2026-12-07T08:00:00.000Z');
+    let curCount = 5;
+    let curInst = { desktop: 1, claudeCode: 4, web: 0 };
+    const monitor = createSessionMonitor({
+      stateDir,
+      now: () => clock,
+      intervalMs: 0,
+      sampleSnapshot: async () => ({
+        currentExit: { ip: '198.51.100.1', countryCode: 'US', city: 'Los Angeles', org: 'Test ISP', networkType: 'residential' },
+        tunState: 'ready',
+        quicBlockedPrograms: 3,
+        timezoneSynced: true,
+        claudeProcessCount: curCount,
+        claudeInstances: curInst,
+      }),
+    });
+    await monitor.startSession();
+    clock += 15_000;
+    curCount = 1;
+    curInst = { desktop: 1, claudeCode: 0, web: 0 };
+    const snap = await monitor.sampleNow();
+    assert.equal(snap.claudeProcessCount, 1);
+    assert.equal(snap.claudeProcessPeak, 5);
+    assert.deepEqual(snap.claudeInstances, { desktop: 1, claudeCode: 0, web: 0 });
+    assert.deepEqual(snap.claudePeakInstances, { desktop: 1, claudeCode: 4, web: 0 });
+    assert.equal(snap.claudePeakAt, '2026-12-07T08:00:00.000Z');
+
+    const { report } = await monitor.generateReport();
+    const finding = report.localFindings.find((f) => f.id === 'high_concurrency');
+    assert.ok(finding, 'expected high_concurrency finding');
+    assert.match(finding.evidence, /峰值构成：桌面 1 \/ Code 4 \/ 网页 0/);
+  });
+});
+
+test('formatLocalTimestamp and buildHealthReport render evidence timestamps in local time', () => {
+  const claudeIso = '2026-12-07T14:38:03.000Z';
+  const protIso = '2026-12-08T01:48:14.000Z';
+  const expectedClaude = formatLocalTimestamp(claudeIso);
+  const expectedProt = formatLocalTimestamp(protIso);
+  assert.match(expectedClaude, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  assert.match(expectedProt, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  assert.equal(formatLocalTimestamp(null, '—'), '—');
+
+  const report = buildHealthReport({
+    active: true,
+    durationMs: 19_000,
+    tunState: 'ready',
+    guardActive: true,
+    quicBlockedPrograms: 3,
+    timezoneSynced: true,
+    bootWake: {
+      scannedAt: '2026-12-08T01:48:33.000Z',
+      lastBootAt: '2026-12-07T10:00:00.000Z',
+      claudeAutostartEnabled: false,
+      autostartEntries: [],
+      claudeStartedBeforeGuard: true,
+      earliestClaudeStartedAt: claudeIso,
+      protectionStartedAt: protIso,
+      leadSeconds: 40211,
+      wakeEvents: [],
+    },
+  });
+
+  const finding = report.localFindings.find((f) => f.id === 'claude_started_before_guard');
+  assert.ok(finding, 'expected claude_started_before_guard finding');
+  assert.ok(finding.evidence.includes(expectedClaude), `expected local time ${expectedClaude} in ${finding.evidence}`);
+  assert.ok(finding.evidence.includes(expectedProt), `expected local time ${expectedProt} in ${finding.evidence}`);
 });

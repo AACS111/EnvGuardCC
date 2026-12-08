@@ -24,6 +24,7 @@ const ordered: Array<[string, SignalInput]> = [
   ["locale", { labelKey: "locale", source: "browser", weight: 4, environment: "both" }],
   // 第 3 行
   ["timezoneOffset", { labelKey: "timezoneOffset", source: "browser", weight: 3, environment: "browser" }],
+  ["geolocation", { labelKey: "geolocation", source: "browser", weight: 0, environment: "browser" }],
   ["emojiStyle", { labelKey: "emojiStyle", source: "browser", weight: 2, environment: "browser" }],
   ["country", { labelKey: "country", source: "server", weight: 18, environment: "both" }],
   ["proxyCountry", { labelKey: "proxyCountry", source: "server", weight: 0, environment: "claude" }],

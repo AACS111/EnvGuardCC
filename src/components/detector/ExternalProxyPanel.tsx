@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { proxyRequest, type ExternalProxyReport } from '@/detection/external-proxy';
+import { isAppWindowHidden, subscribeAppVisibility } from '@/detection/page-visibility';
 import type { LocaleCode } from '@/i18n/messages';
 
 type Props = { locale: LocaleCode; connected: boolean; busy: boolean; monitoring: boolean; onChanged: () => void; onAddress: (address: string | null) => void };
@@ -35,9 +36,12 @@ export function ExternalProxyPanel({ locale, connected, busy, monitoring, onAddr
         if (alive && current === version.current) setReadError(String((failure as Error).message || failure));
       } finally { reading = false; }
     };
-    void refresh();
-    const timer = setInterval(() => void refresh(), 5000);
-    return () => { alive = false; clearInterval(timer); };
+    if (!isAppWindowHidden()) void refresh();
+    const timer = setInterval(() => { if (!isAppWindowHidden()) void refresh(); }, 5000);
+    const unsubVisibility = subscribeAppVisibility(() => {
+      if (!isAppWindowHidden()) void refresh();
+    });
+    return () => { alive = false; clearInterval(timer); unsubVisibility(); };
   }, [connected, onAddress]);
 
   async function probeExit() {

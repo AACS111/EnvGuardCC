@@ -2,6 +2,7 @@
 
 import { installRuntimePolicy, restoreRuntimePolicy, verifyRuntimePolicy, migrateRuntimePolicy } from "./runtime-policy.mjs";
 import { helperRequest, helperUrl } from "./local-helper";
+import { isAppWindowHidden, subscribeAppVisibility } from "./page-visibility";
 import type { RuntimePolicy } from "./environment-actions";
 
 type TargetExecution = { target: string; state: string; detail: string; pages: number };
@@ -83,8 +84,24 @@ export function watchBrowserCloak(listener: (report: BrowserCloakExecution | nul
       if (!stopped) listener({ enabled: false, policy: {}, appliedAt: new Date().toISOString(), gatewayUpdatedAt: null, requestProbe: null, results: [{ target: "local", state: "failed", detail: error instanceof Error ? error.message : String(error), pages: 0 }] });
     } finally { busy = false; }
   };
-  void sync(); const timer = setInterval(() => void sync(), 2500);
-  return () => { stopped = true; clearInterval(timer); };
+  let hiddenTick = 0;
+  void sync();
+  const timer = setInterval(() => {
+    if (isAppWindowHidden()) {
+      hiddenTick = (hiddenTick + 1) % 4;
+      if (hiddenTick !== 0) return;
+    } else {
+      hiddenTick = 0;
+    }
+    void sync();
+  }, 2500);
+  const unsubVisibility = subscribeAppVisibility(() => {
+    if (!isAppWindowHidden()) {
+      hiddenTick = 0;
+      void sync();
+    }
+  });
+  return () => { stopped = true; clearInterval(timer); unsubVisibility(); };
 }
 
 export async function restoreEnvironment() {

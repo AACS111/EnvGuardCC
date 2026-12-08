@@ -73,6 +73,11 @@ async function lookup(hostname) {
   } finally { clearTimeout(timer); }
 }
 
+function coord(value, max) {
+  const num = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  return Number.isFinite(num) && Math.abs(num) <= max ? num : null;
+}
+
 function geoSource(result, provider) {
   const data = result.data;
   if (result.status !== 200 || !data || data.success === false || data.error) return null;
@@ -84,6 +89,8 @@ function geoSource(result, provider) {
     city: typeof data.city === "string" ? data.city : null,
     regionName: typeof data.region === "string" ? data.region : null,
     timezone: (typeof data.timezone === "string" ? data.timezone : data.timezone?.id) ?? null,
+    latitude: coord(data.latitude, 90),
+    longitude: coord(data.longitude, 180),
     asn: data.connection?.asn ? `AS${data.connection.asn}` : typeof data.asn === "string" ? data.asn : null,
     org: typeof data.connection?.org === "string" ? data.connection.org : typeof data.org === "string" ? data.org : null,
     elapsedMs: result.elapsedMs ?? null,
@@ -114,7 +121,48 @@ export async function collectDnsDiagnostics(upstream, { proxy, inspect = url => 
       ? references[0].answers.some((address) => references[1].answers.includes(address)) : null };
 }
 
-export async function collectNetworkDiagnostics(upstream, { signalId, proxy } = {}) {
+export function selectPrimaryGeoSource(sources, preferredSource = null) {
+  if (!Array.isArray(sources) || sources.length === 0) return null;
+  if (preferredSource) {
+    const matched = sources.find((source) => source?.source === preferredSource);
+    if (matched) return matched;
+  }
+  return sources[0] ?? null;
+}
+
+/**
+ * Keep geo metadata (city/region/timezone/coordinates/source) stable when the exit IP
+ * and country have not changed, even if the preferred GeoIP provider transiently failed
+ * and the probe fell back to a secondary provider with different city labels.
+ */
+export function stabilizeExitPrimary(exit, previousPrimary) {
+  if (!exit?.primary || !previousPrimary?.ip || exit.consistentCountry === false) return exit;
+  const current = exit.primary;
+  if (
+    current.ip !== previousPrimary.ip ||
+    current.countryCode !== previousPrimary.countryCode ||
+    !previousPrimary.source ||
+    current.source === previousPrimary.source
+  ) {
+    return exit;
+  }
+  return {
+    ...exit,
+    primary: {
+      ...current,
+      source: previousPrimary.source,
+      city: previousPrimary.city ?? current.city,
+      regionName: previousPrimary.regionName ?? current.regionName,
+      timezone: previousPrimary.timezone ?? current.timezone,
+      latitude: previousPrimary.latitude ?? current.latitude,
+      longitude: previousPrimary.longitude ?? current.longitude,
+      asn: previousPrimary.asn ?? current.asn,
+      org: previousPrimary.org ?? current.org,
+    },
+  };
+}
+
+export async function collectNetworkDiagnostics(upstream, { signalId, proxy, preferredGeoSource = null } = {}) {
   const routeProbe = (url, options) => probe(url, { ...options, proxy });
   const networkIds = ["country", "proxyCountry", "ipv4", "browserIpLocation", "browserIpOrg", "edgeAsn", "edgeAsnSecondary", "edgeOrg", "gatewayAsn", "exitType", "multiSourceConsistency", "ipSourceCount", "countrySet", "ipCountryRisk", "claudeAccessRisk"];
   const needsExit = !signalId || networkIds.includes(signalId);
@@ -130,6 +178,7 @@ export async function collectNetworkDiagnostics(upstream, { signalId, proxy } = 
   ]);
   const sources = [geoSource(geoA, "ipwho.is"), geoSource(geoB, "ip.sb")].filter(Boolean);
   const countries = new Set(sources.map((source) => source.countryCode));
+  const primary = selectPrimaryGeoSource(sources, preferredGeoSource);
   return {
     checkedAt: new Date().toISOString(),
     testedSignals: [...(needsExit ? networkIds.filter((id) => id !== "ipv4" && id !== "claudeAccessRisk") : []),
@@ -139,7 +188,7 @@ export async function collectNetworkDiagnostics(upstream, { signalId, proxy } = 
       ...(resolved ? ["dnsMode", "dnsReview", "dnsConsistency"] : [])],
     probes: { claude, anthropic, api: apiProbe }, dns: resolved,
     exit: {
-      sources, primary: sources[0] ?? null,
+      sources, primary,
       consistentCountry: sources.length > 1 ? countries.size === 1 : null,
       ipv4: publicIp(ipv4.data?.ip), ipv6: publicIp(ipv6.data?.ip),
       ipv4Error: ipv4.error ?? (ipv4.status === 200 ? null : `HTTP_${ipv4.status}`),

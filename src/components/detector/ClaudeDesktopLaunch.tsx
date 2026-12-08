@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { helperRequest, helperUrl } from '@/detection/local-helper';
+import { isAppWindowHidden, subscribeAppVisibility } from '@/detection/page-visibility';
 import type { LocaleCode } from '@/i18n/messages';
 
 type DesktopStatus = {
@@ -49,9 +50,12 @@ export function ClaudeDesktopLaunch({ locale, connected, protectionEnabled }: { 
   useEffect(() => {
     alive.current = true;
     if (!connected) return () => { alive.current = false; invalidate(); };
-    const first = setTimeout(() => void refresh(), 0);
-    const timer = setInterval(() => void refresh(), 2500);
-    return () => { alive.current = false; invalidate(); clearTimeout(first); clearInterval(timer); };
+    const first = setTimeout(() => { if (!isAppWindowHidden()) void refresh(); }, 0);
+    const timer = setInterval(() => { if (!isAppWindowHidden()) void refresh(); }, 2500);
+    const unsubVisibility = subscribeAppVisibility(() => {
+      if (!isAppWindowHidden()) void refresh();
+    });
+    return () => { alive.current = false; invalidate(); clearTimeout(first); clearInterval(timer); unsubVisibility(); };
   }, [connected, refresh, invalidate]);
   const launch = async (forceRestart = false) => {
     if (pending.current || !connected || !protectionEnabled) return;

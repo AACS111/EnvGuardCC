@@ -110,6 +110,10 @@ export function setCloak(enabled) {
   return cloakState();
 }
 
+function validCoord(value, max) {
+  return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= max ? value : null;
+}
+
 async function loadProfile(filename) {
   try {
     const value = JSON.parse(await readFile(filename, "utf8"));
@@ -117,9 +121,13 @@ async function loadProfile(filename) {
     if (!target || typeof target.language !== "string" || !/^[a-z]{2}(-[A-Za-z]{2,4})?$/.test(target.language)) throw new Error("INVALID_PROFILE");
     if (typeof target.locale !== "string" || !/^[a-z]{2}(-[A-Za-z]{2,4})?$/.test(target.locale)) throw new Error("INVALID_PROFILE");
     const short = (field) => typeof field === "string" ? field.slice(0, 128) : null;
+    const latitude = validCoord(target.latitude, 90);
+    const longitude = validCoord(target.longitude, 180);
     return {
       language: target.language, locale: target.locale, timezone: short(target.timezone),
-      countryName: short(target.countryName), city: short(target.city), updatedAt: short(value.updatedAt),
+      countryName: short(target.countryName), city: short(target.city),
+      ...(latitude !== null && longitude !== null ? { latitude, longitude } : {}),
+      updatedAt: short(value.updatedAt),
     };
   } catch (error) { if (error.code === "ENOENT") return null; throw error; }
 }
@@ -238,7 +246,9 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
             const validLocale = (field) => typeof field === "string" && /^[a-z]{2}(-[A-Za-z]{2,4})?$/.test(field);
             if (!target || !validLocale(target.language) || !validLocale(target.locale)) return sendJson(response, 400, { error: "出口语言或区域格式无效。" });
             const short = (field) => typeof field === "string" ? field.slice(0, 128) : null;
-            const profile = { target: { language: target.language, locale: target.locale, timezone: short(target.timezone), countryName: short(target.countryName), city: short(target.city) }, updatedAt: new Date().toISOString() };
+            const latitude = validCoord(target.latitude, 90);
+            const longitude = validCoord(target.longitude, 180);
+            const profile = { target: { language: target.language, locale: target.locale, timezone: short(target.timezone), countryName: short(target.countryName), city: short(target.city), ...(latitude !== null && longitude !== null ? { latitude, longitude } : {}) }, updatedAt: new Date().toISOString() };
             await mkdir(path.dirname(profileFile), { recursive: true });
             const temporary = `${profileFile}.${randomUUID()}.tmp`;
             try {
@@ -258,7 +268,16 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
         let profileError = null;
         try { profile = await loadProfile(profileFile); } catch { profileError = "INVALID_PROFILE"; }
         const status = proxyStatus({ stateDir });
-        const route = status.state === "unavailable" ? null : requestTransport(upstream, select);
+        let cachedSelected;
+        let hasSelected = false;
+        const selectOnce = () => {
+          if (!hasSelected) {
+            cachedSelected = select();
+            hasSelected = true;
+          }
+          return cachedSelected;
+        };
+        const route = status.state === "unavailable" ? null : requestTransport(upstream, selectOnce);
         const report = {
           version: 1, networkMode: "external-proxy", upstream: upstream.href, platform: process.platform, profile, profileError, rewrites,
           transport: !route ? "unavailable" : route.proxy ? "node-native-proxy" : "node-native-direct", proxy: route?.info ?? { mode: "unavailable", source: status.source, address: null, detail: status.detail }, proxyEnvironmentDetected: Boolean(process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY || process.env.https_proxy || process.env.http_proxy || process.env.all_proxy),
@@ -272,7 +291,7 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
           const signalId = new URL(rawPath, "http://localhost").searchParams.get("signal");
           if (signalId && !/^[a-zA-Z][a-zA-Z0-9]{0,63}$/.test(signalId)) return sendJson(response, 400, { error: "无效检测项。" });
           if (!route) return sendJson(response, 502, { error: status.detail });
-          const diagnosticProxy = select();
+          const diagnosticProxy = selectOnce();
           Object.assign(report, signalId ? await collect(upstream, { signalId, proxy: diagnosticProxy }) : await networkDiagnostics(diagnosticProxy, diagnosticProxy?.url.href ?? "system-route"));
           // 出口 IP 历史：只记录观测，不参与打分；变化次数由界面展示。
           const exitIp = report.exit?.primary?.ip;

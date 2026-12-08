@@ -17,7 +17,7 @@ import { findBrowser, findDesktop } from "./application-paths.mjs";
 import { proxyStatus, selectedProxy } from './gateway-proxy.mjs';
 import { proxyAddress, saveProxySettings } from './proxy-settings.mjs';
 import { listClashProxyGroups, selectClashProxyNode } from './clash-controller.mjs';
-import { collectNetworkDiagnostics, collectNegativeProbes } from './gateway-diagnostics.mjs';
+import { collectNetworkDiagnostics, collectNegativeProbes, stabilizeExitPrimary } from './gateway-diagnostics.mjs';
 import { checkPostResetIpCollision, readExitHistory, recordExit, recordPreResetExitSnapshot } from './exit-history.mjs';
 import {
   assertProfileExitIpMatch,
@@ -105,11 +105,26 @@ let exitSample = null;
 const sampleExit = async () => {
   const proxy = selectProxy();
   const upstream = new URL(process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com");
-  const { exit, checkedAt } = await collectNetworkDiagnostics(upstream, { signalId: "country", proxy });
+  const activeTarget = protection?.report?.()?.target ?? null;
+  const previousPrimary = exitSample?.value?.primary ?? (activeTarget?.ip ? {
+    ip: activeTarget.ip,
+    countryCode: activeTarget.countryCode,
+    source: activeTarget.geoSource ?? null,
+    city: activeTarget.city ?? null,
+    regionName: activeTarget.region ?? null,
+    timezone: activeTarget.timezone ?? null,
+    latitude: activeTarget.latitude ?? null,
+    longitude: activeTarget.longitude ?? null,
+    asn: activeTarget.asn ?? null,
+    org: activeTarget.org ?? null,
+  } : null);
+  const preferredGeoSource = activeTarget?.geoSource ?? previousPrimary?.source ?? null;
+  const { exit, checkedAt } = await collectNetworkDiagnostics(upstream, { signalId: "country", proxy, preferredGeoSource });
   if ((selectProxy()?.url.href ?? null) !== (proxy?.url.href ?? null)) throw new Error("采样期间代理已切换，请重新检测。");
   if (!exit.primary) throw new Error("未能通过当前网络取得出口信息，请检查连接后重试。");
-  exitSample = { value: { ...exit, checkedAt }, address: proxy ? proxyAddress(proxy.url) : null };
-  return exit;
+  const stableExit = stabilizeExitPrimary(exit, previousPrimary);
+  exitSample = { value: { ...stableExit, checkedAt }, address: proxy ? proxyAddress(proxy.url) : null };
+  return stableExit;
 };
 // 受管浏览器按偏好挑选：列表里被排除的浏览器不会被拉起。
 const browserChoice = async () => pickBrowser(await detectInstalledBrowsers(), await loadBrowserPreference(stateDir));
@@ -210,12 +225,15 @@ function validTarget(value) {
   const timezone = typeof value.timezone === "string" && /^[A-Za-z_]+\/[A-Za-z0-9_+\-/]+$/.test(value.timezone) ? value.timezone : null;
   if (!/^[a-z]{2}(-[A-Za-z]{2,4})?$/.test(lang)) return null;
   if (!/^[a-z]{2}(-[A-Za-z]{2,4})?$/.test(locale)) return null;
+  const latitude = typeof value.latitude === "number" && Number.isFinite(value.latitude) && Math.abs(value.latitude) <= 90 ? value.latitude : null;
+  const longitude = typeof value.longitude === "number" && Number.isFinite(value.longitude) && Math.abs(value.longitude) <= 180 ? value.longitude : null;
   return {
     language: lang,
     locale,
     timezone,
     countryName: typeof value.countryName === "string" ? value.countryName.slice(0, 64) : null,
     city: typeof value.city === "string" ? value.city.slice(0, 64) : null,
+    ...(latitude !== null && longitude !== null ? { latitude, longitude } : {}),
   };
 }
 
@@ -342,9 +360,12 @@ async function handleRequest(req, res) {
     } catch (error) { return send(400, { error: error.message }); }
     finally { changing = false; }
   }
-  if (req.url === "/protection") {
+  if (req.url === "/protection" || req.url === "/protection?powerOnly=1") {
     if (req.method === "GET") {
       const report = protection.report();
+      if (req.url === "/protection?powerOnly=1") {
+        return send(200, { enabled: Boolean(report.enabled), desiredEnabled: Boolean(report.desiredEnabled) });
+      }
       if (timezoneSupported(process.platform)) Object.assign(report, changing || protectionChanging ? timezoneStatus.invalidate() : timezoneStatus());
       if (process.platform === "win32") report.unmanagedClaudeDesktop = await unmanagedClaudeStatus.read();
       return send(200, report);
@@ -945,6 +966,8 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
     platform: process.platform,
     protectionStartedAt,
   });
+  let cachedSampleIdentities = { at: 0, value: null };
+  let cachedSampleConflicts = { at: 0, tunState: null, value: [] };
   sessionMonitor = createSessionMonitor({
     stateDir,
     inspectIdentities: readLocalIdentities,
@@ -952,6 +975,7 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
     inspectBootWake: readBootWake,
     startupGraceMs: 25_000,
     sampleSnapshot: async () => {
+      const now = Date.now();
       const report = protection?.report?.();
       const target = report?.target ?? null;
       const geo = exitSample?.value?.primary ?? null;
@@ -983,13 +1007,26 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
         : (environmentRuntime?.clients?.has?.("web") ? 1 : 0);
       const claudeInstances = await countClaudeInstances({ platform: process.platform, webPages }).catch(() => ({ total: webPages, desktop: 0, claudeCode: 0, web: webPages }));
       const claudeProcessCount = claudeInstances.total;
-      const identities = await readLocalIdentities().catch(() => null);
+      if (!cachedSampleIdentities.value || now - cachedSampleIdentities.at >= 120_000) {
+        cachedSampleIdentities = { at: now, value: await readLocalIdentities().catch(() => cachedSampleIdentities.value) };
+      }
+      const identities = cachedSampleIdentities.value;
       const accountHashes = identities?.accounts?.length
         ? identities.accounts.map((a) => a.accountUuid)
         : (identities?.deviceIds?.filter((d) => d.key === "user_id").map((d) => d.value) ?? []);
-      const bypassEvents = await detectBypassSockets({ platform: process.platform }).catch(() => []);
+      // 无 Claude 桌面或 CLI 进程运行时跳过重型 PowerShell 端口/进程扫描，大幅降低瞬时内存尖峰。
+      const bypassEvents = (claudeInstances.desktop > 0 || claudeInstances.claudeCode > 0)
+        ? await detectBypassSockets({ platform: process.platform }).catch(() => [])
+        : [];
       const tunState = tun?.status?.().state ?? "unknown";
-      const environmentConflicts = await detectEnvironmentConflicts({ platform: process.platform, tunState }).catch(() => []);
+      if (cachedSampleConflicts.tunState !== tunState || now - cachedSampleConflicts.at >= 120_000) {
+        cachedSampleConflicts = {
+          at: now,
+          tunState,
+          value: await detectEnvironmentConflicts({ platform: process.platform, tunState }).catch(() => cachedSampleConflicts.value),
+        };
+      }
+      const environmentConflicts = cachedSampleConflicts.value;
       const startedAt = sessionMonitor?.snapshot?.()?.startedAt;
       const sinceMs = startedAt ? Date.parse(startedAt) : 0;
       const firewallDrops = (await localGuard?.readFirewallDrops?.(sinceMs).catch(() => [])) ?? [];

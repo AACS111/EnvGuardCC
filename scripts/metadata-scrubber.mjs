@@ -578,9 +578,15 @@ export function createClipboardAutoScrubber({
       "Add-Type -AssemblyName System.Drawing",
       "Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class EGClip { [DllImport(\"user32.dll\")] public static extern uint GetClipboardSequenceNumber(); }'",
       `[System.IO.Directory]::CreateDirectory('${escapedDir}') | Out-Null`,
+      `$parentPid = ${process.pid}`,
+      "$ticks = 0",
       "$lastSeq = [EGClip]::GetClipboardSequenceNumber()",
       "while ($true) {",
       `  Start-Sleep -Milliseconds ${pollMs}`,
+      "  $ticks++",
+      "  if (($ticks % 5) -eq 0) {",
+      "    try { [void][System.Diagnostics.Process]::GetProcessById($parentPid) } catch { break }",
+      "  }",
       "  try {",
       "    $seq = [EGClip]::GetClipboardSequenceNumber()",
       "    if ($seq -eq $lastSeq) { continue }",
@@ -592,9 +598,13 @@ export function createClipboardAutoScrubber({
       "    $raw = $data.GetData('PNG')",
       `    $out = Join-Path '${escapedDir}' ("clip-" + $seq + "-" + [guid]::NewGuid().ToString("N") + ".png")`,
       "    if ($raw -is [System.IO.MemoryStream]) {",
-      "      [System.IO.File]::WriteAllBytes($out, $raw.ToArray())",
-      "      [Console]::Out.WriteLine($out)",
-      "      [Console]::Out.Flush()",
+      "      try {",
+      "        [System.IO.File]::WriteAllBytes($out, $raw.ToArray())",
+      "        [Console]::Out.WriteLine($out)",
+      "        [Console]::Out.Flush()",
+      "      } finally {",
+      "        $raw.Dispose()",
+      "      }",
       "    } elseif ($raw -is [byte[]]) {",
       "      [System.IO.File]::WriteAllBytes($out, $raw)",
       "      [Console]::Out.WriteLine($out)",
@@ -606,7 +616,7 @@ export function createClipboardAutoScrubber({
 
     const child = spawn(psExe, ["-NoProfile", "-NonInteractive", "-STA", "-Command", script], {
       windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "ignore"],
     });
     let buffer = "";
     child.stdout?.on("data", (chunk) => {
@@ -644,7 +654,7 @@ export function createClipboardAutoScrubber({
   function startMacWatcher() {
     let lastCount = null;
     let busy = false;
-    const pollMs = Math.max(800, Number(intervalMs) || 1500);
+    const pollMs = Math.max(800, Number(intervalMs) || 3000);
     const timer = setInterval(() => {
       if (busy || !active) return;
       busy = true;

@@ -13,9 +13,30 @@ import { createClaudeReset } from '../scripts/claude-reset.mjs';
 process.stderr.on('error', () => {});
 // 打包版没有控制台：宿主把 stderr 落到 <user_data>/logs/backend.log 并传回路径。
 // 这里直接追加带时间戳的日志，让“后台已退出”这类事故事后能查到原因。
+const BACKEND_LOG_LIMIT = 8 * 1024 * 1024;
 const logFile = process.env.CHECKCC_BACKEND_LOG;
 let logFd = null;
-if (logFile) { try { logFd = fs.openSync(logFile, 'a'); } catch { logFd = null; } }
+let logBytes = 0;
+if (logFile) {
+  try {
+    logFd = fs.openSync(logFile, 'a');
+    logBytes = fs.fstatSync(logFd).size;
+  } catch {
+    logFd = null;
+  }
+}
+function rotateLogIfNeeded() {
+  if (!logFile || logFd === null || logBytes < BACKEND_LOG_LIMIT) return;
+  try { fs.closeSync(logFd); } catch {}
+  logFd = null;
+  try { fs.renameSync(logFile, `${logFile}.1`); } catch {}
+  try {
+    logFd = fs.openSync(logFile, 'w');
+    logBytes = 0;
+  } catch {
+    logFd = null;
+  }
+}
 function describe(value) {
   if (value instanceof Error) return value.stack || `${value.name}: ${value.message}`;
   if (typeof value === 'string') return value;
@@ -24,7 +45,14 @@ function describe(value) {
 function writeLine(line) {
   const text = `${new Date().toISOString()} ${line}\n`;
   if (logFd !== null) {
-    try { fs.writeSync(logFd, text); return; } catch { try { fs.closeSync(logFd); } catch {} logFd = null; }
+    try {
+      rotateLogIfNeeded();
+      if (logFd !== null) {
+        fs.writeSync(logFd, text);
+        logBytes += Buffer.byteLength(text);
+        return;
+      }
+    } catch { try { fs.closeSync(logFd); } catch {} logFd = null; }
   }
   // 没有可写的日志目标时必须安静失败，但绝不能打断恢复与网络循环。
   try { process.stderr.write(text); } catch {}
@@ -66,8 +94,9 @@ const reset = createClaudeReset({
   trash: target => native('trash', { path: target }),
 });
 const headers = { Origin: origin, 'X-CheckCC-Client': 'repair-ui' };
-async function report() {
-  const response = await fetch(helper.url + '/protection', { headers, signal: AbortSignal.timeout(5000) });
+async function report(powerOnly = false) {
+  const endpoint = powerOnly ? '/protection?powerOnly=1' : '/protection';
+  const response = await fetch(helper.url + endpoint, { headers, signal: AbortSignal.timeout(5000) });
   if (!response.ok) throw new Error('无法确认保护状态。');
   return response.json();
 }
@@ -288,7 +317,24 @@ async function startServices() {
   await startDesktopServices({ autoStartProtection: settings.autoStartProtection,
     stopping: () => stopping, configureProtection: applyStartupProtection });
   if (stopping) return;
-  powerTimer = setInterval(() => { void report().then(value => protocol.send({ type: 'power', enabled: Boolean(value.enabled || value.desiredEnabled) })).catch(() => {}); }, 2500);
+  let powerInFlight = false;
+  let lastPowerEnabled = null;
+  const syncPower = () => {
+    if (powerInFlight || stopping) return;
+    powerInFlight = true;
+    void report(true)
+      .then(value => {
+        const enabled = Boolean(value.enabled || value.desiredEnabled);
+        if (enabled !== lastPowerEnabled) {
+          lastPowerEnabled = enabled;
+          protocol.send({ type: 'power', enabled });
+        }
+      })
+      .catch(() => {})
+      .finally(() => { powerInFlight = false; });
+  };
+  syncPower();
+  powerTimer = setInterval(syncPower, 2500);
   powerTimer.unref();
 }
 

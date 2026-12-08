@@ -11,6 +11,8 @@ export type ExitGeo = {
   cityRaw: string | null;
   regionName: string | null;
   timezone: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   asn: string | null;
   org: string | null;
   source: string;
@@ -26,6 +28,8 @@ export type ExitTarget = {
   windowsTimezone: string | null;
   language: string | null;
   locale: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   /** 出口 ASN/运营商/机房属性：Claude 可能据此拒绝登录。 */
   asn?: number | null;
   org?: string | null;
@@ -111,6 +115,17 @@ function obj(source: Record<string, unknown>, key: string): Record<string, unkno
   return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
 }
 
+function coord(value: unknown, max: number): number | null {
+  const num = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  return Number.isFinite(num) && Math.abs(num) <= max ? num : null;
+}
+
+function parseLoc(value: unknown): { latitude: number | null; longitude: number | null } {
+  if (typeof value !== "string") return { latitude: null, longitude: null };
+  const [lat, lon] = value.split(",");
+  return { latitude: coord(lat, 90), longitude: coord(lon, 180) };
+}
+
 async function fetchJson(url: string, timeoutMs: number) {
   const response = await fetch(url, {
     signal: AbortSignal.timeout(timeoutMs),
@@ -159,6 +174,8 @@ const providers: Provider[] = [
         cityRaw: str(data, "city"),
         regionName: str(data, "region"),
         timezone: str(timezone, "id"),
+        latitude: coord(data.latitude, 90),
+        longitude: coord(data.longitude, 180),
         asn: asnText && /^\d+$/.test(asnText) ? `AS${asnText}` : null,
         org: str(connection, "org") ?? str(connection, "isp"),
         networkEvidence: ip && typeof hosting === "boolean" ? [{
@@ -176,6 +193,8 @@ const providers: Provider[] = [
       cityRaw: str(data, "city"),
       regionName: str(data, "region"),
       timezone: str(data, "timezone"),
+      latitude: coord(data.latitude, 90),
+      longitude: coord(data.longitude, 180),
       asn: str(data, "asn"),
       org: str(data, "org"),
     }, "en"),
@@ -183,15 +202,20 @@ const providers: Provider[] = [
   {
     source: "ipinfo.io",
     url: "https://ipinfo.io/json",
-    read: (data) => build("ipinfo.io", {
-      ip: str(data, "ip"),
-      countryCode: str(data, "country"),
-      cityRaw: str(data, "city"),
-      regionName: str(data, "region"),
-      timezone: str(data, "timezone"),
-      asn: str(data, "org")?.match(/^AS\d+/)?.[0] ?? null,
-      org: str(data, "org"),
-    }, "en"),
+    read: (data) => {
+      const { latitude, longitude } = parseLoc(data.loc);
+      return build("ipinfo.io", {
+        ip: str(data, "ip"),
+        countryCode: str(data, "country"),
+        cityRaw: str(data, "city"),
+        regionName: str(data, "region"),
+        timezone: str(data, "timezone"),
+        latitude,
+        longitude,
+        asn: str(data, "org")?.match(/^AS\d+/)?.[0] ?? null,
+        org: str(data, "org"),
+      }, "en");
+    },
   },
 ];
 
@@ -215,13 +239,21 @@ export async function fetchExitGeo(locale: LocaleCode): Promise<ExitGeo | null> 
     };
   });
   const ipQuery = fetchJson("https://api.ipquery.io/?format=json", 2000).then(readIpQueryNetworkEvidence, () => null);
+  const primaryAttempt = attempts[0];
+  let primaryTimer: ReturnType<typeof setTimeout> | undefined;
   let evidenceTimer: ReturnType<typeof setTimeout> | undefined;
   const ipWhoEvidence = new Promise<NetworkTypeEvidence[]>((resolve) => {
     evidenceTimer = setTimeout(() => resolve([]), 2000);
-    void attempts[0].then((result) => resolve(result.networkEvidence ?? []), () => resolve([]));
+    void primaryAttempt.then((result) => resolve(result.networkEvidence ?? []), () => resolve([]));
   });
   try {
-    const geo = await Promise.any(attempts);
+    // 优先使用与后端一致的主 GeoIP 源（ipwho.is），仅在其失败或超时后回退备用源，避免多源竞速导致城市/时区抖动。
+    const primaryGeo = await Promise.race([
+      primaryAttempt.catch(() => null),
+      new Promise<null>((resolve) => { primaryTimer = setTimeout(() => resolve(null), 2500); }),
+    ]);
+    clearTimeout(primaryTimer);
+    const geo = primaryGeo ?? await Promise.any(attempts);
     const [extra, who] = await Promise.all([ipQuery, ipWhoEvidence]);
     const networkEvidence = who.length ? [...who] : [...geo.networkEvidence ?? []];
     if (extra) networkEvidence.push(extra);
@@ -229,6 +261,7 @@ export async function fetchExitGeo(locale: LocaleCode): Promise<ExitGeo | null> 
   } catch {
     return null;
   } finally {
+    clearTimeout(primaryTimer);
     clearTimeout(evidenceTimer);
   }
 }
@@ -245,6 +278,8 @@ export function buildExitTarget(geo: ExitGeo | null): ExitTarget | null {
     windowsTimezone: windowsTimezoneFor(timezone),
     language,
     locale: language,
+    latitude: geo.latitude ?? null,
+    longitude: geo.longitude ?? null,
   };
 }
 

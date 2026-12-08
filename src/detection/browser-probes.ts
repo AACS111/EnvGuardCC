@@ -67,11 +67,85 @@ export type IpIntelSource = {
   countryName: string;
   regionName: string | null;
   city: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   asn: string | null;
   org: string | null;
   timezone: string | null;
   error: string | null;
 };
+
+export type GeolocationProbe = {
+  supported: boolean;
+  permission: "granted" | "denied" | "prompt" | "unknown";
+  latitude: number | null;
+  longitude: number | null;
+  accuracy: number | null;
+  error: string | null;
+};
+
+export function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+// 只在已明确授权（granted）时读取坐标；未授权（prompt/denied）时不弹权限窗。
+export async function probeGeolocation(timeoutMs = 3000): Promise<GeolocationProbe> {
+  if (typeof navigator === "undefined" || !navigator.geolocation) {
+    return { supported: false, permission: "unknown", latitude: null, longitude: null, accuracy: null, error: null };
+  }
+  let permission: GeolocationProbe["permission"] = "unknown";
+  try {
+    if (navigator.permissions?.query) {
+      const status = await navigator.permissions.query({ name: "geolocation" });
+      if (status.state === "granted" || status.state === "denied" || status.state === "prompt") {
+        permission = status.state;
+      }
+    }
+  } catch { /* Permissions API 不可用时保持 unknown，不弹权限窗。 */ }
+
+  if (permission !== "granted") {
+    return { supported: true, permission, latitude: null, longitude: null, accuracy: null, error: null };
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: GeolocationProbe) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      finish({ supported: true, permission, latitude: null, longitude: null, accuracy: null, error: "TIMEOUT" });
+    }, timeoutMs);
+    try {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          clearTimeout(timer);
+          finish({
+            supported: true,
+            permission,
+            latitude: Number.isFinite(pos.coords.latitude) ? pos.coords.latitude : null,
+            longitude: Number.isFinite(pos.coords.longitude) ? pos.coords.longitude : null,
+            accuracy: Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : null,
+            error: null,
+          });
+        },
+        (err) => {
+          clearTimeout(timer);
+          finish({ supported: true, permission, latitude: null, longitude: null, accuracy: null, error: err?.message || "POSITION_UNAVAILABLE" });
+        },
+        { enableHighAccuracy: false, timeout: timeoutMs, maximumAge: 60000 },
+      );
+    } catch {
+      clearTimeout(timer);
+      finish({ supported: true, permission, latitude: null, longitude: null, accuracy: null, error: "POSITION_UNAVAILABLE" });
+    }
+  });
+}
 
 export type BrowserIpIntelligence = {
   sources: IpIntelSource[];
@@ -102,6 +176,15 @@ const nested = (data: Record<string, unknown>, key: string): Record<string, unkn
   const value = data[key];
   return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
 };
+const coord = (value: unknown, max: number): number | null => {
+  const num = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  return Number.isFinite(num) && Math.abs(num) <= max ? num : null;
+};
+const parseLoc = (value: unknown): { latitude: number | null; longitude: number | null } => {
+  if (typeof value !== "string") return { latitude: null, longitude: null };
+  const [lat, lon] = value.split(",");
+  return { latitude: coord(lat, 90), longitude: coord(lon, 180) };
+};
 
 const providers: Provider[] = [
   {
@@ -115,6 +198,7 @@ const providers: Provider[] = [
       return {
         source: "ipwho.is", ip: text(data, "ip"), countryCode, countryName: countryDisplayName(countryCode, locale),
         regionName: text(data, "region"), city: cityDisplayName(cityRaw, locale),
+        latitude: coord(data.latitude, 90), longitude: coord(data.longitude, 180),
         asn: text(connection, "asn") ? `AS${text(connection, "asn")}` : null,
         org: text(connection, "org") ?? text(connection, "isp"), timezone: text(timezone, "id"), error: null,
       };
@@ -129,6 +213,7 @@ const providers: Provider[] = [
       return {
         source: "ipapi.co", ip: text(data, "ip"), countryCode, countryName: countryDisplayName(countryCode, locale),
         regionName: text(data, "region"), city: cityDisplayName(cityRaw, locale),
+        latitude: coord(data.latitude, 90), longitude: coord(data.longitude, 180),
         asn: text(data, "asn"), org: text(data, "org"), timezone: text(data, "timezone"), error: null,
       };
     },
@@ -140,9 +225,11 @@ const providers: Provider[] = [
       const countryCode = text(data, "country")?.toUpperCase().slice(0, 2) ?? null;
       const cityRaw = text(data, "city");
       const org = text(data, "org");
+      const { latitude, longitude } = parseLoc(data.loc);
       return {
         source: "ipinfo.io", ip: text(data, "ip"), countryCode, countryName: countryDisplayName(countryCode, locale),
         regionName: text(data, "region"), city: cityDisplayName(cityRaw, locale),
+        latitude, longitude,
         asn: org?.match(/^AS\d+/)?.[0] ?? null, org, timezone: text(data, "timezone"), error: null,
       };
     },

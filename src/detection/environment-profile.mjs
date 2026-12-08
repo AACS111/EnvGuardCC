@@ -43,9 +43,11 @@ export function userAgentPlatform(userAgent) {
  * 把出口画像翻译成声明面参数。
  * platform 默认为 null（保持真实平台）：韩国用户也用 Windows，伪造平台只会与 UA 冲突。
  */
-export function environmentProfile({ language, locale, timezone = null, platform = null } = {}) {
+export function environmentProfile({ language, locale, timezone = null, platform = null, latitude = null, longitude = null } = {}) {
   if (!language && !locale) throw new Error("环境画像至少需要语言或区域。");
   const tag = Intl.getCanonicalLocales(locale || language)[0];
+  const validLat = typeof latitude === "number" && Number.isFinite(latitude) && Math.abs(latitude) <= 90;
+  const validLon = typeof longitude === "number" && Number.isFinite(longitude) && Math.abs(longitude) <= 180;
   return {
     language: tag,
     locale: tag,
@@ -54,6 +56,7 @@ export function environmentProfile({ language, locale, timezone = null, platform
     platform,
     acceptLanguage: acceptLanguage(language, tag),
     languages: [...new Set([tag, tag.split("-")[0], "en"])],
+    geolocation: validLat && validLon ? { latitude, longitude, accuracy: 150 } : null,
   };
 }
 

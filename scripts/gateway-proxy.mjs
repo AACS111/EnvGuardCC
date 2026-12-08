@@ -25,22 +25,52 @@ export function parseMacProxy(output) {
   return { state: 'disabled', detail: '未启用静态系统代理；连接使用系统路由，可能由 TUN 接管。' };
 }
 
+const SYSTEM_PROXY_CACHE_TTL_MS = 4000;
+let systemProxyCache = { checkedAt: 0, value: null };
+
+function parseWindowsProxyOutput(output) {
+  if (!/ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(output)) return { state: 'disabled' };
+  const value = output.match(/ProxyServer\s+REG_SZ\s+(.+)/i)?.[1].trim();
+  const protocols = Object.fromEntries((value || '').split(';').map(entry => entry.trim().split('=')));
+  const address = value?.includes('=') ? protocols.https || protocols.http || (protocols.socks && `socks5://${protocols.socks}`) : value;
+  // Windows 注册表 ProxyServer 常自带 http:// 前缀；重复添加会得到 http://http://... 并让后续解析失败。
+  return address ? { state: 'configured', address: /^[a-z][a-z0-9+.-]*:\/\//i.test(address) ? address : `http://${address}` } : { state: 'disabled' };
+}
+
 export function systemProxyStatus({ platform = process.platform, run = execFileSync } = {}) {
-  if (platform === 'darwin') {
-    try { return parseMacProxy(run('/usr/sbin/scutil', ['--proxy'], { encoding: 'utf8', timeout: 3000 })); }
-    catch { return { state: 'failed', detail: '读取 macOS 系统代理失败，请检查系统代理状态后重试。' }; }
+  const useCache = run === execFileSync && platform === process.platform;
+  if (useCache && systemProxyCache.value && Date.now() - systemProxyCache.checkedAt < SYSTEM_PROXY_CACHE_TTL_MS) {
+    return systemProxyCache.value;
   }
-  if (platform !== 'win32') return { state: 'disabled', detail: '使用显式代理或系统路由。' };
-  try {
-    const key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
-    const query = name => run('reg', ['query', key, '/v', name], { encoding: 'utf8', windowsHide: true, timeout: 2000 });
-    if (!/ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(query('ProxyEnable'))) return { state: 'disabled' };
-    const value = query('ProxyServer').match(/ProxyServer\s+REG_SZ\s+(.+)/i)?.[1].trim();
-    const protocols = Object.fromEntries((value || '').split(';').map(entry => entry.trim().split('=')));
-    const address = value?.includes('=') ? protocols.https || protocols.http || (protocols.socks && `socks5://${protocols.socks}`) : value;
-    // Windows 注册表 ProxyServer 常自带 http:// 前缀；重复添加会得到 http://http://... 并让后续解析失败。
-    return address ? { state: 'configured', address: /^[a-z][a-z0-9+.-]*:\/\//i.test(address) ? address : `http://${address}` } : { state: 'disabled' };
-  } catch { return { state: 'disabled' }; }
+  let result;
+  if (platform === 'darwin') {
+    try { result = parseMacProxy(run('/usr/sbin/scutil', ['--proxy'], { encoding: 'utf8', timeout: 3000 })); }
+    catch { result = { state: 'failed', detail: '读取 macOS 系统代理失败，请检查系统代理状态后重试。' }; }
+  } else if (platform !== 'win32') {
+    result = { state: 'disabled', detail: '使用显式代理或系统路由。' };
+  } else {
+    try {
+      const key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+      if (useCache) {
+        // 生产路径单次 reg query 同时读取 ProxyEnable 和 ProxyServer，减少 50% 进程开销。
+        const output = run('reg', ['query', key], { encoding: 'utf8', windowsHide: true, timeout: 2000 });
+        result = parseWindowsProxyOutput(output);
+      } else {
+        const query = name => run('reg', ['query', key, '/v', name], { encoding: 'utf8', windowsHide: true, timeout: 2000 });
+        if (!/ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(query('ProxyEnable'))) {
+          result = { state: 'disabled' };
+        } else {
+          result = parseWindowsProxyOutput(`ProxyEnable REG_DWORD 0x1\n${query('ProxyServer')}`);
+        }
+      }
+    } catch {
+      result = { state: 'disabled' };
+    }
+  }
+  if (useCache) {
+    systemProxyCache = { checkedAt: Date.now(), value: result };
+  }
+  return result;
 }
 
 export function systemProxy(options) {
@@ -187,8 +217,15 @@ export function proxyRequest(url, options, onResponse, proxyOverride) {
       if (head.length) tunnel.unshift(head);
       if (!secure) { finish(null, tunnel); return; }
       socket = tls.connect({ ...connectionOptions, socket: tunnel, servername: isIP(url.hostname) ? undefined : url.hostname, rejectUnauthorized: true });
-      socket.once("error", (error) => finish(error));
-      socket.once("secureConnect", () => finish(null, socket));
+      const onTlsError = (error) => {
+        tunnel.destroy();
+        finish(error);
+      };
+      socket.once("error", onTlsError);
+      socket.once("secureConnect", () => {
+        socket.off("error", onTlsError);
+        finish(null, socket);
+      });
     });
     connect.end();
   };
@@ -200,6 +237,7 @@ export function proxyRequest(url, options, onResponse, proxyOverride) {
   };
   request.once("close", () => {
     lifecycle.abort();
+    agent.destroy();
     options.signal?.removeEventListener("abort", originalAbort);
   });
   return request;

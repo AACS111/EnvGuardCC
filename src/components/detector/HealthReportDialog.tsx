@@ -356,8 +356,16 @@ export function HealthReportDialog({
                   {snap.claudeProcessCount} / {snap.claudeProcessPeak}
                   {snap.claudeInstances
                     ? text(
-                        ` · 桌面 ${snap.claudeInstances.desktop} / Code ${snap.claudeInstances.claudeCode} / 网页 ${snap.claudeInstances.web}`,
-                        ` · Desk ${snap.claudeInstances.desktop} / Code ${snap.claudeInstances.claudeCode} / Web ${snap.claudeInstances.web}`,
+                        ` · 桌面 ${snap.claudeInstances.desktop} / Code ${snap.claudeInstances.claudeCode} / 网页 ${snap.claudeInstances.web}${
+                          snap.claudePeakInstances && snap.claudeProcessPeak > snap.claudeProcessCount
+                            ? `（峰：桌 ${snap.claudePeakInstances.desktop} / Code ${snap.claudePeakInstances.claudeCode} / 网 ${snap.claudePeakInstances.web}）`
+                            : ''
+                        }`,
+                        ` · Desk ${snap.claudeInstances.desktop} / Code ${snap.claudeInstances.claudeCode} / Web ${snap.claudeInstances.web}${
+                          snap.claudePeakInstances && snap.claudeProcessPeak > snap.claudeProcessCount
+                            ? ` (peak: D ${snap.claudePeakInstances.desktop} / C ${snap.claudePeakInstances.claudeCode} / W ${snap.claudePeakInstances.web})`
+                            : ''
+                        }`,
                       )
                     : snap.claudeProcessPeak >= 5
                       ? text(' · 超阈值', ' · High')
