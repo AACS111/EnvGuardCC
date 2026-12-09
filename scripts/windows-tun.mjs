@@ -264,6 +264,60 @@ export async function readWindowsTunRoutes({
   });
 }
 
+async function probeIpv6RouteIp(remoteIp = '2606:4700:4700::1111', { timeoutMs = 1500, createSocket = dgram.createSocket } = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let socket;
+    const finish = (ip) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { socket?.close(); } catch { /* ignore */ }
+      resolve(ip);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    timer.unref?.();
+    try {
+      socket = createSocket('udp6');
+      socket.once('error', () => finish(null));
+      socket.connect(53, remoteIp, () => {
+        try { finish(socket.address().address); } catch { finish(null); }
+      });
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+function isGlobalUnicastIpv6(ip) {
+  if (typeof ip !== 'string') return false;
+  const clean = ip.trim().toLowerCase().split('%')[0];
+  if (!clean || clean === '::' || clean === '::1') return false;
+  // 2000::/3 starts with 2 or 3
+  return /^[23][0-9a-f]{0,3}:/.test(clean);
+}
+
+export async function detectWindowsIpv6DirectRoute({
+  probeIpv6 = probeIpv6RouteIp,
+  listInterfaces = os.networkInterfaces,
+} = {}) {
+  const localIp = await probeIpv6();
+  if (!isGlobalUnicastIpv6(localIp)) return { exposed: false, localIp: null, adapterName: null };
+  const interfaces = listInterfaces() ?? {};
+  for (const [name, entries] of Object.entries(interfaces)) {
+    for (const entry of entries ?? []) {
+      if (!entry || !entry.address) continue;
+      if (entry.address.toLowerCase().split('%')[0] === localIp.toLowerCase().split('%')[0]) {
+        if (isTunAdapter({ name, description: '', up: true })) {
+          return { exposed: false, localIp, adapterName: name };
+        }
+        return { exposed: true, localIp, adapterName: name };
+      }
+    }
+  }
+  return { exposed: true, localIp, adapterName: null };
+}
+
 function controllerUrl(env) {
   let url;
   try { url = new URL(env.CHECKCC_MIHOMO_CONTROLLER || 'http://127.0.0.1:9090'); } catch {}
@@ -318,13 +372,18 @@ export function createWindowsTun({
 } = {}) {
   let state = 'checking';
   let lastError = null;
+  let ipv6DirectRoute = null;
   let checking;
   let watchTimer = null;
   let watchStopped = true;
   let watchInFlight = false;
   const listeners = new Set();
   const adapterCache = { signature: null, updatedAt: 0, byIp: new Map(), byName: new Map() };
-  const status = () => (lastError ? { state, error: lastError } : { state });
+  const status = () => ({
+    state,
+    ...(lastError ? { error: lastError } : {}),
+    ...(ipv6DirectRoute?.exposed ? { ipv6DirectRoute } : {}),
+  });
   const usesCustomReadRoutes = readRoutes !== readWindowsTunRoutes;
 
   function notify(previousState, previousError) {
@@ -356,6 +415,11 @@ export function createWindowsTun({
         const ready = await runReadRoutes();
         lastError = null;
         state = ready ? 'ready' : 'missing';
+        if (ready && !usesCustomReadRoutes) {
+          ipv6DirectRoute = await detectWindowsIpv6DirectRoute({ listInterfaces }).catch(() => null);
+        } else {
+          ipv6DirectRoute = null;
+        }
         notify(previousState, previousError);
         return status();
       } catch (error) {

@@ -124,9 +124,20 @@ function isSuspiciousUdpLocalAddress(rawIp) {
   return true;
 }
 
+function isTunLocalIp(ip) {
+  if (typeof ip !== 'string') return false;
+  const trimmed = ip.trim();
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(trimmed);
+  if (!m) return false;
+  const a = Number(m[1]), b = Number(m[2]);
+  // 198.18.0.0/15 (Mihomo/Clash/sing-box TUN)
+  return a === 198 && (b === 18 || b === 19);
+}
+
 /**
  * Layer 2: Detect active claude.exe sockets bypassing TUN/local proxy (Windows).
- * Flags TCP connections directly to public IPs (outside 198.18.0.0/15 Fake-IP & local/RFC1918)
+ * Flags TCP connections directly to public IPs (outside 198.18.0.0/15 TUN Fake-IP & local/RFC1918)
+ * excluding sockets whose local address belongs to the TUN adapter (198.18.0.0/15),
  * and UDP endpoints bound to non-loopback, non-198.18.0.1, non-wildcard local IPs.
  */
 export async function detectBypassSockets({
@@ -155,7 +166,10 @@ export async function detectBypassSockets({
       if (proto === 'TCP') {
         const remote = safeString(row?.remote, 128);
         const port = Number(row?.port) || 0;
+        const localIp = safeString(row?.localIp, 128) || '';
         if (!remote || port <= 0 || !isPublicIpAddress(remote)) continue;
+        // 本端地址属于 TUN 虚拟网卡网段（如 198.18.0.1）说明该连接经由 TUN 转发，并非直连绕行。
+        if (isTunLocalIp(localIp)) continue;
         const local = safeString(row?.local, 128) || '';
         findings.push({
           type: 'direct_bypass',
@@ -251,17 +265,69 @@ export function parseWindowsFirewallDrops(logText, { sinceMs = 0, limit = MAX_IN
   return records.slice(-maxItems);
 }
 
+let cachedFirewallLogPaths = { at: 0, paths: null };
+
+function expandWindowsEnvVars(rawPath) {
+  if (typeof rawPath !== 'string') return '';
+  return rawPath.replace(/%([^%]+)%/g, (_, name) => process.env[name] || process.env[name.toUpperCase()] || `%${name}%`);
+}
+
+async function resolveWindowsFirewallLogPaths({ run = defaultRun } = {}) {
+  const defaultPath = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'LogFiles', 'Firewall', 'pfirewall.log');
+  const now = Date.now();
+  if (cachedFirewallLogPaths.paths && now - cachedFirewallLogPaths.at < 60_000) {
+    return cachedFirewallLogPaths.paths;
+  }
+  const found = new Set();
+  try {
+    const profiles = ['DomainProfile', 'StandardProfile', 'PublicProfile'];
+    for (const profile of profiles) {
+      const key = `HKLM\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\${profile}\\Logging`;
+      const result = await run('reg.exe', ['query', key, '/v', 'LogFilePath']).catch(() => null);
+      const stdout = String(result?.stdout ?? result ?? '');
+      const match = /LogFilePath\s+REG_(?:EXPAND_)?SZ\s+(.+)/i.exec(stdout);
+      if (match?.[1]) {
+        const expanded = expandWindowsEnvVars(match[1].trim());
+        if (expanded) found.add(expanded);
+      }
+    }
+  } catch {
+    // fallback to default path
+  }
+  found.add(defaultPath);
+  const paths = [...found];
+  cachedFirewallLogPaths = { at: now, paths };
+  return paths;
+}
+
 export async function readWindowsFirewallDrops({
   platform = process.platform,
-  logPath = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'LogFiles', 'Firewall', 'pfirewall.log'),
+  logPath = null,
   sinceMs = 0,
   readText = async (file) => (await readBoundedTailText(file, 256 * 1024)).text,
+  run = defaultRun,
 } = {}) {
   if (platform !== 'win32') return [];
   try {
-    const content = await readText(logPath);
-    if (typeof content !== 'string' || !content) return [];
-    return parseWindowsFirewallDrops(content, { sinceMs });
+    const candidates = logPath ? [logPath] : await resolveWindowsFirewallLogPaths({ run });
+    const allRecords = [];
+    const seenIds = new Set();
+    for (const candidate of candidates) {
+      let content = '';
+      try {
+        content = await readText(candidate);
+      } catch {
+        continue;
+      }
+      if (typeof content !== 'string' || !content) continue;
+      for (const rec of parseWindowsFirewallDrops(content, { sinceMs })) {
+        if (!seenIds.has(rec.id)) {
+          seenIds.add(rec.id);
+          allRecords.push(rec);
+        }
+      }
+    }
+    return allRecords.slice(-MAX_INTERCEPTIONS);
   } catch {
     return [];
   }

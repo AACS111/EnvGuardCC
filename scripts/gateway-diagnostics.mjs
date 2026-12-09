@@ -257,7 +257,47 @@ function buildMinimalStunRequest() {
   ]);
 }
 
-function sendUdpProbe({ host, port, payload, timeout = 1800, validate }) {
+// 解析 RFC 5389 STUN Binding Response 中的 XOR-MAPPED-ADDRESS (0x0020) 或 MAPPED-ADDRESS (0x0001)。
+export function parseStunMappedAddress(msg) {
+  if (!Buffer.isBuffer(msg) || msg.length < 20) return null;
+  if (msg[0] !== 0x01 || msg[1] !== 0x01) return null;
+  if (msg[4] !== 0x21 || msg[5] !== 0x12 || msg[6] !== 0xa4 || msg[7] !== 0x42) return null;
+  const msgLen = msg.readUInt16BE(2);
+  const end = Math.min(msg.length, 20 + msgLen);
+  let fallbackIp = null;
+  let offset = 20;
+  while (offset + 4 <= end) {
+    const attrType = msg.readUInt16BE(offset);
+    const attrLen = msg.readUInt16BE(offset + 2);
+    const valStart = offset + 4;
+    if (valStart + attrLen > end) break;
+    if ((attrType === 0x0020 || attrType === 0x0001) && attrLen >= 8) {
+      const family = msg[valStart + 1];
+      if (family === 0x01 && attrLen >= 8) {
+        const b = [msg[valStart + 4], msg[valStart + 5], msg[valStart + 6], msg[valStart + 7]];
+        const ip = attrType === 0x0020
+          ? `${b[0] ^ 0x21}.${b[1] ^ 0x12}.${b[2] ^ 0xa4}.${b[3] ^ 0x42}`
+          : `${b[0]}.${b[1]}.${b[2]}.${b[3]}`;
+        if (attrType === 0x0020) return ip;
+        fallbackIp = ip;
+      } else if (family === 0x02 && attrLen >= 20) {
+        const bytes = Buffer.alloc(16);
+        for (let i = 0; i < 16; i++) {
+          bytes[i] = attrType === 0x0020 ? (msg[valStart + 4 + i] ^ msg[4 + i]) : msg[valStart + 4 + i];
+        }
+        const groups = [];
+        for (let i = 0; i < 16; i += 2) groups.push(bytes.readUInt16BE(i).toString(16));
+        const ip = groups.join(":");
+        if (attrType === 0x0020) return ip;
+        fallbackIp = ip;
+      }
+    }
+    offset = valStart + ((attrLen + 3) & ~3);
+  }
+  return fallbackIp;
+}
+
+function sendUdpProbe({ host, port, payload, timeout = 1800, validate, parse }) {
   return new Promise((resolve) => {
     let settled = false;
     let socket;
@@ -274,7 +314,8 @@ function sendUdpProbe({ host, port, payload, timeout = 1800, validate }) {
       socket.once("error", (err) => finish({ reachable: false, error: err?.code || "UDP_ERROR" }));
       socket.once("message", (msg) => {
         const valid = typeof validate === "function" ? validate(msg) : msg.length > 0;
-        finish({ reachable: Boolean(valid), error: valid ? null : "INVALID_RESPONSE", bytes: msg.length });
+        const extra = valid && typeof parse === "function" ? (parse(msg) ?? {}) : {};
+        finish({ reachable: Boolean(valid), error: valid ? null : "INVALID_RESPONSE", bytes: msg.length, ...extra });
       });
       socket.send(payload, port, host, (err) => {
         if (err) finish({ reachable: false, error: err?.code || "UDP_SEND_ERROR" });
@@ -303,6 +344,7 @@ export async function probeDirectStun({ host = "74.125.250.129", port = 19302, t
     payload: buildMinimalStunRequest(),
     timeout,
     validate: (msg) => msg.length >= 20 && msg[0] === 0x01 && msg[1] === 0x01 && msg[4] === 0x21 && msg[5] === 0x12,
+    parse: (msg) => ({ mappedIp: parseStunMappedAddress(msg) }),
   });
 }
 
@@ -321,6 +363,7 @@ export async function collectNegativeProbes({
   probeStun = () => probeDirectStun({ timeout }),
   probeLocalProxyPorts = () => scanLocalProxies(ports),
   tunReady = false,
+  expectedExitIp = null,
 } = {}) {
   const checkedAt = new Date().toISOString();
 
@@ -374,15 +417,33 @@ export async function collectNegativeProbes({
     const bothUnknown = dnsRes?.reachable === null && stunRes?.reachable === null;
     if (dnsReachable || stunReachable) {
       const hit = [dnsReachable ? "DNS (UDP/53)" : null, stunReachable ? "STUN (UDP/19302)" : null].filter(Boolean).join("、");
-      if (tunReady) {
+      const stunMappedIp = publicIp(stunRes?.mappedIp);
+      const normalizedExpected = publicIp(expectedExitIp);
+      const stunMismatch = Boolean(stunReachable && stunMappedIp && normalizedExpected && stunMappedIp !== normalizedExpected);
+      if (tunReady && !stunMismatch) {
+        const verifiedNote = stunMappedIp && normalizedExpected && stunMappedIp === normalizedExpected
+          ? `STUN 反射地址（${stunMappedIp}）与代理出口一致，`
+          : "";
         directDnsStunUdp = {
           id: "directDnsStunUdp",
           status: "blocked",
           dnsDirectReachable: false,
           stunDirectReachable: false,
+          stunMappedIp: stunMappedIp ?? null,
           dnsError: dnsRes?.error ?? null,
           stunError: stunRes?.error ?? null,
-          detail: `TUN 虚拟网卡已接管系统路由，本机 ${hit} 探测经 TUN 隧道转发（未绕过代理直连）；受管浏览器与 Claude 客户端的 UDP/QUIC 同步受防火墙保护。`,
+          detail: `TUN 虚拟网卡已接管系统路由，${verifiedNote}本机 ${hit} 探测经 TUN 隧道转发（未绕过代理直连）；受管浏览器与 Claude 客户端的 UDP/QUIC 同步受防火墙保护。`,
+        };
+      } else if (tunReady && stunMismatch) {
+        directDnsStunUdp = {
+          id: "directDnsStunUdp",
+          status: "exposed",
+          dnsDirectReachable: false,
+          stunDirectReachable: true,
+          stunMappedIp,
+          dnsError: dnsRes?.error ?? null,
+          stunError: stunRes?.error ?? null,
+          detail: `检测到 STUN 反射出口（${stunMappedIp}）与当前代理出口（${normalizedExpected}）不一致，UDP 流量可能绕过代理直连（如客户端存在 UDP DIRECT 分流规则）。`,
         };
       } else {
         directDnsStunUdp = {
@@ -390,6 +451,7 @@ export async function collectNegativeProbes({
           status: "exposed",
           dnsDirectReachable: dnsReachable,
           stunDirectReachable: stunReachable,
+          stunMappedIp: stunMappedIp ?? null,
           dnsError: dnsRes?.error ?? null,
           stunError: stunRes?.error ?? null,
           detail: `检测到直连 ${hit} 可绕过代理出站，可能引发 WebRTC/DNS 泄露。建议开启代理客户端的 TUN 全局接管并启动环境防护。`,

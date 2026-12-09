@@ -21,10 +21,10 @@ const { COUNTRY_LANGUAGES, COUNTRY_TIMEZONES, FALLBACK_COUNTRY_NAMES, WINDOWS_ZO
 
 const optionalFile = async (file) => { try { return await readFile(file, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
 const saveFile = async (file, raw) => { if (raw === null) await rm(file, { force: true }); else { await mkdir(path.dirname(file), { recursive: true }); await writeFile(file, raw, { mode: 0o600 }); } };
-const gatewayUrl = process.env.CHECKCC_GATEWAY_URL || 'http://127.0.0.1:3010';
-async function gateway(endpoint, data, origin = 'http://localhost:3000', signal) {
-  const response = await fetch(gatewayUrl + endpoint, {
-    method: data ? 'POST' : 'GET', headers: { Origin: origin, 'X-CheckCC-Client': 'gateway-ui', ...(data ? { 'Content-Type': 'application/json' } : {}) },
+async function gateway(endpoint, data, origin = 'http://localhost:3000', signal, authToken = null) {
+  const baseUrl = process.env.CHECKCC_GATEWAY_URL || 'http://127.0.0.1:3010';
+  const response = await fetch(baseUrl + endpoint, {
+    method: data ? 'POST' : 'GET', headers: { Origin: origin, 'X-CheckCC-Client': 'gateway-ui', ...(authToken ? { 'X-CheckCC-Token': authToken } : {}), ...(data ? { 'Content-Type': 'application/json' } : {}) },
     body: data ? JSON.stringify(data) : undefined, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
   });
   const result = await response.json();
@@ -52,7 +52,14 @@ export function targetFromExit(exit) {
   };
 }
 
-export function createProtectionService({ stateDir, runtime, browserCloak, currentZone, setZone, restoreTimezone, canTest, detectExit, localGuard, tun, claudeLocaleSettings, sessionMonitor, platform = process.platform, gatewayRequest = gateway }) {
+export function createProtectionService({ stateDir, runtime, browserCloak, currentZone, setZone, restoreTimezone, canTest, detectExit, localGuard, tun, claudeLocaleSettings, sessionMonitor, platform = process.platform, authToken = null, defaultOrigin = null, gatewayRequest } = {}) {
+  const resolveOrigin = (explicitOrigin) => {
+    if (explicitOrigin) return explicitOrigin;
+    if (typeof defaultOrigin === 'function') return defaultOrigin() || 'http://localhost:3000';
+    if (typeof defaultOrigin === 'string' && defaultOrigin) return defaultOrigin;
+    return 'http://localhost:3000';
+  };
+  const sendGateway = gatewayRequest ?? ((endpoint, data, origin, signal) => gateway(endpoint, data, resolveOrigin(origin), signal, authToken));
   const exitContextFromTarget = (target) => target?.ip ? {
     ip: target.ip,
     countryCode: target.countryCode ?? null,
@@ -63,7 +70,6 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   const profileFile = path.join(stateDir, 'region-profile.json');
   const timezoneBackup = path.join(stateDir, 'timezone-backup.json');
   const policyFile = path.join(stateDir, 'environment-policy.json');
-  const gateway = gatewayRequest;
   let browserIssues = [];
   let guardError = null;
   let guardPending = true;
@@ -157,12 +163,12 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     },
     snapshot: async () => {
       await runtime.load();
-      const status = await gateway('/__checkcc/status');
+      const status = await sendGateway('/__checkcc/status');
       return { timezone: timezoneSupported(platform) ? await currentZone() : null, timezoneBackup: await optionalFile(timezoneBackup), profile: await optionalFile(profileFile), policyFile: await optionalFile(policyFile), gatewayEnabled: status.cloak.enabled, policy: structuredClone(runtime.policy), runtimeEnabled: runtime.enabled };
     },
     apply: async (target, origin) => {
       const issues = [];
-      await gateway('/__checkcc/cloak', { enabled: true, target }, origin);
+      await sendGateway('/__checkcc/cloak', { enabled: true, target }, origin);
       if (timezoneSupported(platform)) {
         const zone = platform === 'win32' ? target.windowsTimezone : target.timezone;
         if (!zone) issues.push('当前地区暂无系统时区映射，需手动处理。');
@@ -190,7 +196,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       // Attempt every restoration even when another target is unavailable.
       const attempt = async (name, operation) => { try { await operation(); } catch (error) { issues.push(name + '：' + error.message); } };
       await attempt('停止浏览器同步', () => browserCloak.close());
-      await attempt('网关停止', () => gateway('/__checkcc/cloak', { enabled: false }, origin));
+      await attempt('网关停止', () => sendGateway('/__checkcc/cloak', { enabled: false }, origin));
       await attempt('浏览器恢复', async () => {
         const shouldCloseBrowser = shutdown || Boolean(localGuard?.isEnabled());
         const report = await (shouldCloseBrowser ? runtime.close() : runtime.restore());
@@ -212,7 +218,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       });
       await attempt('网关配置恢复', async () => {
         await saveFile(profileFile, baseline.profile);
-        await gateway('/__checkcc/cloak', { enabled: baseline.gatewayEnabled }, origin);
+        await sendGateway('/__checkcc/cloak', { enabled: baseline.gatewayEnabled }, origin);
       });
       if (claudeLocaleSettings) {
         await attempt('Claude Code 语言恢复', () => claudeLocaleSettings.restore());
@@ -232,32 +238,48 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     },
     test: async ({ signal } = {}) => {
       signal?.throwIfAborted();
-      let job = await gateway('/__checkcc/simulation', {}, undefined, signal);
+      let job = await sendGateway('/__checkcc/simulation', {}, undefined, signal);
       const deadline = Date.now() + 120000;
       while (job.running && Date.now() < deadline) {
         await pause(500, undefined, { signal });
         signal?.throwIfAborted();
-        job = await gateway('/__checkcc/simulation', undefined, undefined, signal);
+        job = await sendGateway('/__checkcc/simulation', undefined, undefined, signal);
       }
       if (job.running) throw new Error('本轮模拟测试超时。');
       return job;
     },
   });
   session.armGuard = () => session.serialize(engageGuard);
+  const engageGuardSafely = async (scene) => {
+    try {
+      await engageGuard();
+      return { ok: true, error: null };
+    } catch (error) {
+      const reason = error?.message || String(error || '未知错误');
+      const issue = `${scene}时防误连合闸失败：${reason}`;
+      session.event(issue);
+      session.updateIssues([...(session.state.issues ?? []), issue]);
+      return { ok: false, error: reason };
+    }
+  };
   const handleTunMissing = async () => {
     if (!session.state.enabled) return;
-    const engaged = engageGuard().catch(() => {});
+    const engagedPromise = engageGuardSafely('虚拟网卡掉线');
     const blocked = localGuard?.blockProxy?.();
     if (!session.desiredEnabled) {
-      await Promise.all([engaged, blocked]);
+      await Promise.all([engagedPromise, blocked]);
       return;
     }
-    session.event('虚拟网卡路由不可用，已停止放行，等待路由恢复');
-    void sessionMonitor?.notifyTunDropped?.('虚拟网卡路由不可用，已停止放行，等待路由恢复。')?.catch?.(() => {});
+    const [engaged] = await Promise.all([engagedPromise, blocked]);
+    const notice = engaged.ok
+      ? '虚拟网卡路由不可用，已停止放行，等待路由恢复'
+      : `虚拟网卡路由不可用，但防误连合闸失败（${engaged.error}），请立即检查权限或安全软件 hosts 保护`;
+    session.event(notice);
+    void sessionMonitor?.notifyTunDropped?.(`${notice}。`)?.catch?.(() => {});
     const suspended = session.stop({ preserveIntent: true });
     // 之后的手动关闭、重启或退出会让本次自动恢复失效。
     tunnelRecoveryVersion = session.intentVersion;
-    await Promise.all([engaged, blocked, suspended]);
+    await suspended;
   };
   let stopped = false;
   let tunnelRecheckPending = false;
@@ -267,7 +289,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     if (stopped) return;
     if (state === 'missing') {
       if (session.state.enabled) {
-        void engageGuard().catch(() => {});
+        void engageGuardSafely('虚拟网卡实时监听');
         void localGuard?.blockProxy?.();
       }
       void session.checkTun(recoveryRunner).catch(() => {});
@@ -330,10 +352,13 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     if (tun && session.desiredEnabled) {
       tunnelRecoveryVersion = session.intentVersion;
     }
-    const engaged = engageGuard().catch(() => {});
-    const blocked = localGuard?.blockProxy?.();
-    session.event('系统即将休眠，已提前合上防误连保护，唤醒后将在虚拟网卡就绪时自动恢复');
-    await Promise.all([engaged, blocked]);
+    const [engaged] = await Promise.all([
+      engageGuardSafely('系统休眠'),
+      localGuard?.blockProxy?.(),
+    ]);
+    if (engaged.ok) {
+      session.event('系统即将休眠，已提前合上防误连保护，唤醒后将在虚拟网卡就绪时自动恢复');
+    }
     return session.report();
   };
   session.resumeFromWake = async (origin) => {
@@ -343,11 +368,13 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     }
     // 唤醒先锁门禁：无论休眠前是否成功合闸，唤醒瞬间先强制锁定本地防误连与代理阻断，
     // 待 TUN 路由与出口锚定复检通过后再放行，避免唤醒瞬间长连接直连漏流。
-    session.event('系统唤醒：已先锁定防误连门禁，正在复检虚拟网卡与出口锚定');
-    await Promise.all([
-      engageGuard().catch(() => {}),
+    const [engaged] = await Promise.all([
+      engageGuardSafely('系统唤醒'),
       localGuard?.blockProxy?.(),
     ]);
+    if (engaged.ok) {
+      session.event('系统唤醒：已先锁定防误连门禁，正在复检虚拟网卡与出口锚定');
+    }
     if (tun) {
       await tun.refresh();
       const { state } = tun.status();
@@ -372,7 +399,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     session.event(`出口硬熔断：${reason}`);
     await recordExitCircuitBreak(stateDir, evaluation || { violation: 'drift', reason }).catch(() => {});
     const tasks = [
-      engageGuard().catch(() => {}),
+      engageGuardSafely('出口硬熔断'),
       localGuard?.blockProxy?.(),
       sessionMonitor?.recordCircuitBreak?.(evaluation || { violation: 'drift', reason })?.catch?.(() => {}),
     ];

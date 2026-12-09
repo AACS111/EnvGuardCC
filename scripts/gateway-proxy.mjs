@@ -3,7 +3,7 @@ import https from "node:https";
 import tls from "node:tls";
 import { isIP } from "node:net";
 import { execFileSync } from "node:child_process";
-import { proxyAddress, readProxySettings } from './proxy-settings.mjs';
+import { maskProxySettings, proxyAddress, readProxySettings } from './proxy-settings.mjs';
 import { connectSocksProxy } from './socks-proxy.mjs';
 import { readGatekeeperBackupSync } from './local-gatekeeper.mjs';
 
@@ -87,7 +87,6 @@ export function resolveProxy(env = process.env, providedSystemProxy) {
   const url = new URL(raw.includes('://') ? raw : `http://${raw}`);
   if (!['http:', 'https:', 'socks5:'].includes(url.protocol) || !url.hostname) throw new Error('网关支持 HTTP、HTTPS 或 SOCKS5 代理地址。');
   if (!['', '/'].includes(url.pathname) || url.search || url.hash) throw new Error('代理地址不能包含路径、查询或片段。');
-  if (url.protocol === 'socks5:' && (url.username || url.password)) throw new Error('SOCKS5 代理需要允许无认证连接。');
   return { url, source: explicit ? 'environment' : 'system' };
 }
 
@@ -127,8 +126,8 @@ export function proxyStatus({ env = process.env, stateDir, tunReady = false } = 
     const resolvedStateDir = stateDir ?? env.CHECKCC_STATE_DIR;
     settings = readProxySettings(resolvedStateDir);
     const selected = selectedProxy({ env, stateDir: resolvedStateDir, tunReady });
-    return { settings, state: selected ? 'configured' : 'system-route', source: selected?.source || (tunReady ? 'tun' : 'system'), address: selected ? proxyAddress(selected.url) : null, detail: selected?.source === 'custom' && !env.CHECKCC_PROXY ? '使用用户指定的本机代理。' : selected ? '跟随当前系统代理设置。' : tunReady ? '优先使用虚拟网卡（TUN）路由。' : '使用系统路由。' };
-  } catch (error) { return { settings, state: 'unavailable', source: 'system', address: null, detail: error.message }; }
+    return { settings: maskProxySettings(settings), state: selected ? 'configured' : 'system-route', source: selected?.source || (tunReady ? 'tun' : 'system'), address: selected ? proxyAddress(selected.url) : null, detail: selected?.source === 'custom' && !env.CHECKCC_PROXY ? '使用用户指定的自定义代理。' : selected ? '跟随当前系统代理设置。' : tunReady ? '优先使用虚拟网卡（TUN）路由。' : '使用系统路由。' };
+  } catch (error) { return { settings: maskProxySettings(settings), state: 'unavailable', source: 'system', address: null, detail: error.message }; }
 }
 
 function loopback(hostname) {
@@ -178,7 +177,8 @@ export function proxyRequest(url, options, onResponse, proxyOverride) {
     }
     const authority = `${url.hostname}:${port}`;
     const headers = { Host: authority };
-    if (proxy.url.username || proxy.url.password) headers["Proxy-Authorization"] = `Basic ${Buffer.from(`${decodeURIComponent(proxy.url.username)}:${decodeURIComponent(proxy.url.password)}`).toString("base64")}`;
+    const decodeCred = (v) => { try { return decodeURIComponent(v || ''); } catch { return v || ''; } };
+    if (proxy.url.username || proxy.url.password) headers["Proxy-Authorization"] = `Basic ${Buffer.from(`${decodeCred(proxy.url.username)}:${decodeCred(proxy.url.password)}`).toString("base64")}`;
     let socket;
     let settled = false;
     const finish = (error, connected) => {
@@ -187,7 +187,14 @@ export function proxyRequest(url, options, onResponse, proxyOverride) {
       lifecycle.signal.removeEventListener("abort", abort);
       callback(error, connected);
     };
-    const connect = (proxy.url.protocol === "https:" ? https : http).request(proxy.url, { method: "CONNECT", path: authority, headers, agent: false });
+    const connect = (proxy.url.protocol === "https:" ? https : http).request({
+      hostname: proxy.url.hostname.replace(/^\[|\]$/g, ""),
+      port: Number(proxy.url.port || (proxy.url.protocol === "https:" ? 443 : 80)),
+      method: "CONNECT",
+      path: authority,
+      headers,
+      agent: false,
+    });
     const abort = () => {
       const error = new Error("Proxy connection aborted");
       error.code = "ABORT_ERR";

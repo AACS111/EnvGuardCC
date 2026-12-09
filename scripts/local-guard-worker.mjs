@@ -11,12 +11,41 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { windowsSystemExecutable } from './windows-timezone.mjs';
-import { buildWindowsFirewallRules, formatPowerShellExecError, stripHostsBlock, hasHostsBlock } from './local-guard.mjs';
+import { applyHostsBlock, buildWindowsFirewallRules, formatPowerShellExecError, GUARD_END_MARKER, GUARD_START_MARKER, stripHostsBlock, hasHostsBlock } from './local-guard.mjs';
 import { readWindowsFirewallDrops } from './session-monitor.mjs';
 
 const execFileAsync = promisify(execFile);
 const MAX_BODY_BYTES = 512 * 1024;
 const PARENT_POLL_MS = 2000;
+const DEFAULT_WINDOWS_HOSTS_PATH = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts');
+const SAFE_INFO_FILE_PATTERN = /^guard-worker-[a-f0-9-]+\.info\.json$/i;
+const SAFE_DOMAIN_PATTERN = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i;
+
+function extractValidatedGuardDomains(hostsContent) {
+  if (typeof hostsContent !== 'string') return null;
+  const startIdx = hostsContent.indexOf(GUARD_START_MARKER);
+  const endIdx = hostsContent.indexOf(GUARD_END_MARKER);
+  if (startIdx < 0 || endIdx <= startIdx) return null;
+  const body = hostsContent.slice(startIdx + GUARD_START_MARKER.length, endIdx);
+  const domains = new Set();
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = /^(?:0\.0\.0\.0|::)\s+(\S+)$/.exec(line);
+    if (!match || !SAFE_DOMAIN_PATTERN.test(match[1])) {
+      throw new Error('hosts 受管区块包含非法条目，已拒绝写入。');
+    }
+    domains.add(match[1].toLowerCase());
+  }
+  return [...domains];
+}
+
+export function isAllowedWorkerInfoFile(configPath, infoFile) {
+  if (typeof configPath !== 'string' || typeof infoFile !== 'string' || !infoFile) return false;
+  const resolvedConfigDir = path.resolve(path.dirname(configPath));
+  const resolvedInfo = path.resolve(infoFile);
+  return path.dirname(resolvedInfo) === resolvedConfigDir && SAFE_INFO_FILE_PATTERN.test(path.basename(resolvedInfo));
+}
 
 function sanitizePrograms(list) {
   return Array.isArray(list)
@@ -110,7 +139,36 @@ export function createGuardWorkerServer({
     }
     const safePrograms = sanitizePrograms(programs);
     const safeQuicPrograms = sanitizePrograms(quicPrograms);
-    await writeText(hostsPath, hostsContent);
+
+    let nextHostsContent;
+    let existingHosts = '';
+    let hostsError = null;
+    try {
+      existingHosts = await readText(hostsPath);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') hostsError = error;
+    }
+
+    if (!hostsError) {
+      if (action === 'engage') {
+        const domains = extractValidatedGuardDomains(hostsContent);
+        if (!domains || domains.length === 0) {
+          throw new Error('hosts 内容缺少合法的 EnvGuardCC 受管区块。');
+        }
+        nextHostsContent = applyHostsBlock(existingHosts, domains);
+      } else {
+        nextHostsContent = stripHostsBlock(existingHosts);
+      }
+      if (nextHostsContent !== existingHosts) {
+        try {
+          await writeText(hostsPath, nextHostsContent);
+        } catch (error) {
+          hostsError = error;
+        }
+      }
+    }
+
+    // 即使 hosts 被安全软件（如火绒）锁定，也必须继续下发 Windows 防火墙规则，不能连带跳过网络层阻断。
     await runFirewall({
       action,
       programs: action === 'engage' ? safePrograms : [],
@@ -118,6 +176,10 @@ export function createGuardWorkerServer({
       blockStunDnsUdp: blockStunDnsUdp !== false,
       blockIpv6: blockIpv6 !== false,
     });
+
+    if (hostsError) {
+      throw new Error(`Windows 防火墙规则已生效，但写入 hosts 失败（可能被安全软件锁定）：${hostsError?.message || hostsError}`);
+    }
   }
 
   async function releaseAllSafe() {
@@ -258,15 +320,20 @@ async function runCli() {
   const raw = await readFile(configPath, 'utf8');
   await rm(configPath, { force: true }).catch(() => {});
   const config = JSON.parse(raw);
-  const { token, hostsPath, parentPid, infoFile } = config;
+  const { token, parentPid, infoFile } = config;
+  // 提权工作进程固定操作 Windows 系统 hosts，绝不信任非提权配置文件传入的任意路径。
   const worker = createGuardWorkerServer({
     token,
-    hostsPath,
+    hostsPath: DEFAULT_WINDOWS_HOSTS_PATH,
     parentPid,
     onShutdown: () => process.exit(0),
   });
   const { port } = await worker.listen(0);
   if (infoFile) {
+    if (!isAllowedWorkerInfoFile(configPath, infoFile)) {
+      await worker.close();
+      throw new Error('非法的 infoFile 路径，已拒绝写入。');
+    }
     await writeFile(infoFile, JSON.stringify({ port, pid: process.pid }), { mode: 0o600 });
   }
   const shutdownNow = () => {

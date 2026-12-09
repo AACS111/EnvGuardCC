@@ -30,8 +30,9 @@
     catch (error) { pluginDenied = /not allowed|not permitted|denied/i.test(String(error)); }
     if (!pluginDenied) throw new Error('Unrelated autostart plugin command was not denied by ACL');
     const ports = globalThis.__CHECKCC_PORTS__;
-    const helper = await (await fetch(`http://127.0.0.1:${ports.helper}/protection`, { headers: { 'X-CheckCC-Client': 'repair-ui' } })).json();
-    const gateway = await (await fetch(`http://127.0.0.1:${ports.gateway}/__checkcc/status`, { headers: { 'X-CheckCC-Client': 'gateway-ui' } })).json();
+    const tokenHeaders = globalThis.__CHECKCC_TOKEN__ ? { 'X-CheckCC-Token': globalThis.__CHECKCC_TOKEN__ } : {};
+    const helper = await (await fetch(`http://127.0.0.1:${ports.helper}/protection`, { headers: { 'X-CheckCC-Client': 'repair-ui', ...tokenHeaders } })).json();
+    const gateway = await (await fetch(`http://127.0.0.1:${ports.gateway}/__checkcc/status`, { headers: { 'X-CheckCC-Client': 'gateway-ui', ...tokenHeaders } })).json();
     if (typeof helper.enabled !== 'boolean' || gateway.version !== 1 || typeof settings.autoStartProtection !== 'boolean') throw new Error('Desktop services or native bridge unavailable');
     if (typeof require !== 'undefined' || globalThis.process?.versions?.electron) throw new Error('Renderer has Node integration');
     if (document.getElementById('tab-network')) throw new Error('Unexpected standalone network tab');

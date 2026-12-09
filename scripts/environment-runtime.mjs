@@ -4,6 +4,7 @@ import path from "node:path";
 import net from "node:net";
 import { selectedProxy } from "./gateway-proxy.mjs";
 import { proxyAddress } from './proxy-settings.mjs';
+import { createDesktopGateway } from "./desktop-gateway.mjs";
 import { readGuardSitesSync, resolveGuardSuffixes } from "./guard-sites.mjs";
 import { stopManagedProcess } from "./managed-process.mjs";
 import { runtimePolicyScript, verifyRuntimePolicy, migrateRuntimePolicy } from "../src/detection/runtime-policy.mjs";
@@ -266,13 +267,15 @@ export class EnvironmentRuntime {
   }
   async launch(kind, origin, options = {}) {
     const networkProxy = this.proxyFor(options.networkProxy);
+    const needsProxyRelay = Boolean(networkProxy && (networkProxy.url.username || networkProxy.url.password));
     const expectedNetworkKey = networkProxy?.url.href || null;
     const startPage = options.startPage || (this.headless ? "about:blank" : "https://www.google.com/");
     const profile = options.profileDir || path.join(this.stateDir, `protected-${kind}`);
     const allowDesktopDebug = options.allowDesktopDebug ?? this.allowDesktopDebug;
     await mkdir(profile, { recursive: true });
-    // 受管浏览器已开着且代理一致时直接复用，避免重启 EnvGuardCC 后再点自检撞配置目录锁。
-    if (kind === "web" && !this.headless && !options.incognito && options.reuseExisting !== false) {
+    // 受管浏览器已开着且代理一致时直接复用，避免重启 EnvGuardCC 后再点自检撞配置目录锁；
+    // 带认证代理依赖当前进程内的临时中继端口，不能跨重启复用旧浏览器实例。
+    if (kind === "web" && !this.headless && !options.incognito && options.reuseExisting !== false && !needsProxyRelay) {
       const reusable = await readReusableDebugEndpoint(profile, expectedNetworkKey);
       if (reusable) {
         try {
@@ -325,9 +328,21 @@ export class EnvironmentRuntime {
       await rm(path.join(profile, "Default", name), { force: true }).catch(() => {});
     }
     // Use the same real upstream as the gateway, without sending proxy credentials to argv.
-    const networkArgs = networkProxy ? browserNetworkArgs(networkProxy, { protectedWeb: kind === 'web' }) : ['--no-proxy-server'];
+    let proxyRelay = null;
+    let browserProxy = networkProxy;
+    if (needsProxyRelay) {
+      proxyRelay = createDesktopGateway({ proxy: networkProxy });
+      await new Promise((resolve, reject) => {
+        proxyRelay.server.once("error", reject);
+        proxyRelay.server.listen(0, "127.0.0.1", resolve);
+      });
+      browserProxy = { url: new URL(`http://127.0.0.1:${proxyRelay.server.address().port}`), source: networkProxy.source };
+    }
+    let child = null;
+    try {
+    const networkArgs = browserProxy ? browserNetworkArgs(browserProxy, { protectedWeb: kind === 'web' }) : ['--no-proxy-server'];
     const childEnv = sanitizeChildEnv(process.env);
-    let client = null, child, spawnError;
+    let client = null, spawnError;
     // 受管浏览器由偏好决定；provider 可返回路径或 { id, path }。
     const chosen = kind === "web" ? await this.managedBrowser() : null;
     // 受管实例默认是干净配置：只补一份书签，登录态/扩展/Cookie 一律不复制。
@@ -347,8 +362,8 @@ export class EnvironmentRuntime {
       child.on("error", (error) => { spawnError = error; });
       child.unref();
       if (child.pid) { try { await writeFile(pidFile, String(child.pid), { mode: 0o600 }); } catch { /* 记不下来也不阻断接入 */ } }
-      const instance = { kind, child, client: null, safeMode: true, origin, networkKey: networkProxy?.url.href || null, sessions: new Map(), tasks: new Set(), errors: [] };
-      child.once("exit", () => { if (this.clients.get(kind) === instance) this.clients.delete(kind); void rm(pidFile, { force: true }).catch(() => {}); });
+      const instance = { kind, child, client: null, safeMode: true, origin, networkKey: networkProxy?.url.href || null, proxyRelay, sessions: new Map(), tasks: new Set(), errors: [] };
+      child.once("exit", () => { if (this.clients.get(kind) === instance) this.clients.delete(kind); void proxyRelay?.close(); void rm(pidFile, { force: true }).catch(() => {}); });
       this.clients.set(kind, instance);
       return instance;
     }
@@ -408,20 +423,21 @@ export class EnvironmentRuntime {
         client = new DebugConnection((text) => socket.send(text), () => socket.close());
         socket.addEventListener("message", (event) => client.receive(event.data));
         socket.addEventListener("close", () => { if (this.clients.get(kind)?.client === client) this.clients.delete(kind); });
-        if (kind === "web" && !options.incognito) {
+        if (kind === "web" && !options.incognito && !proxyRelay) {
           await writeFile(debugMetaFile, JSON.stringify({ port, networkKey: expectedNetworkKey }), { mode: 0o600 }).catch(() => {});
         }
       } catch (handshakeError) {
         // CDP 握手失败时清理已拉起的子进程，避免遗留孤儿浏览器/桌面进程。
         await stopManagedProcess(child).catch(() => {});
+        await proxyRelay?.close().catch(() => {});
         throw handshakeError;
       }
     }
-    child.on("error", () => { client?.disconnect(); });
+    child.on("error", () => { client?.disconnect(); void proxyRelay?.close(); });
     // 记下 pid：下次接入前要先把旧实例清掉（否则会被委托接管并刷出垃圾标签页）。
     if (child.pid) { try { await writeFile(pidFile, String(child.pid), { mode: 0o600 }); } catch { /* 记不下来也不阻断接入 */ } }
-    const instance = { kind, child, client, origin, networkKey: networkProxy?.url.href || null, sessions: new Map(), tasks: new Set(), errors: [] };
-    child.once("exit", () => { if (this.clients.get(kind) === instance) this.clients.delete(kind); client.disconnect(); void rm(pidFile, { force: true }).catch(() => {}); void rm(debugMetaFile, { force: true }).catch(() => {}); });
+    const instance = { kind, child, client, origin, networkKey: networkProxy?.url.href || null, proxyRelay, sessions: new Map(), tasks: new Set(), errors: [] };
+    child.once("exit", () => { if (this.clients.get(kind) === instance) this.clients.delete(kind); client.disconnect(); void proxyRelay?.close(); void rm(pidFile, { force: true }).catch(() => {}); void rm(debugMetaFile, { force: true }).catch(() => {}); });
     client.listeners.add((event) => {
       if (event.method === "Target.detachedFromTarget") instance.sessions.delete(event.params.sessionId);
       if (event.method !== "Target.attachedToTarget") return;
@@ -471,6 +487,11 @@ export class EnvironmentRuntime {
       if (this.headless) await createPage(origin);
     }
     return instance;
+    } catch (launchError) {
+      if (child) await stopManagedProcess(child).catch(() => {});
+      await proxyRelay?.close().catch(() => {});
+      throw launchError;
+    }
   }
   async configure(instance, sessionId, { evaluate = true } = {}) {
     const { client } = instance;
@@ -510,15 +531,17 @@ export class EnvironmentRuntime {
         if (!["web", "desktop"].includes(kind)) throw new Error("不支持的执行环境");
         let existing = this.clients.get(kind);
         // 上一次启动失败/浏览器已退出时，clients 里可能留下死实例；不清理会让后续每次重试都报“环境连接已关闭”。
-        if (existing && ((existing.client && existing.client.closed) || existing.child.exitCode !== null)) {
+        if (existing && ((existing.client && existing.client.closed) || (existing.child && existing.child.exitCode !== null))) {
           try { existing.client?.disconnect(); } catch { /* 已断开 */ }
           await stopManagedProcess(existing.child).catch(() => {});
+          await existing.proxyRelay?.close().catch(() => {});
           this.clients.delete(kind);
           existing = undefined;
         }
         const proxy = this.proxyFor();
         if (existing && existing.networkKey !== (proxy?.url.href || null)) {
           await stopManagedProcess(existing.child);
+          await existing.proxyRelay?.close().catch(() => {});
           existing.client?.disconnect();
           this.clients.delete(kind);
           existing = undefined;
@@ -993,6 +1016,7 @@ export class EnvironmentRuntime {
           try {
             await instance.client?.send("Browser.close").catch(() => {});
             await stopManagedProcess(instance.child).catch(() => {});
+            await instance.proxyRelay?.close().catch(() => {});
             instance.client?.disconnect();
             if (this.clients.get("web") === instance) this.clients.delete("web");
             await rm(path.join(this.stateDir, "managed-web.pid"), { force: true }).catch(() => {});
@@ -1028,10 +1052,11 @@ export class EnvironmentRuntime {
   }
   async close() {
     const restored = await this.restore({ persist: false });
-    for (const [kind, { client, child }] of [...this.clients]) {
+    for (const [kind, { client, child, proxyRelay }] of [...this.clients]) {
       try {
         await client?.send("Browser.close").catch(() => {});
         await stopManagedProcess(child);
+        await proxyRelay?.close().catch(() => {});
         client?.disconnect(); this.clients.delete(kind);
         await rm(path.join(this.stateDir, `managed-${kind}.pid`), { force: true }).catch(() => {});
         const result = restored.results.find(item => item.target === kind);

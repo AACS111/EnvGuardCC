@@ -1,4 +1,4 @@
-import { gatewayUrl } from "./local-helper";
+import { gatewayHeaders, gatewayUrl } from "./local-helper";
 
 export type SimulationJob = {
   version: 1;
@@ -20,7 +20,7 @@ export type SimulationJob = {
 
 export async function requestSimulation(start = false): Promise<SimulationJob> {
   const response = await fetch(`${gatewayUrl}/__checkcc/simulation`, {
-    method: start ? "POST" : "GET", headers: { "X-CheckCC-Client": "gateway-ui" },
+    method: start ? "POST" : "GET", headers: gatewayHeaders(),
     cache: "no-store", signal: AbortSignal.timeout(8000),
   });
   const value = await response.json();

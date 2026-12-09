@@ -1,6 +1,6 @@
 // EnvGuardCC 前端 Google OAuth 客户端与字段说明元数据。
 // 与本机助手 (127.0.0.1:3001) 的 /google-oauth 接口通信，读取配置、发起同意授权、查看返回字段与退出登录。
-import { helperUrl } from "./local-helper";
+import { getRuntimeToken, helperUrl } from "./local-helper";
 
 export type GoogleOAuthConfig = {
   configured: boolean;
@@ -154,6 +154,8 @@ export const GOOGLE_NOT_REQUESTED_ITEMS: Array<{ zh: string; en: string }> = [
 ];
 
 async function helperToken(): Promise<string> {
+  const injected = getRuntimeToken();
+  if (injected) return injected;
   const response = await fetch(`${helperUrl}/session?tokenOnly=1`, {
     headers: { "X-CheckCC-Client": "repair-ui" },
     signal: AbortSignal.timeout(5000),

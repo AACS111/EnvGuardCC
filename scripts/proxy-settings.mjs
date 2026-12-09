@@ -11,16 +11,51 @@ export function proxyAddress(url) {
   return `${url.protocol}//${url.host}`;
 }
 
+function safeDecodeCredential(value) {
+  if (!value) return '';
+  try { return decodeURIComponent(value); } catch { return value; }
+}
+
+export function maskProxyAddress(raw) {
+  try {
+    const url = typeof raw === 'string' ? new URL(raw) : raw;
+    const base = proxyAddress(url);
+    if (!url.username && !url.password) return base;
+    const user = url.username ? `${safeDecodeCredential(url.username)}:` : '';
+    return `${url.protocol}//${user}***@${url.host}`;
+  } catch {
+    return '';
+  }
+}
+
+export function maskProxySettings(settings) {
+  if (!settings || settings.mode !== 'custom') return { mode: 'auto' };
+  let hasAuth = false;
+  try {
+    const url = new URL(settings.address);
+    hasAuth = Boolean(url.username || url.password);
+  } catch { /* ignore */ }
+  return { mode: 'custom', address: maskProxyAddress(settings.address), hasAuth };
+}
+
 function normalize(settings) {
   if (settings?.mode === 'auto') return { mode: 'auto' };
-  if (settings?.mode !== 'custom' || typeof settings.address !== 'string' || settings.address.length > 256) throw new Error('请选择自动跟随或输入本机代理地址。');
-  let url;
-  try { url = new URL(settings.address.trim()); } catch { throw new Error('请输入完整的本机代理地址，例如 http://127.0.0.1:7890。'); }
-  const port = url.port || ({ 'http:': '80', 'https:': '443' })[url.protocol];
-  if (!['http:', 'https:', 'socks5:'].includes(url.protocol) || !['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname) || !Number(port) || url.username || url.password || !['', '/'].includes(url.pathname) || url.search || url.hash) {
-    throw new Error('仅支持无认证的本机回环 HTTP、HTTPS 或 SOCKS5 代理地址。');
+  if (settings?.mode !== 'custom' || typeof settings.address !== 'string' || settings.address.length > 512) {
+    throw new Error('请选择自动跟随或输入有效的代理地址。');
   }
-  return { mode: 'custom', address: proxyAddress(url) };
+  const raw = settings.address.trim();
+  if (/[\r\n\t\0]/.test(raw)) throw new Error('代理地址不能包含换行或控制字符。');
+  let url;
+  try { url = new URL(raw); } catch { throw new Error('请输入完整的代理地址，例如 http://127.0.0.1:7890 或 socks5://user:pass@host:1080。'); }
+  const port = Number(url.port || ({ 'http:': '80', 'https:': '443', 'socks5:': '1080' })[url.protocol]);
+  if (!['http:', 'https:', 'socks5:'].includes(url.protocol) || !url.hostname || !Number.isInteger(port) || port < 1 || port > 65535 || !['', '/'].includes(url.pathname) || url.search || url.hash) {
+    throw new Error('仅支持 HTTP、HTTPS 或 SOCKS5 代理地址（格式：protocol://[user:pass@]host:port）。');
+  }
+  if (safeDecodeCredential(url.password) === '***') {
+    throw new Error('请填写完整的代理密码，不能直接提交脱敏占位符 ***。');
+  }
+  const auth = url.username || url.password ? `${url.username}${url.password ? `:${url.password}` : ''}@` : '';
+  return { mode: 'custom', address: `${url.protocol}//${auth}${url.host}` };
 }
 
 export function readProxySettings(stateDir = process.env.CHECKCC_STATE_DIR || defaultProxyStateDir) {

@@ -206,8 +206,10 @@ export function buildWindowsFirewallScript({
     `$hostsPath = ${psSingleQuote(hostsPath)}`,
     `$hostsB64 = ${psSingleQuote(Buffer.from(hostsContent, 'utf8').toString('base64'))}`,
     '$bytes = [Convert]::FromBase64String($hostsB64)',
-    '[System.IO.File]::WriteAllBytes($hostsPath, $bytes)',
+    '$egccHostsErr = $null',
+    'try { [System.IO.File]::WriteAllBytes($hostsPath, $bytes) } catch { $egccHostsErr = $_.Exception.Message }',
     ...buildWindowsFirewallRules({ action, programs, quicPrograms, blockStunDnsUdp, blockIpv6 }),
+    'if ($egccHostsErr) { throw "Windows 防火墙规则已生效，但写入 hosts 失败（可能被安全软件锁定）：$egccHostsErr" }',
   ];
   return lines.join('\r\n') + '\r\n';
 }

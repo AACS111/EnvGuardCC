@@ -3,9 +3,10 @@ import { environmentProfile } from "../src/detection/environment-profile.mjs";
 
 export class BrowserCloakController {
   fingerprint = null; report = null; origin = null; pending = null; timer = null;
-  constructor(runtime, { gatewayUrl = "http://127.0.0.1:3010", intervalMs = 10000, acquire = () => true, release = () => {} } = {}) { this.runtime = runtime; this.gatewayUrl = gatewayUrl; this.intervalMs = intervalMs; this.acquire = acquire; this.release = release; }
+  constructor(runtime, { gatewayUrl = "http://127.0.0.1:3010", intervalMs = 10000, acquire = () => true, release = () => {}, getAuthToken = () => null } = {}) { this.runtime = runtime; this.gatewayUrl = gatewayUrl; this.intervalMs = intervalMs; this.acquire = acquire; this.release = release; this.getAuthToken = getAuthToken; }
   async gatewayState(origin) {
-    const response = await fetch(this.gatewayUrl + "/__checkcc/status", { headers: { Origin: origin, "X-CheckCC-Client": "gateway-ui" }, signal: AbortSignal.timeout(2500) });
+    const token = this.getAuthToken?.();
+    const response = await fetch(this.gatewayUrl + "/__checkcc/status", { headers: { Origin: origin, "X-CheckCC-Client": "gateway-ui", ...(token ? { "X-CheckCC-Token": token } : {}) }, signal: AbortSignal.timeout(2500) });
     const value = await response.json();
     if (!response.ok || value.version !== 1 || typeof value.cloak?.enabled !== "boolean") throw new Error("无法读取网关模拟保护状态。");
     return value;

@@ -7,6 +7,7 @@ import { mkdtemp, rm, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DesktopLauncher } from './desktop-launcher.mjs';
+import { findDesktop } from './application-paths.mjs';
 import { createDesktopGateway } from './desktop-gateway.mjs';
 import { DesktopLocale } from './desktop-locale.mjs';
 import { HELPER_PROTOCOL } from './helper-connection.mjs';
@@ -248,4 +249,35 @@ test('本机启动接口要求会话认证和已开启保护，保护关闭时�
   const repeated = await fetch(`${helper.url}/shutdown`, { method: 'POST', headers: { ...headers, 'X-CheckCC-Token': session.token } });
   assert.equal(repeated.status, 200);
   assert.deepEqual(await repeated.json(), { restored: true });
+});
+
+test('findDesktop 在 Windows 上跳过 Squirrel 外层 stub 与 claude-code CLI，优先选择带 resources 的桌面主程序', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'checkcc-find-desktop-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stub = path.join(root, 'AnthropicClaude', 'Claude.exe');
+  const versioned = path.join(root, 'AnthropicClaude', 'app-1.2.3', 'Claude.exe');
+  const cli = path.join(root, 'Claude-Data', 'claude_pkg', 'claude-code', '2.0.0', 'claude.exe');
+  await mkdir(path.dirname(stub), { recursive: true });
+  await mkdir(path.join(path.dirname(versioned), 'resources'), { recursive: true });
+  await mkdir(path.dirname(cli), { recursive: true });
+  await writeFile(stub, '');
+  await writeFile(versioned, '');
+  await writeFile(path.join(path.dirname(versioned), 'resources', 'app.asar'), '');
+  await writeFile(cli, '');
+
+  const picked = await findDesktop({
+    platform: 'win32',
+    env: {},
+    targets: async () => ({ packages: [], programs: [stub, versioned, cli] }),
+  });
+  assert.equal(picked, versioned);
+
+  await assert.rejects(
+    findDesktop({
+      platform: 'win32',
+      env: {},
+      targets: async () => ({ packages: [], programs: [cli] }),
+    }),
+    /未找到 Claude 桌面应用包/,
+  );
 });

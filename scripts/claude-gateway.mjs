@@ -3,7 +3,7 @@ import http from "node:http";
 import { probeLiveGateway, PROBE_SIGNAL_IDS } from "./gateway-message-probe.mjs";
 import { requestTransport, selectedProxy, proxyStatus } from "./gateway-proxy.mjs";
 import { createSimulationRunner } from "./simulation-runner.mjs";
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { readFile, mkdir, writeFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -138,7 +138,7 @@ function sendJson(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
-export function createGateway({ upstreamBase = "https://api.anthropic.com", profileFile = defaultProfile, stateDir = defaultStateDir, collect = collectNetworkDiagnostics, cacheMs = 15000, updates = createUpdateChecker(), subscriptions = createSubscriptionLoader() } = {}) {
+export function createGateway({ upstreamBase = "https://api.anthropic.com", profileFile = defaultProfile, stateDir = defaultStateDir, collect = collectNetworkDiagnostics, cacheMs = 15000, updates = createUpdateChecker(), subscriptions = createSubscriptionLoader(), authToken = null, allowedOrigin = null, isTunReady = () => false } = {}) {
   const upstream = new URL(upstreamBase);
   if (!["http:", "https:"].includes(upstream.protocol) || upstream.username || upstream.password || upstream.search || upstream.hash) throw new Error("CHECKCC_UPSTREAM 必须是无凭证、无查询参数的 HTTP(S) 地址。");
   const probeTargets = new Map();
@@ -155,7 +155,18 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
     lastScrubbedAt: null,
     lastRemoved: [],
   };
-  const select = () => selectedProxy({ stateDir });
+  const select = () => selectedProxy({ stateDir, tunReady: Boolean(isTunReady?.()) });
+  const originAllowed = (origin) => {
+    if (!origin) return true;
+    if (typeof allowedOrigin === "function") return origin === allowedOrigin();
+    if (typeof allowedOrigin === "string" && allowedOrigin) return origin === allowedOrigin;
+    return localOrigin.test(origin);
+  };
+  const validToken = (value) => {
+    if (!authToken) return true;
+    if (typeof value !== "string" || value.length !== authToken.length) return false;
+    return timingSafeEqual(Buffer.from(value), Buffer.from(authToken));
+  };
   const pendingDiagnostics = new Map();
   const networkDiagnostics = async (proxy, key) => {
     if (lastDiagnostics?.key === key && Date.now() - lastDiagnostics.at < cacheMs) return lastDiagnostics.value;
@@ -172,7 +183,7 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
     try {
       const host = request.headers.host;
       const origin = request.headers.origin;
-      if (request.socket.remoteAddress !== "127.0.0.1" || !/^127\.0\.0\.1:\d+$/.test(host ?? "") || (origin && !localOrigin.test(origin))) return sendJson(response, 403, { error: "仅允许本机 EnvGuardCC 页面或客户端访问。" });
+      if (request.socket.remoteAddress !== "127.0.0.1" || !/^127\.0\.0\.1:\d+$/.test(host ?? "") || (origin && !originAllowed(origin))) return sendJson(response, 403, { error: "仅允许本机 EnvGuardCC 页面或客户端访问。" });
       const rawPath = request.url || "/";
       if (!rawPath.startsWith("/") || rawPath.startsWith("//") || rawPath.includes("\\")) return sendJson(response, 400, { error: "无效的上游路径。" });
       const pathname = rawPath.split("?")[0];
@@ -184,11 +195,12 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
         if (request.method === "OPTIONS") {
           if (!["GET", "POST"].includes(request.headers["access-control-request-method"])) return sendJson(response, 405, { error: "诊断接口仅允许 GET/POST。" });
           response.setHeader("Access-Control-Allow-Methods", "GET, POST");
-          response.setHeader("Access-Control-Allow-Headers", "X-CheckCC-Client, Content-Type");
+          response.setHeader("Access-Control-Allow-Headers", "X-CheckCC-Client, X-CheckCC-Token, Content-Type");
           response.setHeader("Access-Control-Allow-Private-Network", "true");
           response.writeHead(204); return response.end();
         }
         if (request.headers["x-checkcc-client"] !== "gateway-ui") return sendJson(response, 403, { error: "缺少诊断客户端标识。" });
+        if (pathname !== "/__checkcc/browser-probe" && !validToken(request.headers["x-checkcc-token"])) return sendJson(response, 403, { error: "网关认证令牌无效。" });
         if (!["/__checkcc/status", "/__checkcc/updates", "/__checkcc/subscriptions", "/__checkcc/diagnostics", "/__checkcc/cloak", "/__checkcc/simulation", "/__checkcc/message-probe", "/__checkcc/browser-probe"].includes(pathname)) return sendJson(response, 404, { error: "未知诊断接口。" });
         if (pathname === "/__checkcc/updates") {
           if (request.method !== "GET") return sendJson(response, 405, { error: "更新检查仅允许 GET。" });

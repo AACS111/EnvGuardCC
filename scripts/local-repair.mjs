@@ -66,7 +66,9 @@ const allowedZones = new Set([
   "W. Australia Standard Time", "New Zealand Standard Time", "Egypt Standard Time",
   "South Africa Standard Time", "W. Central Africa Standard Time", "E. Africa Standard Time", "Morocco Standard Time",
 ]);
-const secret = randomBytes(32).toString("hex");
+let secret = randomBytes(32).toString("hex");
+let allowedOriginCheck = (origin) => localOrigin.test(origin);
+let strictTokenMode = false;
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const stateDir = process.env.CHECKCC_STATE_DIR || path.join(root, "node_modules", ".check-cc-local");
 const backupFile = path.join(stateDir, "timezone-backup.json");
@@ -102,6 +104,24 @@ let closing = false;
 let closePending = null;
 let initializing = true;
 let exitSample = null;
+let exitSampleError = null;
+let directExitSample = null;
+const sampleDirectExit = async () => {
+  const upstream = new URL(process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com");
+  const checkedAtFallback = new Date().toISOString();
+  try {
+    const { exit, checkedAt } = await collectNetworkDiagnostics(upstream, { signalId: "country", proxy: null });
+    if (!exit.primary) {
+      directExitSample = { value: null, error: "未能取得本地直连出口信息。", checkedAt: checkedAt || checkedAtFallback };
+      return directExitSample;
+    }
+    directExitSample = { value: { ...exit, checkedAt }, error: null, checkedAt };
+    return directExitSample;
+  } catch (error) {
+    directExitSample = { value: null, error: error instanceof Error ? error.message : String(error), checkedAt: checkedAtFallback };
+    return directExitSample;
+  }
+};
 const sampleExit = async () => {
   const proxy = selectProxy();
   const upstream = new URL(process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com");
@@ -121,9 +141,10 @@ const sampleExit = async () => {
   const preferredGeoSource = activeTarget?.geoSource ?? previousPrimary?.source ?? null;
   const { exit, checkedAt } = await collectNetworkDiagnostics(upstream, { signalId: "country", proxy, preferredGeoSource });
   if ((selectProxy()?.url.href ?? null) !== (proxy?.url.href ?? null)) throw new Error("采样期间代理已切换，请重新检测。");
-  if (!exit.primary) throw new Error("未能通过当前网络取得出口信息，请检查连接后重试。");
+  if (!exit.primary) throw new Error(proxy ? `通过代理（${proxyAddress(proxy.url)}）连接失败，未能取得出口信息。` : "未能通过当前网络取得出口信息，请检查连接后重试。");
   const stableExit = stabilizeExitPrimary(exit, previousPrimary);
   exitSample = { value: { ...stableExit, checkedAt }, address: proxy ? proxyAddress(proxy.url) : null };
+  exitSampleError = null;
   return stableExit;
 };
 // 受管浏览器按偏好挑选：列表里被排除的浏览器不会被拉起。
@@ -133,7 +154,7 @@ const environmentRuntime = new EnvironmentRuntime({ stateDir, resolveProxy: sele
   if (!choice?.path) throw new Error("没有可接入的浏览器：请至少在列表里保留一个 Chromium 内核浏览器（Chrome / Edge / Brave / Vivaldi / Chromium）。");
   return { id: choice.id, path: choice.path };
 } });
-const browserCloak = new BrowserCloakController(environmentRuntime, { gatewayUrl: process.env.CHECKCC_GATEWAY_URL || "http://127.0.0.1:3010", acquire: () => { if (changing || protectionChanging || closing) return false; changing = true; return true; }, release: () => { changing = false; } });
+const browserCloak = new BrowserCloakController(environmentRuntime, { gatewayUrl: process.env.CHECKCC_GATEWAY_URL || "http://127.0.0.1:3010", getAuthToken: () => (strictTokenMode ? secret : null), acquire: () => { if (changing || protectionChanging || closing) return false; changing = true; return true; }, release: () => { changing = false; } });
 
 let timezoneReader = readSystemTimezone;
 const currentZone = () => timezoneReader();
@@ -291,7 +312,7 @@ async function closeRuntime({ reusable = false } = {}) {
 async function handleRequest(req, res) {
   const send = (status, data) => { res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); res.end(JSON.stringify(data)); };
   const origin = req.headers.origin;
-  if (req.headers.host !== `127.0.0.1:${server.address()?.port ?? port}` || req.socket.remoteAddress !== "127.0.0.1" || !localOrigin.test(origin)) return send(403, { error: "仅允许本机 EnvGuardCC 页面访问。" });
+  if (req.headers.host !== `127.0.0.1:${server.address()?.port ?? port}` || req.socket.remoteAddress !== "127.0.0.1" || !allowedOriginCheck(origin)) return send(403, { error: "仅允许本机 EnvGuardCC 页面访问。" });
   res.setHeader("Access-Control-Allow-Origin", origin);
   res.setHeader("Vary", "Origin");
   if (req.method === "OPTIONS") {
@@ -351,7 +372,7 @@ async function handleRequest(req, res) {
       const desktopTarget = {
         ...protectionState.target,
         ...(activeProfile && !activeProfile.builtin ? { profileDir: path.join(stateDir, "profiles", activeProfile.id, "desktop") } : {}),
-        ...(activeProfile?.claudeConfigDir ? { claudeConfigDir: activeProfile.claudeConfigDir } : {}),
+        ...(activeProfile && !activeProfile.builtin && activeProfile.claudeConfigDir ? { claudeConfigDir: activeProfile.claudeConfigDir } : {}),
         ...(activeProfile?.proxyUrl ? { proxy: resolveProfileProxy(activeProfile, selectProxy()) } : {}),
       };
       const launched = await desktopLauncher.launch(desktopTarget);
@@ -433,7 +454,10 @@ async function handleRequest(req, res) {
       } finally { protectionChanging--; }
     } catch (error) { return send(400, { error: error.message }); }
   }
-  if (req.method === "GET" && req.url === "/session?tokenOnly=1") return send(200, { token: secret });
+  if (req.method === "GET" && req.url === "/session?tokenOnly=1") {
+    if (strictTokenMode && !authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效。" });
+    return send(200, { token: secret });
+  }
   // 本地浏览器清单与接入偏好：只做存在性探测，不启动任何浏览器。
   if (req.method === "GET" && req.url === "/browsers") {
     if (!authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效，请重新打开详情。" });
@@ -463,6 +487,7 @@ async function handleRequest(req, res) {
     } catch (error) { return send(400, { error: error.message }); }
   }
   if (req.method === "GET" && req.url === "/session") {
+    if (strictTokenMode && !authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效。" });
     try { return send(200, { token: secret, helperProtocol: HELPER_PROTOCOL, shutdown: 1, desktopLauncher: 1, environmentScripts: 1, browserCloak: 1, externalProxy: 1, platform: process.platform, capabilities: await capabilities(), timezone: timezoneSupported(process.platform) ? await currentZone() : "", canRestore: Boolean(await readBackup()), profile: await readProfile() }); }
     catch (error) {
       console.error("[repair] Session initialization failed:", error.message, error.cause?.code ?? error.code ?? "");
@@ -571,6 +596,7 @@ async function handleRequest(req, res) {
           await saveProxySettings(stateDir, { mode: 'custom', address: targetProfile.proxyUrl });
         }
         exitSample = null;
+        exitSampleError = null;
         browserCloak.invalidate();
         if (protection.report().enabled) {
           await protection.resume(origin, { background: true }).catch(() => {});
@@ -639,7 +665,8 @@ async function handleRequest(req, res) {
     if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
     try {
       const tunReady = Boolean(tun && tun.status().state === 'ready');
-      const result = await collectNegativeProbes({ tunReady });
+      const expectedExitIp = exitSample?.value?.primary?.ip ?? protection.report().target?.ip ?? null;
+      const result = await collectNegativeProbes({ tunReady, expectedExitIp });
       return send(200, result);
     } catch (error) { return send(500, { error: error.message }); }
   }
@@ -681,7 +708,7 @@ async function handleRequest(req, res) {
       let gateway = null;
       try {
         const res = await fetch(`${gatewayUrl}/__checkcc/status`, {
-          headers: { Origin: origin, 'X-CheckCC-Client': 'gateway-ui' },
+          headers: { Origin: origin, 'X-CheckCC-Client': 'gateway-ui', ...(strictTokenMode ? { 'X-CheckCC-Token': secret } : {}) },
           signal: AbortSignal.timeout(1500),
         });
         if (res.ok) {
@@ -810,7 +837,10 @@ async function handleRequest(req, res) {
     const report = async () => {
       const current = proxyStatus({ stateDir, tunReady: isTunReady() });
       const exit = current.state !== 'unavailable' && exitSample?.address === current.address ? exitSample.value : null;
-      return { ...current, exit, history: await readExitHistory(stateDir) };
+      const exitError = current.state !== 'unavailable' && exitSampleError?.address === current.address ? exitSampleError.message : null;
+      const directExit = current.address ? (directExitSample?.value ?? null) : exit;
+      const directExitError = current.address ? (directExitSample?.error ?? null) : exitError;
+      return { ...current, exit, exitError, directExit, directExitError, history: await readExitHistory(stateDir) };
     };
     if (req.method === 'GET') return send(200, await report());
     if (req.method !== 'POST') return send(405, { error: '仅支持 GET/POST。' });
@@ -819,8 +849,25 @@ async function handleRequest(req, res) {
     try {
       const body = await parseBody(req);
       if (body.action === 'probe') {
-        const exit = await sampleExit();
-        if (exit.consistentCountry !== false) await recordExit(stateDir, exit.primary.ip, { countryCode: exit.primary.countryCode }).catch(() => {});
+        const proxy = selectProxy();
+        const proxyHref = proxy?.url.href ?? null;
+        const proxyAddr = proxy ? proxyAddress(proxy.url) : null;
+        // 有显式/系统代理时并行探测代理出口与本地直连出口，便于用户对照；代理失败时明确报错且绝不回退直连。
+        const directTask = proxy ? sampleDirectExit() : Promise.resolve(null);
+        try {
+          const exit = await sampleExit();
+          if (exit.consistentCountry !== false) await recordExit(stateDir, exit.primary.ip, { countryCode: exit.primary.countryCode }).catch(() => {});
+        } catch (probeError) {
+          if ((selectProxy()?.url.href ?? null) === proxyHref) {
+            exitSample = null;
+            exitSampleError = {
+              message: probeError instanceof Error ? probeError.message : String(probeError),
+              address: proxyAddr,
+              checkedAt: new Date().toISOString(),
+            };
+          }
+        }
+        await directTask;
         return send(200, await report());
       }
       if (body.action !== 'save') return send(400, { error: '未知代理操作。' });
@@ -829,6 +876,7 @@ async function handleRequest(req, res) {
       try {
         await saveProxySettings(stateDir, body.settings);
         exitSample = null;
+        exitSampleError = null;
         browserCloak.invalidate();
         if (protection.report().enabled) await protection.resume(origin, { background: true });
         return send(200, await report());
@@ -947,7 +995,18 @@ const server = http.createServer((req, res) => {
 server.requestTimeout = 120000;
 server.headersTimeout = 10000;
 server.on("error", (error) => { if (error.code !== "EADDRINUSE") console.error(`[repair] ${error.code}: ${error.message}`); });
-export async function startRepairHelper(listenPort = port, { readTimezone = readSystemTimezone, createGuard = createLocalGuard, createTun = createPlatformTun } = {}) {
+export async function startRepairHelper(listenPort = port, { readTimezone = readSystemTimezone, createGuard = createLocalGuard, createTun = createPlatformTun, authToken = null, allowedOrigin = null, requireAuthToken = false } = {}) {
+  if (typeof authToken === "string" && /^[a-f0-9]{64}$/.test(authToken)) {
+    secret = authToken;
+  }
+  strictTokenMode = Boolean(requireAuthToken);
+  if (typeof allowedOrigin === "function") {
+    allowedOriginCheck = (origin) => typeof origin === "string" && origin === allowedOrigin();
+  } else if (typeof allowedOrigin === "string" && allowedOrigin) {
+    allowedOriginCheck = (origin) => origin === allowedOrigin;
+  } else {
+    allowedOriginCheck = (origin) => localOrigin.test(origin);
+  }
   tun = createTun();
   localGuard = createGuard({ stateDir, gatekeeper: localGatekeeper });
   const readLocalIdentities = () => inspectClaudeIdentities({
@@ -1049,7 +1108,7 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
       };
     },
   });
-  protection = createProtectionService({ stateDir, runtime: environmentRuntime, browserCloak, currentZone, setZone, restoreTimezone: process.platform === "darwin" ? restoreSavedTimezone : undefined, canTest: () => !changing && !protectionChanging && !closing, detectExit: sampleExit, localGuard, tun, claudeLocaleSettings, sessionMonitor });
+  protection = createProtectionService({ stateDir, runtime: environmentRuntime, browserCloak, currentZone, setZone, restoreTimezone: process.platform === "darwin" ? restoreSavedTimezone : undefined, canTest: () => !changing && !protectionChanging && !closing, detectExit: sampleExit, localGuard, tun, claudeLocaleSettings, sessionMonitor, authToken: strictTokenMode ? secret : null, defaultOrigin: allowedOrigin });
   timezoneReader = readTimezone;
   try {
     // Never silently abandon an active routing configuration from an older version.
@@ -1064,7 +1123,7 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
     server.once('close', () => clipboardScrubber.stop());
     await protection.recover();
     if (tun) await localGatekeeper.setBlocked(true);
-    await localGatekeeper.start();
+    if (process.env.CHECKCC_ENABLE_GATEKEEPER === "1") await localGatekeeper.start();
     if (tun) {
       void protection.armGuard().catch(() => {});
       const runRecovery = async resume => {
@@ -1092,7 +1151,7 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
     if (!protection.report().enabled) await claudeLocaleSettings.restore();
     await desktopLauncher.localeProfile.restore();
     initializing = false;
-    return { server, url: `http://127.0.0.1:${server.address().port}`, closeRuntime };
+    return { server, url: `http://127.0.0.1:${server.address().port}`, closeRuntime, isTunReady };
   } catch (error) {
     if (error.code !== "EADDRINUSE") {
       if (server.listening && initializing) await new Promise(resolve => server.close(resolve));

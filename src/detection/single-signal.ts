@@ -1,4 +1,4 @@
-import { gatewayUrl } from "./local-helper";
+import { gatewayHeaders, gatewayUrl } from "./local-helper";
 import type { SignalResult } from "./types";
 import type { SimulationJob } from "./simulation";
 import type { GatewayCheck } from "./gateway-check";
@@ -6,7 +6,7 @@ import { nativeClientSignals } from "./simulation-evidence";
 
 export async function requestSignalSimulation(id: string, related = false): Promise<SimulationJob> {
   const response = await fetch(`${gatewayUrl}/__checkcc/message-probe?signal=${encodeURIComponent(id)}${related ? "&related=1" : ""}`, {
-    method: "POST", headers: { "X-CheckCC-Client": "gateway-ui" }, cache: "no-store", signal: AbortSignal.timeout(10000),
+    method: "POST", headers: gatewayHeaders(), cache: "no-store", signal: AbortSignal.timeout(10000),
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);

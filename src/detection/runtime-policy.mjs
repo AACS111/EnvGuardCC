@@ -38,12 +38,20 @@ export function installRuntimePolicy(nextPolicy) {
       const text = String(font).toLowerCase();
       return [...state.blocked].some((name) => text.includes(name));
     };
-    if (globalThis.FontFaceSet) {
-      const proto = FontFaceSet.prototype;
+    // 部分 Chromium/Edge/WebView2 版本未将 FontFaceSet 暴露为全局构造器，但 document.fonts 仍存在。
+    const fontFaceSetTarget = globalThis.FontFaceSet?.prototype
+      ?? (() => {
+        const fonts = globalThis.document?.fonts;
+        if (!fonts) return null;
+        const proto = Object.getPrototypeOf(fonts);
+        return proto && proto !== Object.prototype ? proto : fonts;
+      })();
+    if (fontFaceSetTarget) {
+      const proto = fontFaceSetTarget;
       const check = proto.check;
       const load = proto.load;
-      replace(proto, "check", { writable: true, value: function (font, ...args) { return hasBlockedFont(font) ? false : Reflect.apply(check, this, [font, ...args]); } });
-      replace(proto, "load", { writable: true, value: function (font, ...args) { return hasBlockedFont(font) ? Promise.resolve([]) : Reflect.apply(load, this, [font, ...args]); } });
+      if (typeof check === "function") replace(proto, "check", { writable: true, value: function (font, ...args) { return hasBlockedFont(font) ? false : Reflect.apply(check, this, [font, ...args]); } });
+      if (typeof load === "function") replace(proto, "load", { writable: true, value: function (font, ...args) { return hasBlockedFont(font) ? Promise.resolve([]) : Reflect.apply(load, this, [font, ...args]); } });
       // 迭代/size 也要过滤：check 说不存在、迭代却还能列出来，就是新的自相矛盾。
       const nativeValues = typeof proto.values === "function" ? proto.values : null;
       const visible = function* (self) { for (const face of Reflect.apply(nativeValues, self, [])) if (!hasBlockedFont(face?.family)) yield face; };
@@ -215,27 +223,31 @@ export function runtimePolicyScript(policy) {
   return `(${installRuntimePolicy.toString()})(${JSON.stringify(policy)})`;
 }
 
-export function verifyRuntimePolicy(policy, result) {
-  if (!result) return false;
+export function verifyRuntimePolicyFailures(policy, result) {
+  if (!result) return ["result"];
+  const failures = [];
   if (policy.fontMode) {
-    if (!Array.isArray(result.simplified) || !Array.isArray(result.traditional)) return false;
     const count = { none: 0, traditional: 0, one: 1, two: 2, three: 3 }[policy.fontMode];
-    if (result.simplified.length !== count) return false;
-    if (policy.fontMode === "traditional" ? result.traditional.length === 0 : result.traditional.length !== 0) return false;
+    if (!Array.isArray(result.simplified) || !Array.isArray(result.traditional)) failures.push("fontMode");
+    else if (result.simplified.length !== count || (policy.fontMode === "traditional" ? result.traditional.length === 0 : result.traditional.length !== 0)) failures.push("fontMode");
   }
-  if (policy.vendorFontLimit !== undefined && result.vendor?.length !== policy.vendorFontLimit) return false;
-  if (policy.languages && JSON.stringify(policy.languages) !== JSON.stringify(result.languages)) return false;
-  if (policy.locale && Intl.getCanonicalLocales(policy.locale)[0] !== result.locale) return false;
-  if (policy.timezone && result.timezone !== policy.timezone) return false;
-  if (Number.isFinite(policy.offsetMinutes) && result.offsetMinutes !== policy.offsetMinutes) return false;
-  if (policy.uaPlatform && result.uaPlatform !== policy.uaPlatform) return false;
+  if (policy.vendorFontLimit !== undefined && result.vendor?.length !== policy.vendorFontLimit) failures.push("vendorFontLimit");
+  if (policy.languages && JSON.stringify(policy.languages) !== JSON.stringify(result.languages)) failures.push("languages");
+  if (policy.locale && Intl.getCanonicalLocales(policy.locale)[0] !== result.locale) failures.push("locale");
+  if (policy.timezone && result.timezone !== policy.timezone) failures.push("timezone");
+  if (Number.isFinite(policy.offsetMinutes) && result.offsetMinutes !== policy.offsetMinutes) failures.push("offsetMinutes");
+  if (policy.uaPlatform && result.uaPlatform !== policy.uaPlatform) failures.push("uaPlatform");
   // UA 与 UA-CH 平台必须自洽（不要求等于出口国家，因为韩国用户也用 Windows）。
-  if (result.uaPlatform && result.uaPlatformFromUserAgent && result.uaPlatform !== result.uaPlatformFromUserAgent) return false;
-  if (policy.webrtcDisabled !== undefined && policy.webrtcDisabled !== result.webrtcDisabled) return false;
-  if (policy.webrtcRelayOnly === true && result.webrtcRelayOnly !== true) return false;
+  if (result.uaPlatform && result.uaPlatformFromUserAgent && result.uaPlatform !== result.uaPlatformFromUserAgent) failures.push("uaPlatformConsistency");
+  if (policy.webrtcDisabled !== undefined && policy.webrtcDisabled !== result.webrtcDisabled) failures.push("webrtcDisabled");
+  if (policy.webrtcRelayOnly === true && result.webrtcRelayOnly !== true) failures.push("webrtcRelayOnly");
   // 字体各读取路径必须口径一致；任一路径仍能读到被屏蔽字体就不能算验证通过。
-  if (result.fontPathsConsistent === false) return false;
-  return true;
+  if (result.fontPathsConsistent === false) failures.push("fontPathsConsistent");
+  return failures;
+}
+
+export function verifyRuntimePolicy(policy, result) {
+  return verifyRuntimePolicyFailures(policy, result).length === 0;
 }
 
 // Upgrade persisted interface blocking without losing the other protection settings.
