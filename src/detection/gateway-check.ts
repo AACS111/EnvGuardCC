@@ -3,7 +3,7 @@
 import type { LocaleCode } from "@/i18n/messages";
 import type { ExitGeo, ExitTarget } from "./exit-geo";
 import { countryDisplayName, cityDisplayName } from "./exit-geo";
-import { gatewayUrl } from "./local-helper";
+import { gatewayHeaders, gatewayUrl } from "./local-helper";
 import { detectionConfig } from "./config";
 import { detectorLocaleText } from "./locale";
 import type { SignalResult } from "./types";
@@ -92,7 +92,7 @@ export function gatewaySignalLabel(id: string, locale: LocaleCode, fallback = id
 
 export async function readGateway(path = "/__checkcc/diagnostics"): Promise<GatewayReport> {
   const response = await fetch(`${gatewayUrl}${path}`, {
-    headers: { "X-CheckCC-Client": "gateway-ui" }, cache: "no-store", signal: AbortSignal.timeout(11000),
+    headers: gatewayHeaders(), cache: "no-store", signal: AbortSignal.timeout(11000),
   });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const value = await response.json();
@@ -104,7 +104,7 @@ export async function readGateway(path = "/__checkcc/diagnostics"): Promise<Gate
 export async function setGatewayCloak(enabled: boolean, target?: ExitTarget | CloakState["target"]): Promise<CloakState | null> {
   const response = await fetch(`${gatewayUrl}/__checkcc/cloak`, {
     method: "POST",
-    headers: { "X-CheckCC-Client": "gateway-ui", "Content-Type": "application/json" },
+    headers: gatewayHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ enabled, ...(enabled && target ? { target } : {}) }),
     cache: "no-store", signal: AbortSignal.timeout(6000),
   });

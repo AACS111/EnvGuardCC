@@ -56,6 +56,14 @@ export function validateClashTargetGroup(value, { locale = 'zh' } = {}) {
         : '名称不能包含换行、逗号、引号、括号、# 或控制字符。',
     };
   }
+  if (/^(?:direct|reject)$/i.test(trimmed)) {
+    return {
+      valid: false,
+      error: en
+        ? 'Target cannot be DIRECT or REJECT; select a dedicated proxy node or group.'
+        : '目标不能设为 DIRECT 或 REJECT，必须固定到专用代理节点或策略组。',
+    };
+  }
   return { valid: true, targetGroup: trimmed };
 }
 

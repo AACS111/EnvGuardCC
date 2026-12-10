@@ -13,7 +13,10 @@ const close = (server) => new Promise((resolve) => {
 });
 
 test("开发启动器启动网关，页面来源可读取状态，退出后释放端口", async () => {
-  const { server, url } = await startGateway(0);
+  const { server, url } = await startGateway(0, {
+    upstreamBase: "https://example.com",
+    selectProxy: () => null,
+  });
   try {
     const response = await fetch(`${url}/__checkcc/status`, {
       headers: { Origin: "http://localhost:3000", "X-CheckCC-Client": "gateway-ui" },
@@ -22,7 +25,7 @@ test("开发启动器启动网关，页面来源可读取状态，退出后释�
     assert.equal(response.headers.get("access-control-allow-origin"), "http://localhost:3000");
     const report = await response.json();
     assert.equal(report.version, 1);
-    assert.ok(["node-native-direct", "node-native-proxy"].includes(report.transport));
+    assert.equal(report.transport, "unavailable");
   } finally { await close(server); }
   await assert.rejects(fetch(`${url}/__checkcc/status`));
 });

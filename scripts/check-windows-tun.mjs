@@ -349,6 +349,7 @@ test('TUN 掉线事件驱动毫秒级触发 localGuard.engage()，普通探测�
     canTest: () => true,
     detectExit: async () => ({ primary: { ip: '198.51.100.10', countryCode: 'US', timezone: 'America/Los_Angeles', hosting: false }, consistentCountry: true }),
     gatewayRequest: async endpoint => endpoint === '/__checkcc/simulation' ? { state: 'passed' } : { cloak: { enabled: false } },
+    onTunDropped: () => events.push('dropDirectConnections'),
   });
   t.after(() => service.stopTunWatch?.());
 
@@ -367,6 +368,7 @@ test('TUN 掉线事件驱动毫秒级触发 localGuard.engage()，普通探测�
   assert.equal(service.report().enabled, true);
   assert.equal(tun.status().state, 'ready');
   assert.equal(events.filter(e => e === 'engage').length, 0);
+  assert.ok(!events.includes('dropDirectConnections'));
   probeTimeoutJitter = false;
 
   // 2. TUN 网卡真正断开（FlClash 退出/关闭虚拟网卡）-> 毫秒级触发 localGuard.engage() 并暂停放行
@@ -378,6 +380,7 @@ test('TUN 掉线事件驱动毫秒级触发 localGuard.engage()，普通探测�
   }
   assert.equal(blocked, true);
   assert.ok(events.includes('engage'));
+  assert.ok(events.includes('dropDirectConnections'));
   assert.equal(tun.status().state, 'missing');
   const deadlineSuspended = Date.now() + 1000;
   while (service.report().enabled && Date.now() < deadlineSuspended) {
@@ -398,6 +401,54 @@ test('TUN 掉线事件驱动毫秒级触发 localGuard.engage()，普通探测�
   assert.equal(service.report().enabled, true);
   assert.equal(blocked, false);
   assert.ok(events.some(e => typeof e === 'object' && e.release?.blockQuic === true));
+});
+
+test('TUN 在合闸期间恢复时，复核路由并重新放行同一保护会话', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-tun-quick-recovery-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let state = 'ready';
+  let blocked = true;
+  let releases = 0;
+  let notifyStarted;
+  let finishEngage;
+  const started = new Promise(resolve => { notifyStarted = resolve; });
+  const finishing = new Promise(resolve => { finishEngage = resolve; });
+  const service = createProtectionService({
+    stateDir: dir,
+    platform: 'win32',
+    tun: { status: () => ({ state }), refresh: async () => ({ state }) },
+    runtime: { policy: {}, enabled: false, clients: new Map(), load: async () => {}, close: async () => ({ results: [] }) },
+    browserCloak: { sync: async () => ({ results: [], requestProbe: { state: 'verified' } }), close: async () => {} },
+    localGuard: {
+      isEnabled: () => true,
+      async engage() {
+        if (state === 'missing') {
+          notifyStarted();
+          await finishing;
+        }
+      },
+      async blockProxy() { blocked = true; },
+      async release(options) { assert.ok(options.tunOnly); blocked = false; releases++; },
+    },
+    currentZone: async () => 'Pacific Standard Time',
+    setZone: async () => {},
+    detectExit: async () => ({ primary: { ip: '198.51.100.10', countryCode: 'US', timezone: 'America/Los_Angeles' } }),
+    gatewayRequest: async endpoint => endpoint === '/__checkcc/simulation' ? { state: 'passed' } : { cloak: { enabled: false } },
+  });
+  t.after(() => service.stopTunWatch());
+  await service.start('http://localhost:3000');
+
+  state = 'missing';
+  const dropping = service.checkTun();
+  await started;
+  assert.equal(blocked, true);
+  state = 'ready';
+  finishEngage();
+  await dropping;
+  await service.checkTun();
+  assert.equal(releases, 2);
+  assert.equal(blocked, false);
+  assert.equal(service.report().enabled, true);
 });
 
 test('ProtectionService 在虚拟网卡单次校验异常 (state === error) 时不误触发防误连阻断', async (t) => {
@@ -431,14 +482,111 @@ test('ProtectionService 在虚拟网卡单次校验异常 (state === error) 时�
 
   await service.start('http://localhost:3000');
   assert.equal(service.report().enabled, true);
+  const armedOnStart = engageCalls;
+  assert.equal(armedOnStart, 1);
 
   state = 'error';
   await service.checkTun();
-  assert.equal(engageCalls, 0, 'state === error 不得误杀正在运行的保护连接');
+  assert.equal(engageCalls, armedOnStart, 'state === error 不得误杀正在运行的保护连接');
   assert.equal(service.report().enabled, true);
 
   state = 'missing';
   await service.checkTun();
-  assert.ok(engageCalls >= 1, '确认 state === missing 时才合上防误连');
+  assert.ok(engageCalls > armedOnStart, '确认 state === missing 时才重新合上防误连');
   assert.equal(service.report().enabled, false);
+});
+
+test('TUN 掉线回退到缓存中已知物理网卡时零 PowerShell 极速判定 missing，且 remediateDirectBypass 在 TUN 非就绪时强制合闸', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-tun-fastdrop-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  let tunUp = true;
+  let routeIp = '198.18.0.1';
+  let psCalls = 0;
+  const adapterCache = { signature: null, updatedAt: 0, byIp: new Map(), byName: new Map() };
+  const check = () => readWindowsTunRoutes({
+    adapterCache,
+    probeRouteIp: async () => routeIp,
+    listInterfaces: () => ({
+      WLAN: [{ address: '192.168.40.20', family: 'IPv4', internal: false }],
+      ...(tunUp ? { Meta: [{ address: '198.18.0.1', family: 'IPv4', internal: false }] } : {}),
+    }),
+    run: async () => {
+      psCalls++;
+      return {
+        stdout: JSON.stringify([
+          { name: 'WLAN', description: 'Intel Wi-Fi 6', up: true, ips: ['192.168.40.20'] },
+          ...(tunUp ? [{ name: 'Meta', description: 'Meta Tunnel', up: true, ips: ['198.18.0.1'] }] : []),
+        ]),
+      };
+    },
+  });
+
+  // 首次通过 PowerShell 建立网卡描述缓存
+  assert.equal(await check(), true);
+  assert.equal(psCalls, 1);
+
+  // TUN 突然关闭，路由回退到已知的 WLAN 物理网卡 -> 不应再冷启动 PowerShell
+  tunUp = false;
+  routeIp = '192.168.40.20';
+  assert.equal(await check(), false);
+  assert.equal(psCalls, 1, '回退到缓存内已知物理网卡时应直接返回 false，零 PowerShell 延迟');
+
+  // remediateDirectBypass：TUN 就绪时跳过，TUN 非就绪时立刻强制刷新目标并合闸
+  let tunState = 'ready';
+  const engageCalls = [];
+  const service = createProtectionService({
+    stateDir: dir,
+    runtime: { policy: {}, enabled: false, clients: new Map(), load: async () => {}, restore: async () => ({ results: [] }), close: async () => ({ results: [] }) },
+    browserCloak: { sync: async () => ({ results: [], requestProbe: { state: 'verified' } }), close: async () => {} },
+    localGuard: {
+      isEnabled: () => true,
+      engage: async (opts) => { engageCalls.push(opts); },
+      release: async () => {},
+      blockProxy: async () => {},
+    },
+    tun: { status: () => ({ state: tunState }), refresh: async () => ({ state: tunState }) },
+    platform: 'win32',
+    currentZone: async () => 'Pacific Standard Time',
+    setZone: async () => {},
+    canTest: () => true,
+    detectExit: async () => ({ primary: { ip: '198.51.100.10', countryCode: 'US', timezone: 'America/Los_Angeles', hosting: false }, consistentCountry: true }),
+    gatewayRequest: async () => ({ cloak: { enabled: false } }),
+  });
+  const skipped = await service.remediateDirectBypass([{ remote: '160.79.104.10', port: 443 }]);
+  assert.equal(skipped.skipped, true);
+  assert.equal(engageCalls.length, 0);
+
+  tunState = 'missing';
+  const triggered = await service.remediateDirectBypass([{ remote: '160.79.104.10', port: 443 }]);
+  assert.equal(triggered.ok, true);
+  assert.equal(engageCalls.length, 1);
+  assert.equal(engageCalls[0]?.preferCachedTargets, false);
+
+  // 回归：曾缓存为 up: false 的通用名 TUN 网卡在重新启动为 up: true 时，不得被 fast-path 锁死为 missing
+  let metaUp = false;
+  let metaPsCalls = 0;
+  const metaCache = { signature: null, updatedAt: 0, byIp: new Map(), byName: new Map() };
+  const checkMeta = () => readWindowsTunRoutes({
+    adapterCache: metaCache,
+    probeRouteIp: async () => (metaUp ? '198.18.0.1' : '192.168.40.20'),
+    listInterfaces: () => ({
+      WLAN: [{ address: '192.168.40.20', family: 'IPv4', internal: false }],
+      ...(metaUp ? { Meta: [{ address: '198.18.0.1', family: 'IPv4', internal: false }] } : {}),
+    }),
+    run: async () => {
+      metaPsCalls++;
+      return {
+        stdout: JSON.stringify([
+          { name: 'WLAN', description: 'Intel Wi-Fi 6', up: true, ips: ['192.168.40.20'] },
+          { name: 'Meta', description: 'Meta Tunnel #2', up: metaUp, ips: ['198.18.0.1'] },
+        ]),
+      };
+    },
+  });
+  assert.equal(await checkMeta(), false);
+  assert.equal(metaPsCalls, 1);
+  metaUp = true;
+  assert.equal(await checkMeta(), true, '通用名 TUN 网卡从 Down 恢复为 Up 时必须刷新缓存并识别就绪');
+  assert.equal(metaPsCalls, 2);
 });

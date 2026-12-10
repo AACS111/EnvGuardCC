@@ -27,9 +27,22 @@ export async function connectSocksProxy(proxy, hostname, port, signal) {
   const socket = net.connect({ host: proxy.url.hostname.replace(/^\[|\]$/g, ''), port: Number(proxy.url.port || 1080) });
   socket.setTimeout(5000);
   try {
-    socket.write(Buffer.from([5, 1, 0]));
+    const hasAuth = Boolean(proxy.url.username || proxy.url.password);
+    socket.write(hasAuth ? Buffer.from([5, 2, 0, 2]) : Buffer.from([5, 1, 0]));
     const greeting = await read(socket, 2, signal);
-    if (greeting[0] !== 5 || greeting[1] !== 0) throw new Error('SOCKS5 proxy does not support unauthenticated connections');
+    if (greeting[0] !== 5) throw new Error('Invalid SOCKS5 proxy greeting');
+    if (greeting[1] === 2) {
+      if (!hasAuth) throw new Error('SOCKS5 proxy requires authentication');
+      const decode = (v) => { try { return decodeURIComponent(v || ''); } catch { return v || ''; } };
+      const user = Buffer.from(decode(proxy.url.username));
+      const pass = Buffer.from(decode(proxy.url.password));
+      if (user.length > 255 || pass.length > 255) throw new Error('SOCKS5 credentials exceed maximum length');
+      socket.write(Buffer.concat([Buffer.from([1, user.length]), user, Buffer.from([pass.length]), pass]));
+      const authReply = await read(socket, 2, signal);
+      if (authReply[0] !== 1 || authReply[1] !== 0) throw new Error('SOCKS5 proxy authentication failed');
+    } else if (greeting[1] !== 0) {
+      throw new Error(hasAuth ? 'SOCKS5 proxy rejected authentication methods' : 'SOCKS5 proxy does not support unauthenticated connections');
+    }
     const destination = Buffer.alloc(2);
     destination.writeUInt16BE(Number(port));
     const target = net.isIPv4(address) ? Buffer.from([1, ...address.split('.').map(Number)]) : Buffer.concat([Buffer.from([3, domain.length]), domain]);

@@ -42,7 +42,7 @@ export async function findBrowser({ platform = process.platform, env = process.e
   throw new Error('未找到 Chrome/Edge，无法启动隔离浏览器。可通过 CHECKCC_BROWSER_PATH 指定应用或可执行文件。');
 }
 
-export async function findDesktop({ platform = process.platform, env = process.env, home = homedir(), applicationDirectories = ['/Applications', path.join(home, 'Applications')] } = {}) {
+export async function findDesktop({ platform = process.platform, env = process.env, home = homedir(), applicationDirectories = ['/Applications', path.join(home, 'Applications')], targets = windowsClaudeTargets } = {}) {
   if (platform !== 'win32' && platform !== 'darwin') throw new Error('桌面客户端自动接入目前仅支持 Windows 和 macOS。');
   if (env.CHECKCC_DESKTOP_PATH) return resolveApplicationExecutable(env.CHECKCC_DESKTOP_PATH);
   if (platform === 'darwin') {
@@ -54,8 +54,15 @@ export async function findDesktop({ platform = process.platform, env = process.e
     }
     throw new Error('未找到 Claude 桌面应用包。可通过 CHECKCC_DESKTOP_PATH 指定应用或可执行文件。');
   }
-  const candidate = (await windowsClaudeTargets({ env, home })).programs[0];
-  if (!candidate) throw new Error('未找到 Claude 桌面应用包。');
-  await access(candidate);
-  return candidate;
+  const programs = (await targets({ env, home })).programs
+    .filter(candidate => !/[\\/]claude-code[\\/]/i.test(candidate) && !/[\\/]Update\.exe$/i.test(candidate));
+  let fallback = null;
+  for (const candidate of programs) {
+    if (!await access(candidate).then(() => true, () => false)) continue;
+    if (!fallback) fallback = candidate;
+    const resourcesDir = applicationResources(candidate);
+    if (await access(resourcesDir).then(() => true, () => false)) return candidate;
+  }
+  if (!fallback) throw new Error('未找到 Claude 桌面应用包。');
+  return fallback;
 }

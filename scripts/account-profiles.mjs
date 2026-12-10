@@ -121,6 +121,19 @@ function profileDirs(stateDir, id) {
   };
 }
 
+function parseStoredProxyUrl(raw) {
+  if (!raw) return { proxyUrl: null, invalidProxyUrl: null, proxyError: null };
+  try {
+    return { proxyUrl: validateProfileProxyUrl(raw), invalidProxyUrl: null, proxyError: null };
+  } catch (error) {
+    return {
+      proxyUrl: null,
+      invalidProxyUrl: String(raw),
+      proxyError: error?.message || "账号配置代理地址无效，请重新配置。",
+    };
+  }
+}
+
 function buildDefaultProfile(stateDir, existing = null) {
   const dirs = profileDirs(stateDir, DEFAULT_PROFILE_ID);
   const now = new Date().toISOString();
@@ -130,13 +143,15 @@ function buildDefaultProfile(stateDir, existing = null) {
   } catch {
     boundExitIp = null;
   }
+  const { proxyUrl, invalidProxyUrl, proxyError } = parseStoredProxyUrl(existing?.proxyUrl);
   const clashGroup = cleanClashField(existing?.clashGroup);
   const clashNode = clashGroup ? cleanClashField(existing?.clashNode) : null;
   return {
     id: DEFAULT_PROFILE_ID,
     name: cleanName(existing?.name, "默认配置"),
     builtin: true,
-    proxyUrl: existing?.proxyUrl ? validateProfileProxyUrl(existing.proxyUrl) : null,
+    proxyUrl,
+    ...(proxyError ? { invalidProxyUrl, proxyError } : {}),
     clashGroup: clashNode ? clashGroup : null,
     clashNode,
     boundExitIp,
@@ -157,12 +172,7 @@ function normalizeStoredProfile(stateDir, item) {
   if (!id) return null;
   if (id === DEFAULT_PROFILE_ID) return buildDefaultProfile(stateDir, item);
   const dirs = profileDirs(stateDir, id);
-  let proxyUrl = null;
-  try {
-    proxyUrl = validateProfileProxyUrl(item.proxyUrl);
-  } catch {
-    proxyUrl = null;
-  }
+  const { proxyUrl, invalidProxyUrl, proxyError } = parseStoredProxyUrl(item.proxyUrl);
   let boundExitIp = null;
   try {
     boundExitIp = validateBoundExitIp(item.boundExitIp);
@@ -177,6 +187,7 @@ function normalizeStoredProfile(stateDir, item) {
     name: cleanName(item.name, id),
     builtin: false,
     proxyUrl,
+    ...(proxyError ? { invalidProxyUrl, proxyError } : {}),
     clashGroup: clashNode ? clashGroup : null,
     clashNode,
     boundExitIp,
@@ -196,11 +207,11 @@ async function saveStore(stateDir, store) {
   const serializable = {
     version: 1,
     activeId: store.activeId,
-    profiles: store.profiles.map(({ id, name, builtin, proxyUrl, clashGroup, clashNode, boundExitIp, boundExitLabel, windowSize, createdAt, updatedAt }) => ({
+    profiles: store.profiles.map(({ id, name, builtin, proxyUrl, invalidProxyUrl, clashGroup, clashNode, boundExitIp, boundExitLabel, windowSize, createdAt, updatedAt }) => ({
       id,
       name,
       builtin: Boolean(builtin),
-      proxyUrl: proxyUrl ?? null,
+      proxyUrl: proxyUrl ?? invalidProxyUrl ?? null,
       clashGroup: clashNode ? (clashGroup ?? null) : null,
       clashNode: clashGroup ? (clashNode ?? null) : null,
       boundExitIp: boundExitIp ?? null,
@@ -293,6 +304,8 @@ export async function updateAccountProfile(stateDir, id, patch = {}) {
   }
   if (patch.proxyUrl !== undefined) {
     target.proxyUrl = validateProfileProxyUrl(patch.proxyUrl);
+    delete target.invalidProxyUrl;
+    delete target.proxyError;
   }
   if (patch.clashGroup !== undefined || patch.clashNode !== undefined) {
     const nextGroup = cleanClashField(patch.clashGroup);
@@ -357,6 +370,9 @@ export async function rotateAccountProfile(stateDir, { baseName = "重置后配�
 }
 
 export function resolveProfileProxy(profile, fallbackProxy = null) {
+  if (profile?.proxyError) {
+    throw new Error(`账号配置代理无效（${profile.proxyError}），已拒绝回退系统路由，请先修复该配置。`);
+  }
   if (profile?.proxyUrl) {
     return { url: new URL(profile.proxyUrl), source: "profile" };
   }

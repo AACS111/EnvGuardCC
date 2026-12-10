@@ -14,9 +14,9 @@ async function closeServer(server) {
   await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
 }
 
-export async function startGateway(port = 3010) {
+export async function startGateway(port = 3010, options = {}) {
   const url = `http://127.0.0.1:${port}`;
-  const server = createGateway({ upstreamBase: process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com" });
+  const server = createGateway({ upstreamBase: process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com", ...options });
   try {
     await new Promise((resolve, reject) => {
       server.once("error", reject);
@@ -48,8 +48,11 @@ export async function startDev(args = process.argv.slice(2), { handleSignals = t
   }
   let gateway, helper, next;
   try {
-    gateway = await startGateway(3010);
-    helper = await startRepairHelper();
+    gateway = await startGateway(3010, {
+      isTunReady: () => helper?.isTunReady?.() === true,
+      canForwardDirect: () => helper?.canForwardDirect?.() === true,
+    });
+    helper = await startRepairHelper(undefined, { onTunDropped: () => gateway.server?.dropDirectConnections() });
   } catch (error) {
     // Release only listeners this launcher acquired; reused services stay untouched.
     try { await closeServer(gateway?.server); } catch { /* Preserve the startup error. */ }

@@ -1,4 +1,4 @@
-import { gatewayUrl } from './local-helper';
+import { gatewayHeaders, gatewayUrl } from './local-helper';
 
 export type ClaudeSubscriptionItem = {
   id: string;
@@ -86,7 +86,7 @@ export function formatSelectionClipboard(summary: SubscriptionSelectionSummary, 
 
 export async function readClaudeSubscriptions(force = false, zh = true): Promise<ClaudeSubscriptionsSnapshot> {
   const response = await fetch(`${gatewayUrl}/__checkcc/subscriptions${force ? '?force=1' : ''}`, {
-    headers: { 'X-CheckCC-Client': 'gateway-ui' },
+    headers: gatewayHeaders(),
     signal: AbortSignal.timeout(15000),
     cache: 'no-store',
   });

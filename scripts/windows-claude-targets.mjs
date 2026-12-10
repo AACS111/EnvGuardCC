@@ -7,7 +7,14 @@ import { windowsSystemExecutable } from './windows-timezone.mjs';
 
 // Shared by the launcher and guard: failure to enumerate is not an empty installation.
 export async function windowsClaudeTargets({ env = process.env, home = homedir(), exec = promisify(execFile), exists = access, list = readdir } = {}) {
-  const script = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'Stop'; $p = @(Get-AppxPackage -Name Claude); ConvertTo-Json -Compress -InputObject @($p | ForEach-Object { @{ package = $_.PackageFamilyName; exe = (Join-Path $_.InstallLocation 'app/Claude.exe') } })`;
+  const script = [
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    "$ErrorActionPreference = 'Stop'",
+    'try { $p = @(Get-AppxPackage -Name Claude) } catch { $p = @() }',
+    "$rows = @($p | ForEach-Object { $exe = if ($_.InstallLocation) { Join-Path $_.InstallLocation 'app/Claude.exe' } else { '' }; @{ package = $_.PackageFamilyName; exe = if ($exe -and (Test-Path -LiteralPath $exe)) { $exe } else { '' } } })",
+    'try { $running = @(Get-Process -Name claude -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Path } catch { $null } } | Where-Object { $_ } | Sort-Object -Unique); foreach ($rp in $running) { $rows += @{ package = ""; exe = $rp } } } catch {}',
+    'ConvertTo-Json -Compress -InputObject @($rows)',
+  ].join('; ');
   let rows;
   try {
     const { stdout } = await exec(windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, timeout: 45000, maxBuffer: 65536 });
@@ -18,7 +25,17 @@ export async function windowsClaudeTargets({ env = process.env, home = homedir()
   const packages = rows.map(row => row.package).filter(value => typeof value === 'string' && value);
   const programs = rows.map(row => row.exe).filter(value => typeof value === 'string' && value);
   const local = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
-  const candidates = [env.CHECKCC_DESKTOP_PATH, path.join(local, 'AnthropicClaude', 'Claude.exe'), path.join(local, 'Programs', 'Claude', 'Claude.exe')].filter(Boolean);
+  const roaming = env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const candidates = [
+    env.CHECKCC_DESKTOP_PATH,
+    path.join(local, 'AnthropicClaude', 'Claude.exe'),
+    path.join(local, 'AnthropicClaude', 'Update.exe'),
+    path.join(local, 'Programs', 'Claude', 'Claude.exe'),
+    path.join(local, 'Programs', 'claude-code', 'claude.exe'),
+    path.join(local, 'claude-code', 'claude.exe'),
+    path.join(home, '.local', 'bin', 'claude.exe'),
+    path.join(home, '.claude', 'local', 'claude.exe'),
+  ].filter(Boolean);
   // Squirrel installers keep each release in app-<version>; retain all installed
   // versions as guard targets, including the previous version during an update.
   const squirrel = path.join(local, 'AnthropicClaude');
@@ -28,15 +45,7 @@ export async function windowsClaudeTargets({ env = process.env, home = homedir()
   const versions = entries.filter(entry => entry.isDirectory() && /^app-\d[\w.-]*$/.test(entry.name))
     .sort((a, b) => b.name.localeCompare(a.name, 'en', { numeric: true }));
   candidates.push(...versions.map(entry => path.join(squirrel, entry.name, 'Claude.exe')));
-  // MSIX / Store Claude Desktop also extracts embedded Claude Code binaries under
-  // %LOCALAPPDATA%\Claude-Data\<pkgDir>\claude-code\<version>\claude.exe.
-  const claudeData = path.join(local, 'Claude-Data');
-  let dataDirs = [];
-  try { dataDirs = await list(claudeData, { withFileTypes: true }); }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
-  for (const pkgDir of dataDirs) {
-    if (!pkgDir.isDirectory()) continue;
-    const codeDir = path.join(claudeData, pkgDir.name, 'claude-code');
+  async function collectClaudeCodeVersions(codeDir) {
     let codeVersions = [];
     try { codeVersions = await list(codeDir, { withFileTypes: true }); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -56,6 +65,17 @@ export async function windowsClaudeTargets({ env = process.env, home = homedir()
       }
     }
   }
+  // MSIX / Store Claude Desktop also extracts embedded Claude Code binaries under
+  // %LOCALAPPDATA%\Claude-Data\<pkgDir>\claude-code\<version>\claude.exe.
+  const claudeData = path.join(local, 'Claude-Data');
+  let dataDirs = [];
+  try { dataDirs = await list(claudeData, { withFileTypes: true }); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  for (const pkgDir of dataDirs) {
+    if (!pkgDir.isDirectory()) continue;
+    await collectClaudeCodeVersions(path.join(claudeData, pkgDir.name, 'claude-code'));
+  }
+  await collectClaudeCodeVersions(path.join(roaming, 'Claude', 'claude-code'));
   for (const candidate of candidates) {
     try { await exists(candidate); programs.push(candidate); }
     catch (error) { if (candidate === env.CHECKCC_DESKTOP_PATH || error.code !== 'ENOENT') throw error; }

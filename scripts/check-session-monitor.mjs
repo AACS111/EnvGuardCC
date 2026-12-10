@@ -201,12 +201,34 @@ test('persists history after stopSession and reloads cleanly into a new instance
     assert.equal(second.getEvents().length, 5);
     assert.equal(loaded.recentEvents[0]?.kind, 'protection_stopped');
 
+
     // Clean report check
     const cleanReport = buildHealthReport(loaded, second.getEvents());
     assert.equal(cleanReport.verdict, 'clean');
     assert.equal(cleanReport.localFindings.length, 0);
     assert.ok(cleanReport.passedChecks.length >= 6);
     assert.match(cleanReport.externalFactorsNote, /Stripe/);
+  });
+});
+
+test('returns the retained monitoring log beyond the recent event window', async () => {
+  await withTempDir(async (stateDir) => {
+    const records = Array.from({ length: 35 }, (_, index) => ({
+      id: String(index),
+      at: new Date(Date.UTC(2026, 11, 1, 12, index)).toISOString(),
+      level: index === 0 ? 'risk' : 'info',
+      kind: index === 0 ? 'direct_bypass' : 'note',
+      title: index === 0 ? 'Direct connection' : 'Info',
+      detail: index === 0 ? '192.0.2.100:443' : '',
+    }));
+    await writeFile(path.join(stateDir, 'session-monitor.jsonl'), records.map((event) => JSON.stringify(event)).join('\n') + '\n{');
+    const monitor = createSessionMonitor({ stateDir, intervalMs: 0, maxEvents: 30 });
+
+    assert.equal((await monitor.load()).recentEvents.length, 30);
+    const history = await monitor.getEventHistory();
+    assert.equal(history.length, 35);
+    assert.equal(history[0].id, '34');
+    assert.deepEqual(history.at(-1), records[0]);
   });
 });
 
@@ -397,6 +419,24 @@ test('detectBypassSockets flags public TCP & non-TUN UDP binds while ignoring Fa
   // Non-Windows or command failure gracefully returns []
   assert.deepEqual(await detectBypassSockets({ platform: 'linux' }), []);
   assert.deepEqual(await detectBypassSockets({ platform: 'win32', run: async () => { throw new Error('boom'); } }), []);
+
+  // Active non-198.18 TUN interface (e.g. sing-box 172.19.0.1) should not be misclassified as direct bypass
+  const non198Result = await detectBypassSockets({
+    platform: 'win32',
+    listInterfaces: () => ({
+      'sing-tun': [{ address: '172.19.0.1', family: 'IPv4', internal: false }],
+      WLAN: [{ address: '192.168.1.50', family: 'IPv4', internal: false }],
+    }),
+    run: async () => ({
+      stdout: JSON.stringify([
+        { proto: 'TCP', local: '172.19.0.1:54325', localIp: '172.19.0.1', remote: '160.79.104.10', port: 443, pid: 1002 },
+        { proto: 'UDP', local: '172.19.0.1:60004', localIp: '172.19.0.1', port: 60004, pid: 1002 },
+        { proto: 'TCP', local: '192.168.1.50:54326', localIp: '192.168.1.50', remote: '160.79.104.10', port: 443, pid: 1002 },
+      ]),
+    }),
+  });
+  assert.equal(non198Result.length, 1);
+  assert.equal(non198Result[0].local, '192.168.1.50:54326');
 });
 
 test('parseWindowsFirewallDrops parses SEND DROP lines for UDP 443 and TCP 443/80 with sinceMs filtering', async () => {
@@ -1617,4 +1657,33 @@ test('formatLocalTimestamp and buildHealthReport render evidence timestamps in l
   assert.ok(finding, 'expected claude_started_before_guard finding');
   assert.ok(finding.evidence.includes(expectedClaude), `expected local time ${expectedClaude} in ${finding.evidence}`);
   assert.ok(finding.evidence.includes(expectedProt), `expected local time ${expectedProt} in ${finding.evidence}`);
+});
+
+test('detectBypassSockets exempts 198.18.0.0/15 UDP and IPv6 TUN IPs, and createSessionMonitor serializes concurrent load/persist', async () => {
+  const rows = [
+    { proto: 'TCP', local: '[fd00:1::2]:51000', localIp: 'fd00:1::2%12', remote: '160.79.104.10', port: 443, pid: 10 },
+    { proto: 'UDP', local: '198.18.0.2:5353', localIp: '198.18.0.2', port: 5353, pid: 10 },
+    { proto: 'UDP', local: '192.168.1.25:3478', localIp: '192.168.1.25', port: 3478, pid: 10 },
+  ];
+  const findings = await detectBypassSockets({
+    platform: 'win32',
+    run: async () => ({ stdout: JSON.stringify(rows) }),
+    listInterfaces: () => ({ Mihomo: [{ address: 'fd00:1::2%12', family: 'IPv6', internal: false }] }),
+  });
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].proto, 'UDP');
+  assert.equal(findings[0].local, '192.168.1.25:3478');
+
+  await withTempDir(async (stateDir) => {
+    const pre = createSessionMonitor({ stateDir, intervalMs: 0 });
+    await pre.recordEvent({ level: 'warning', kind: 'pre_event', title: 'Pre-existing' });
+    const monitor = createSessionMonitor({ stateDir, intervalMs: 0 });
+    await Promise.all([
+      monitor.load(),
+      monitor.recordEvent({ level: 'info', kind: 'concurrent_event', title: 'Concurrent' }),
+    ]);
+    const loadedEvents = monitor.getEvents();
+    assert.ok(loadedEvents.some((e) => e.kind === 'pre_event'));
+    assert.ok(loadedEvents.some((e) => e.kind === 'concurrent_event'));
+  });
 });

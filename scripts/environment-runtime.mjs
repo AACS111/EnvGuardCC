@@ -4,6 +4,7 @@ import path from "node:path";
 import net from "node:net";
 import { selectedProxy } from "./gateway-proxy.mjs";
 import { proxyAddress } from './proxy-settings.mjs';
+import { createDesktopGateway } from "./desktop-gateway.mjs";
 import { readGuardSitesSync, resolveGuardSuffixes } from "./guard-sites.mjs";
 import { stopManagedProcess } from "./managed-process.mjs";
 import { runtimePolicyScript, verifyRuntimePolicy, migrateRuntimePolicy } from "../src/detection/runtime-policy.mjs";
@@ -56,11 +57,13 @@ async function removeDocumentScript(client, identifier, sessionId) {
   }
 }
 
-class DebugConnection {
+export class DebugConnection {
   pending = new Map(); listeners = new Set(); counter = 0; closed = false;
   constructor(write, close) { this.write = write; this.closeTransport = close; }
   receive(raw) {
-    const message = JSON.parse(raw);
+    let message;
+    try { message = JSON.parse(raw); } catch { return; }
+    if (!message || typeof message !== "object") return;
     if (message.id) { const task = this.pending.get(message.id); if (!task) return; clearTimeout(task.timer); this.pending.delete(message.id); if (message.error) task.reject(new Error(message.error.message)); else task.resolve(message.result); }
     else for (const listener of this.listeners) listener(message);
   }
@@ -196,20 +199,12 @@ async function readReusableDebugEndpoint(profile, expectedNetworkKey) {
   const metaFile = path.join(profile, "checkcc-debug.json");
   try {
     const meta = JSON.parse(await readFile(metaFile, "utf8"));
-    if (meta && typeof meta.port === "number" && meta.port > 0 && meta.port < 65536) {
+    if (meta && meta.relay !== true && typeof meta.port === "number" && meta.port > 0 && meta.port < 65536) {
       // 代理已变化时禁止复用旧浏览器，避免走错出口节点。
-      if (meta.networkKey !== undefined && meta.networkKey !== expectedNetworkKey) return null;
+      if (meta.networkKey !== expectedNetworkKey) return null;
       candidates.push(meta.port);
     }
-  } catch { /* No saved metadata yet; fall back to DevToolsActivePort. */ }
-  try {
-    const activePortRaw = await readFile(path.join(profile, "DevToolsActivePort"), "utf8");
-    const firstLine = activePortRaw.split(/\r?\n/)[0]?.trim();
-    const port = Number(firstLine);
-    if (Number.isInteger(port) && port > 0 && port < 65536 && !candidates.includes(port)) {
-      candidates.push(port);
-    }
-  } catch { /* Chromium has not written DevToolsActivePort. */ }
+  } catch { return null; }
   for (const port of candidates) {
     try {
       const info = await (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(400) })).json();
@@ -262,17 +257,19 @@ export class EnvironmentRuntime {
     if (!this.enabled || !Object.keys(this.policy).length) return "void 0";
     const install = runtimePolicyScript(this.policy);
     const suffixes = resolveGuardSuffixes(readGuardSitesSync(this.stateDir));
-    return `(() => { const u = new URL(location.href); const h = u.hostname.toLowerCase(); const s = ${JSON.stringify(suffixes)}; if (s.some(d => h === d || h.endsWith('.' + d)) || u.origin === ${JSON.stringify(origin)} || u.protocol === 'file:') return ${install}; return null; })()`;
+    return `(() => { const u = new URL(location.href); const h = u.hostname.toLowerCase(); const s = ${JSON.stringify(suffixes)}; const matchHost = d => s.some(x => d === x || d.endsWith('.' + x)); if (matchHost(h) || u.origin === ${JSON.stringify(origin)} || u.protocol === 'file:' || (u.protocol === 'about:' && Array.from(location.ancestorOrigins || []).some(a => { try { const ah = new URL(a).hostname.toLowerCase(); return matchHost(ah) || a === ${JSON.stringify(origin)}; } catch { return false; } }))) return ${install}; return null; })()`;
   }
   async launch(kind, origin, options = {}) {
     const networkProxy = this.proxyFor(options.networkProxy);
+    const needsProxyRelay = Boolean(networkProxy && (networkProxy.url.username || networkProxy.url.password));
     const expectedNetworkKey = networkProxy?.url.href || null;
     const startPage = options.startPage || (this.headless ? "about:blank" : "https://www.google.com/");
     const profile = options.profileDir || path.join(this.stateDir, `protected-${kind}`);
     const allowDesktopDebug = options.allowDesktopDebug ?? this.allowDesktopDebug;
     await mkdir(profile, { recursive: true });
-    // 受管浏览器已开着且代理一致时直接复用，避免重启 EnvGuardCC 后再点自检撞配置目录锁。
-    if (kind === "web" && !this.headless && !options.incognito && options.reuseExisting !== false) {
+    // 受管浏览器已开着且代理一致时直接复用，避免重启 EnvGuardCC 后再点自检撞配置目录锁；
+    // 带认证代理依赖当前进程内的临时中继端口，不能跨重启复用旧浏览器实例。
+    if (kind === "web" && !this.headless && !options.incognito && options.reuseExisting !== false && !needsProxyRelay) {
       const reusable = await readReusableDebugEndpoint(profile, expectedNetworkKey);
       if (reusable) {
         try {
@@ -325,9 +322,23 @@ export class EnvironmentRuntime {
       await rm(path.join(profile, "Default", name), { force: true }).catch(() => {});
     }
     // Use the same real upstream as the gateway, without sending proxy credentials to argv.
-    const networkArgs = networkProxy ? browserNetworkArgs(networkProxy, { protectedWeb: kind === 'web' }) : ['--no-proxy-server'];
+    let proxyRelay = null;
+    let browserProxy = networkProxy;
+    if (needsProxyRelay) {
+      proxyRelay = createDesktopGateway({ proxy: networkProxy });
+      await new Promise((resolve, reject) => {
+        proxyRelay.server.once("error", reject);
+        proxyRelay.server.listen(0, "127.0.0.1", resolve);
+      });
+      browserProxy = { url: new URL(`http://127.0.0.1:${proxyRelay.server.address().port}`), source: networkProxy.source };
+    }
+    let child = null;
+    try {
+    const networkArgs = browserProxy
+      ? browserNetworkArgs(browserProxy, { protectedWeb: kind === 'web' })
+      : ['--no-proxy-server', ...(kind === 'web' ? ['--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'] : [])];
     const childEnv = sanitizeChildEnv(process.env);
-    let client = null, child, spawnError;
+    let client = null, spawnError;
     // 受管浏览器由偏好决定；provider 可返回路径或 { id, path }。
     const chosen = kind === "web" ? await this.managedBrowser() : null;
     // 受管实例默认是干净配置：只补一份书签，登录态/扩展/Cookie 一律不复制。
@@ -347,8 +358,8 @@ export class EnvironmentRuntime {
       child.on("error", (error) => { spawnError = error; });
       child.unref();
       if (child.pid) { try { await writeFile(pidFile, String(child.pid), { mode: 0o600 }); } catch { /* 记不下来也不阻断接入 */ } }
-      const instance = { kind, child, client: null, safeMode: true, origin, networkKey: networkProxy?.url.href || null, sessions: new Map(), tasks: new Set(), errors: [] };
-      child.once("exit", () => { if (this.clients.get(kind) === instance) this.clients.delete(kind); void rm(pidFile, { force: true }).catch(() => {}); });
+      const instance = { kind, child, client: null, safeMode: true, origin, networkKey: networkProxy?.url.href || null, proxyRelay, sessions: new Map(), tasks: new Set(), errors: [] };
+      child.once("exit", () => { if (this.clients.get(kind) === instance) this.clients.delete(kind); void proxyRelay?.close(); void rm(pidFile, { force: true }).catch(() => {}); });
       this.clients.set(kind, instance);
       return instance;
     }
@@ -372,6 +383,7 @@ export class EnvironmentRuntime {
       client = new DebugConnection((text) => child.stdio[3].write(text + "\0"), () => child.stdio[3].end());
       let buffer = "";
       child.stdio[3].on("error", () => client.disconnect());
+      child.stdio[4].setEncoding("utf8");
       child.stdio[4].on("data", (chunk) => { buffer += chunk; let end; while ((end = buffer.indexOf("\0")) >= 0) { const raw = buffer.slice(0, end); buffer = buffer.slice(end + 1); if (raw) client.receive(raw); } });
     } else {
       if (kind !== "web" && process.platform === "darwin") throw new Error("当前 macOS Claude 未提供可验证的独立调试接入，请使用受控浏览器；未修改个人客户端资料。");
@@ -408,20 +420,21 @@ export class EnvironmentRuntime {
         client = new DebugConnection((text) => socket.send(text), () => socket.close());
         socket.addEventListener("message", (event) => client.receive(event.data));
         socket.addEventListener("close", () => { if (this.clients.get(kind)?.client === client) this.clients.delete(kind); });
-        if (kind === "web" && !options.incognito) {
+        if (kind === "web" && !options.incognito && !proxyRelay) {
           await writeFile(debugMetaFile, JSON.stringify({ port, networkKey: expectedNetworkKey }), { mode: 0o600 }).catch(() => {});
         }
       } catch (handshakeError) {
         // CDP 握手失败时清理已拉起的子进程，避免遗留孤儿浏览器/桌面进程。
         await stopManagedProcess(child).catch(() => {});
+        await proxyRelay?.close().catch(() => {});
         throw handshakeError;
       }
     }
-    child.on("error", () => { client?.disconnect(); });
+    child.on("error", () => { client?.disconnect(); void proxyRelay?.close(); });
     // 记下 pid：下次接入前要先把旧实例清掉（否则会被委托接管并刷出垃圾标签页）。
     if (child.pid) { try { await writeFile(pidFile, String(child.pid), { mode: 0o600 }); } catch { /* 记不下来也不阻断接入 */ } }
-    const instance = { kind, child, client, origin, networkKey: networkProxy?.url.href || null, sessions: new Map(), tasks: new Set(), errors: [] };
-    child.once("exit", () => { if (this.clients.get(kind) === instance) this.clients.delete(kind); client.disconnect(); void rm(pidFile, { force: true }).catch(() => {}); void rm(debugMetaFile, { force: true }).catch(() => {}); });
+    const instance = { kind, child, client, origin, networkKey: networkProxy?.url.href || null, proxyRelay, sessions: new Map(), tasks: new Set(), errors: [] };
+    child.once("exit", () => { if (this.clients.get(kind) === instance) this.clients.delete(kind); client.disconnect(); void proxyRelay?.close(); void rm(pidFile, { force: true }).catch(() => {}); void rm(debugMetaFile, { force: true }).catch(() => {}); });
     client.listeners.add((event) => {
       if (event.method === "Target.detachedFromTarget") instance.sessions.delete(event.params.sessionId);
       if (event.method !== "Target.attachedToTarget") return;
@@ -471,6 +484,11 @@ export class EnvironmentRuntime {
       if (this.headless) await createPage(origin);
     }
     return instance;
+    } catch (launchError) {
+      if (child) await stopManagedProcess(child).catch(() => {});
+      await proxyRelay?.close().catch(() => {});
+      throw launchError;
+    }
   }
   async configure(instance, sessionId, { evaluate = true } = {}) {
     const { client } = instance;
@@ -510,15 +528,18 @@ export class EnvironmentRuntime {
         if (!["web", "desktop"].includes(kind)) throw new Error("不支持的执行环境");
         let existing = this.clients.get(kind);
         // 上一次启动失败/浏览器已退出时，clients 里可能留下死实例；不清理会让后续每次重试都报“环境连接已关闭”。
-        if (existing && ((existing.client && existing.client.closed) || existing.child.exitCode !== null)) {
+        if (existing && ((existing.client && existing.client.closed) || (existing.child && existing.child.exitCode !== null))) {
           try { existing.client?.disconnect(); } catch { /* 已断开 */ }
           await stopManagedProcess(existing.child).catch(() => {});
+          await existing.proxyRelay?.close().catch(() => {});
           this.clients.delete(kind);
           existing = undefined;
         }
         const proxy = this.proxyFor();
         if (existing && existing.networkKey !== (proxy?.url.href || null)) {
+          await existing.client?.send("Browser.close").catch(() => {});
           await stopManagedProcess(existing.child);
+          await existing.proxyRelay?.close().catch(() => {});
           existing.client?.disconnect();
           this.clients.delete(kind);
           existing = undefined;
@@ -530,9 +551,17 @@ export class EnvironmentRuntime {
         const observations = [];
         await Promise.all([...instance.tasks]);
         for (const [sessionId, registration] of instance.sessions) {
-          if (existing) { await removeDocumentScript(instance.client, registration.script, sessionId); const next = await instance.client.send("Page.addScriptToEvaluateOnNewDocument", { source: this.source(instance.origin) }, sessionId); registration.script = next.identifier; }
-          const result = await this.configure(instance, sessionId);
-          if (result.result?.value) observations.push(result.result.value);
+          try {
+            if (existing) { await removeDocumentScript(instance.client, registration.script, sessionId); const next = await instance.client.send("Page.addScriptToEvaluateOnNewDocument", { source: this.source(instance.origin) }, sessionId); registration.script = next.identifier; }
+            const result = await this.configure(instance, sessionId);
+            if (result.result?.value) observations.push(result.result.value);
+          } catch (error) {
+            if (!instance.sessions.has(sessionId) || /Session with given id not found|No session with given id|Target closed/i.test(error.message)) {
+              instance.sessions.delete(sessionId);
+              continue;
+            }
+            throw error;
+          }
         }
         const verified = observations.some((sample) => sample.claudePage) && observations.every((sample) => verifyRuntimePolicy(this.policy, sample));
         return { target: kind, state: verified ? "verified" : "unverified", detail: verified ? "当前已接入页面的指定接口复测通过；新页面由启动器持续接入。不代表所有指纹接口或真实风控均通过。" : "脚本已尝试接入，但尚无足够的目标页面验证结果。请在受保护窗口打开对应页面后重试。", pages: observations.length };
@@ -645,38 +674,6 @@ export class EnvironmentRuntime {
     let tempTargetId = null;
     let keepOpenForUser = false;
 
-    if (isInstanceAlive(instance)) {
-      if (hasActiveProxy) {
-        if (!instance.networkKey) {
-          throw new Error("当前受管浏览器处于无代理直连模式，账号自检已拒绝执行。请配置代理并重新接入受管浏览器。");
-        }
-        if (instance.networkKey !== expectedNetworkKey) {
-          throw new Error("受管浏览器当前绑定的代理节点与系统已选代理不一致，请重新接入受管浏览器后再执行账号自检。");
-        }
-      } else if (instance.networkKey) {
-        throw new Error("受管浏览器当前绑定了独立代理节点，与当前虚拟网卡（TUN）路由不一致，请重新接入受管浏览器后再执行账号自检。");
-      }
-    } else if (autoLaunch) {
-      await this.load();
-      instance = await this.launch("web", options.origin || "http://127.0.0.1:3000", {
-        profileDir: options.profileDir,
-        networkProxy: activeProxy,
-        windowSize: options.windowSize ?? null,
-        startPage: "https://claude.ai/",
-      });
-      autoLaunched = !instance?.reused;
-      if (instance?.reused) keepOpenForUser = true;
-      const networkMismatch = hasActiveProxy
-        ? (!instance?.networkKey || instance.networkKey !== expectedNetworkKey)
-        : Boolean(instance?.networkKey);
-      if (networkMismatch) {
-        keepOpenForUser = false;
-        throw new Error("自动启动的受管浏览器未绑定到当前保护通道，账号自检已中止。");
-      }
-    } else {
-      throw new Error("受管浏览器未连接。请先通过 EnvGuardCC 启动受管浏览器并登录 https://claude.ai 后再执行账号自检。");
-    }
-
     const findClaudeSession = async (preferredTargetId = null) => {
       await Promise.all([...instance.tasks]);
       const orderedSessions = [...instance.sessions.entries()].sort(([, a], [, b]) => {
@@ -717,6 +714,37 @@ export class EnvironmentRuntime {
     };
 
     try {
+    if (isInstanceAlive(instance)) {
+      if (hasActiveProxy) {
+        if (!instance.networkKey) {
+          throw new Error("当前受管浏览器处于无代理直连模式，账号自检已拒绝执行。请配置代理并重新接入受管浏览器。");
+        }
+        if (instance.networkKey !== expectedNetworkKey) {
+          throw new Error("受管浏览器当前绑定的代理节点与系统已选代理不一致，请重新接入受管浏览器后再执行账号自检。");
+        }
+      } else if (instance.networkKey) {
+        throw new Error("受管浏览器当前绑定了独立代理节点，与当前虚拟网卡（TUN）路由不一致，请重新接入受管浏览器后再执行账号自检。");
+      }
+    } else if (autoLaunch) {
+      await this.load();
+      instance = await this.launch("web", options.origin || "http://127.0.0.1:3000", {
+        profileDir: options.profileDir,
+        networkProxy: activeProxy,
+        windowSize: options.windowSize ?? null,
+        startPage: "https://claude.ai/",
+      });
+      autoLaunched = !instance?.reused;
+      if (instance?.reused) keepOpenForUser = true;
+      const networkMismatch = hasActiveProxy
+        ? (!instance?.networkKey || instance.networkKey !== expectedNetworkKey)
+        : Boolean(instance?.networkKey);
+      if (networkMismatch) {
+        keepOpenForUser = false;
+        throw new Error("自动启动的受管浏览器未绑定到当前保护通道，账号自检已中止。");
+      }
+    } else {
+      throw new Error("受管浏览器未连接。请先通过 EnvGuardCC 启动受管浏览器并登录 https://claude.ai 后再执行账号自检。");
+    }
     let claudeSessionId = await findClaudeSession();
     if (!claudeSessionId && autoLaunched) {
       claudeSessionId = await waitForClaudeSession(null);
@@ -993,6 +1021,7 @@ export class EnvironmentRuntime {
           try {
             await instance.client?.send("Browser.close").catch(() => {});
             await stopManagedProcess(instance.child).catch(() => {});
+            await instance.proxyRelay?.close().catch(() => {});
             instance.client?.disconnect();
             if (this.clients.get("web") === instance) this.clients.delete("web");
             await rm(path.join(this.stateDir, "managed-web.pid"), { force: true }).catch(() => {});
@@ -1028,10 +1057,11 @@ export class EnvironmentRuntime {
   }
   async close() {
     const restored = await this.restore({ persist: false });
-    for (const [kind, { client, child }] of [...this.clients]) {
+    for (const [kind, { client, child, proxyRelay }] of [...this.clients]) {
       try {
         await client?.send("Browser.close").catch(() => {});
         await stopManagedProcess(child);
+        await proxyRelay?.close().catch(() => {});
         client?.disconnect(); this.clients.delete(kind);
         await rm(path.join(this.stateDir, `managed-${kind}.pid`), { force: true }).catch(() => {});
         const result = restored.results.find(item => item.target === kind);

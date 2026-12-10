@@ -141,6 +141,41 @@ test("字体屏蔽改变实际 Canvas/FontFaceSet 访问，支持数量配置和
   } finally { vm.runInContext(`(${restoreRuntimePolicy.toString()})()`, context); }
 });
 
+test("缺少全局 FontFaceSet 构造器时（如 Edge/WebView2 142），仍从 document.fonts 原型拦截并通过一致自检", () => {
+  class Context {
+    _font = "10px sans-serif";
+    get font() { return this._font; } set font(value) { this._font = value; }
+    measureText() { const base = this.font.includes("monospace") ? 100 : this.font.includes("serif") && !this.font.includes("sans-serif") ? 300 : 200; return { width: base + (/"(?:Microsoft YaHei|SimSun|SimHei|MingLiU)"/.test(this.font) ? 15 : 0) }; }
+    fillText() {} strokeText() {}
+  }
+  class HiddenFonts {
+    check() { return true; }
+    load() { return Promise.resolve(["loaded"]); }
+    *values() { yield { family: "Microsoft YaHei" }; yield { family: "Arial" }; }
+    [Symbol.iterator]() { return this.values(); }
+    get size() { return 2; }
+  }
+  const fonts = new HiddenFonts();
+  // 故意不暴露 globalThis.FontFaceSet，模拟 Edge/WebView2 142
+  const context = vm.createContext({
+    CanvasRenderingContext2D: Context,
+    document: { createElement: () => ({ getContext: () => new Context() }), fonts },
+    location: { hostname: "localhost" },
+  });
+  try {
+    const observed = vm.runInContext(runtimePolicyScript({ fontMode: "none", vendorFontLimit: 0 }), context);
+    assert.equal(observed.fontPathsConsistent, true);
+    assert.equal(verifyRuntimePolicy({ fontMode: "none", vendorFontLimit: 0 }, observed), true);
+    assert.equal(fonts.check('72px "Microsoft YaHei"'), false);
+    assert.equal(fonts.check('72px Arial'), true);
+    assert.equal(fonts.size, 1);
+    assert.deepEqual([...fonts].map((f) => f.family), ["Arial"]);
+    vm.runInContext(`(${restoreRuntimePolicy.toString()})()`, context);
+    assert.equal(fonts.check('72px "Microsoft YaHei"'), true);
+    assert.equal(fonts.size, 2);
+  } finally { vm.runInContext(`(${restoreRuntimePolicy.toString()})()`, context); }
+});
+
 test("实际 Chromium 首次页面脚本、刷新、变更、撤销都使用目标接口；本地验证不冒充 Claude 端验证", { timeout: 180000 }, async (t) => {
   // Keep ICE gathering independent of public DNS and STUN availability.
   // A real Binding response also lets the unprotected control prove that the

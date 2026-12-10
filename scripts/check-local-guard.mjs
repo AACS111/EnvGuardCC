@@ -553,6 +553,10 @@ test('Windows 提权工作进程仅首次启动弹窗一次，后续反复启停
 
   await guard.engage();
   await guard.release();
+  await guard.setLockOnExit(false);
+  assert.equal(readLocalGuardSettings(dir).lockOnExit, false);
+  await guard.setLockOnExit(true);
+  assert.equal(readLocalGuardSettings(dir).lockOnExit, true);
   await guard.engage();
   await guard.release();
   await guard.shutdown({ keepEngaged: false });
@@ -611,6 +615,38 @@ test('提权工作进程拒绝无效令牌并在父进程异常退出后自动�
   assert.equal(shutdownCalled, true);
   assert.equal(releasedOnExit, true);
   assert.equal(hasHostsBlock(await readFile(hostsFile, 'utf8')), false);
+});
+
+test('守护进程在父进程退出时采用刚同步的退出锁定设置', { timeout: 5000 }, async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-guard-exit-lock-'));
+  const hostsPath = path.join(dir, 'hosts');
+  const actions = [];
+  let parentAlive = true;
+  let finishShutdown;
+  const shutdown = new Promise(resolve => { finishShutdown = resolve; });
+  const token = 'b'.repeat(64);
+  const worker = createGuardWorkerServer({
+    token, hostsPath, lockOnExit: false, parentPid: 999999, pollIntervalMs: 15,
+    isParentAlive: () => parentAlive,
+    runFirewall: async ({ action }) => { actions.push(action); },
+    onShutdown: finishShutdown,
+  });
+  t.after(async () => {
+    await worker.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const { port } = await worker.listen();
+  const response = await fetch(`http://127.0.0.1:${port}/exit-lock`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-EnvGuard-Worker-Token': token },
+    body: JSON.stringify({ lockOnExit: true }),
+  });
+  assert.deepEqual(await response.json(), { ok: true });
+  assert.deepEqual(actions, [], '更新设置时无需重建系统规则');
+  parentAlive = false;
+  await shutdown;
+  assert.deepEqual(actions, ['engage']);
+  assert.equal(hasHostsBlock(await readFile(hostsPath, 'utf8')), true);
 });
 
 test('门卫优先绑定固定端口，端口被占用时自动回退到随机端口', async (t) => {
@@ -849,11 +885,12 @@ test('开启保护时生成 Claude 与受管浏览器的 UDP 443 (QUIC) 阻断�
   assert.deepEqual(workerCalls.at(-1).quicPrograms, []);
 
   // 开启保护放行：下发 4 条 UDP 443 阻断规则
-  const protectedState = await guard.release({ blockQuic: true });
+  const protectedState = await guard.release({ blockQuic: true, tunOnly: true });
   assert.equal(protectedState.quicBlockedPrograms, 4);
   assert.equal(workerCalls.at(-1).action, 'release');
   assert.equal(workerCalls.at(-1).quicPrograms.length, 4);
   assert.ok(workerCalls.at(-1).quicPrograms.includes('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'));
+  assert.deepEqual(workerCalls.at(-1).tunPrograms, [msixExe, squirrelExe, embeddedCodeExe]);
 
   // 关闭保护回到拦截态：清理 QUIC 规则并切回全阻断
   await guard.engage();
@@ -889,8 +926,66 @@ test('开启保护时生成 Claude 与受管浏览器的 UDP 443 (QUIC) 阻断�
   });
   await service.start('http://localhost:3000');
   assert.equal(releaseArgs.at(-1)?.blockQuic, true);
+  assert.equal(releaseArgs.at(-1)?.tunOnly, true);
   await service.stop({ shutdown: true });
   assert.equal(Boolean(releaseArgs.at(-1)?.blockQuic), false);
+});
+
+test('Windows 先提交 TUN 限定规则，提交失败时保留 hosts 阻断', async (t) => {
+  const program = 'C:\\Apps\\Claude.exe';
+  const options = { action: 'release', tunPrograms: [program], quicPrograms: [program] };
+  const install = `[EnvGuardTunFirewall]::Update([string[]]@('${program}')`;
+  const workerScript = buildFirewallOnlyScript(options);
+  assert.ok(workerScript.includes(install));
+  assert.ok(workerScript.indexOf(install) < workerScript.indexOf('Remove-NetFirewallRule'));
+  const directScript = buildWindowsFirewallScript({ ...options, hostsPath: 'C:\\hosts', hostsContent: '' });
+  assert.ok(directScript.indexOf(install) < directScript.indexOf('WriteAllBytes'));
+  let hosts = applyHostsBlock('');
+  const token = 'a'.repeat(64);
+  const worker = createGuardWorkerServer({
+    token,
+    hostsPath: 'C:\\hosts',
+    readText: async () => hosts,
+    writeText: async (_file, next) => { hosts = next; },
+    runFirewall: async () => { throw new Error('TUN changed'); },
+  });
+  const { port } = await worker.listen(0);
+  t.after(() => worker.close());
+  const result = await fetch(`http://127.0.0.1:${port}/apply`, {
+    method: 'POST', headers: { 'X-EnvGuard-Worker-Token': token },
+    body: JSON.stringify({ ...options, hostsContent: '' }),
+  });
+  assert.equal(result.status, 400);
+  assert.equal((await result.json()).error, 'TUN changed');
+  assert.equal(hasHostsBlock(hosts), true);
+});
+
+test('Windows 已提交的合闸完成后才执行随后请求的放行', async () => {
+  const calls = [];
+  let notifyStarted;
+  let finishEngage;
+  const started = new Promise(resolve => { notifyStarted = resolve; });
+  const finishing = new Promise(resolve => { finishEngage = resolve; });
+  let permitEngage = true;
+  const guard = createLocalGuard({
+    platform: 'win32',
+    findTargets: async () => ({ programs: ['C:\\Apps\\Claude.exe'] }),
+    readText: async () => '',
+    windowsWorker: { async apply({ action }) {
+      if (action === 'engage') {
+        notifyStarted();
+        await finishing;
+      }
+      calls.push(action);
+    } },
+  });
+  const engage = guard.engage({ canEngage: () => permitEngage });
+  await started;
+  permitEngage = false;
+  const release = guard.release();
+  finishEngage();
+  await Promise.all([engage, release]);
+  assert.deepEqual(calls, ['engage', 'release']);
 });
 
 test('Windows 启动时未成功写入系统规则（如取消 UAC）或仅门卫拦截时，关闭应用不触发额外 UAC 授权', async (t) => {
@@ -1129,4 +1224,92 @@ test('开启「退出后保持防误连锁定」后，shutdown 保留 hosts 与�
   await guard.shutdown();
   assert.equal(applied.at(-1)?.action, 'release');
   assert.equal(hasHostsBlock(await readFile(hostsFile, 'utf8')), false);
+});
+
+test('windowsClaudeTargets 覆盖独立版 Claude Code 路径与运行中进程路径，且 engage 脚本包含现存 TCP 断链与动态规则', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-win-targets-extra-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const local = path.join(dir, 'AppData', 'Local');
+  const roaming = path.join(dir, 'AppData', 'Roaming');
+  const localBinExe = path.join(dir, '.local', 'bin', 'claude.exe');
+  const dotClaudeExe = path.join(dir, '.claude', 'local', 'claude.exe');
+  const roamingCodeExe = path.join(roaming, 'Claude', 'claude-code', '2.1.0', 'claude.exe');
+  await mkdir(path.dirname(localBinExe), { recursive: true });
+  await mkdir(path.dirname(dotClaudeExe), { recursive: true });
+  await mkdir(path.dirname(roamingCodeExe), { recursive: true });
+  await writeFile(localBinExe, 'stub');
+  await writeFile(dotClaudeExe, 'stub');
+  await writeFile(roamingCodeExe, 'stub');
+
+  const liveExe = 'D:\\Tools\\CustomClaude\\claude.exe';
+  const result = await windowsClaudeTargets({
+    env: { LOCALAPPDATA: local, APPDATA: roaming },
+    home: dir,
+    exec: async () => ({
+      stdout: JSON.stringify([{ package: '', exe: liveExe }]),
+    }),
+  });
+  assert.ok(result.programs.includes(localBinExe));
+  assert.ok(result.programs.includes(dotClaudeExe));
+  assert.ok(result.programs.includes(roamingCodeExe));
+  assert.ok(result.programs.includes(liveExe));
+
+  const engageScript = buildWindowsFirewallScript({
+    action: 'engage',
+    programs: [localBinExe],
+    hostsPath: 'C:\\Windows\\System32\\drivers\\etc\\hosts',
+    hostsContent: applyHostsBlock(''),
+  });
+  assert.ok(engageScript.includes('EnvGuardCC-LocalGuard-Claude-Live-'));
+  assert.ok(engageScript.includes('iphlpapi.dll'));
+  assert.ok(engageScript.includes('SetTcpEntry'));
+  assert.ok(engageScript.includes('dwState = 12'));
+
+  // 缓存机制：release 已刷新目标列表后，紧急 engage 直接复用缓存不重复扫描；强制刷新时重新扫描
+  const hostsFile = path.join(dir, 'hosts');
+  await writeFile(hostsFile, '127.0.0.1 localhost\n', 'utf8');
+  let findCalls = 0;
+  const guard = createLocalGuard({
+    stateDir: dir,
+    platform: 'win32',
+    hostsPath: hostsFile,
+    findTargets: async () => {
+      findCalls++;
+      return { programs: [localBinExe] };
+    },
+    windowsWorker: {
+      apply: async ({ hostsContent }) => { await writeFile(hostsFile, hostsContent, 'utf8'); },
+      shutdown: async () => {},
+    },
+  });
+  await guard.release({ force: true, blockQuic: true });
+  assert.equal(findCalls, 1);
+  await guard.engage();
+  assert.equal(findCalls, 1, '紧急 engage 应复用已有目标缓存，避免冷启动 PowerShell 扫描');
+  await guard.engage({ preferCachedTargets: false });
+  assert.equal(findCalls, 2, '显式禁用缓存时应重新枚举目标');
+
+  // 回归：hosts 被锁定但防火墙规则已生效时，后续 release({ force: false }) 仍须执行防火墙清理
+  const lockedHostsFile = path.join(dir, 'hosts-locked');
+  await writeFile(lockedHostsFile, '127.0.0.1 localhost\n', 'utf8');
+  const lockActions = [];
+  const lockedGuard = createLocalGuard({
+    stateDir: dir,
+    platform: 'win32',
+    hostsPath: lockedHostsFile,
+    findTargets: async () => ({ programs: [localBinExe] }),
+    windowsWorker: {
+      apply: async ({ action }) => {
+        lockActions.push(action);
+        if (action === 'engage') {
+          throw new Error('Windows 防火墙规则已生效，但写入 hosts 失败（可能被安全软件锁定）：EPERM');
+        }
+      },
+      shutdown: async () => {},
+    },
+  });
+  await assert.rejects(() => lockedGuard.engage(), /防火墙规则已生效/);
+  await lockedGuard.release({ force: false });
+  assert.deepEqual(lockActions, ['engage', 'release']);
 });

@@ -6,10 +6,30 @@ export type HelperCapabilities = { timezoneRead: boolean; timezoneWrite: boolean
 export type HelperSession = { capabilities?: HelperCapabilities; token: string; timezone: string; canRestore: boolean; platform: string; profile?: unknown };
 export const gatewayUrl = `http://127.0.0.1:${runtimePorts?.gateway ?? 3010}`;
 
+export function getRuntimeToken(): string | undefined {
+  if (typeof window === "undefined") return undefined;
+  const token = (window as Window & { __CHECKCC_TOKEN__?: string }).__CHECKCC_TOKEN__;
+  return typeof token === "string" && token.length > 0 ? token : undefined;
+}
+
+export function gatewayHeaders(extra?: Record<string, string>): Record<string, string> {
+  const token = getRuntimeToken();
+  return {
+    "X-CheckCC-Client": "gateway-ui",
+    ...(token ? { "X-CheckCC-Token": token } : {}),
+    ...(extra ?? {}),
+  };
+}
+
 export async function helperRequest<T = HelperSession>(path: string, token?: string, body?: object): Promise<T> {
+  const effectiveToken = token ?? getRuntimeToken();
   const response = await fetch(`${helperUrl}${path}`, {
     method: body ? "POST" : "GET",
-    headers: { "X-CheckCC-Client": "repair-ui", ...(body ? { "Content-Type": "application/json", "X-CheckCC-Token": token ?? "" } : {}) },
+    headers: {
+      "X-CheckCC-Client": "repair-ui",
+      ...(effectiveToken ? { "X-CheckCC-Token": effectiveToken } : {}),
+      ...(body ? { "Content-Type": "application/json", "X-CheckCC-Token": effectiveToken ?? "" } : {}),
+    },
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(body ? (path.startsWith("/timezone") ? 120000 : 45000) : 8000),
     cache: "no-store",

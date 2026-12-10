@@ -4,19 +4,44 @@
 // 同时监听父进程存活，父进程异常退出时自动清理 hosts 区块与防火墙规则并退出。
 
 import http from 'node:http';
-import { execFile } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
-import { windowsSystemExecutable } from './windows-timezone.mjs';
-import { buildWindowsFirewallRules, formatPowerShellExecError, stripHostsBlock, hasHostsBlock } from './local-guard.mjs';
+import { applyHostsBlock, buildWindowsFirewallRules, GUARD_END_MARKER, GUARD_START_MARKER, stripHostsBlock, hasHostsBlock, runPowerShellScriptViaStdin } from './local-guard.mjs';
 import { readWindowsFirewallDrops } from './session-monitor.mjs';
 
-const execFileAsync = promisify(execFile);
 const MAX_BODY_BYTES = 512 * 1024;
 const PARENT_POLL_MS = 2000;
+const DEFAULT_WINDOWS_HOSTS_PATH = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts');
+const SAFE_INFO_FILE_PATTERN = /^guard-worker-[a-f0-9-]+\.info\.json$/i;
+const SAFE_DOMAIN_PATTERN = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i;
+
+function extractValidatedGuardDomains(hostsContent) {
+  if (typeof hostsContent !== 'string') return null;
+  const startIdx = hostsContent.indexOf(GUARD_START_MARKER);
+  const endIdx = hostsContent.indexOf(GUARD_END_MARKER);
+  if (startIdx < 0 || endIdx <= startIdx) return null;
+  const body = hostsContent.slice(startIdx + GUARD_START_MARKER.length, endIdx);
+  const domains = new Set();
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = /^(?:0\.0\.0\.0|::)\s+(\S+)$/.exec(line);
+    if (!match || !SAFE_DOMAIN_PATTERN.test(match[1])) {
+      throw new Error('hosts 受管区块包含非法条目，已拒绝写入。');
+    }
+    domains.add(match[1].toLowerCase());
+  }
+  return [...domains];
+}
+
+export function isAllowedWorkerInfoFile(configPath, infoFile) {
+  if (typeof configPath !== 'string' || typeof infoFile !== 'string' || !infoFile) return false;
+  const resolvedConfigDir = path.resolve(path.dirname(configPath));
+  const resolvedInfo = path.resolve(infoFile);
+  return path.dirname(resolvedInfo) === resolvedConfigDir && SAFE_INFO_FILE_PATTERN.test(path.basename(resolvedInfo));
+}
 
 function sanitizePrograms(list) {
   return Array.isArray(list)
@@ -24,8 +49,8 @@ function sanitizePrograms(list) {
     : [];
 }
 
-export function buildFirewallOnlyScript({ action, programs = [], quicPrograms = [], blockStunDnsUdp = true, blockIpv6 = true }) {
-  return ['$ErrorActionPreference = "Stop"', ...buildWindowsFirewallRules({ action, programs, quicPrograms, blockStunDnsUdp, blockIpv6 })].join('\r\n') + '\r\n';
+export function buildFirewallOnlyScript({ action, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true }) {
+  return ['$ErrorActionPreference = "Stop"', ...buildWindowsFirewallRules({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6 })].join('\r\n') + '\r\n';
 }
 
 function isProcessAlive(pid) {
@@ -61,23 +86,16 @@ export function createGuardWorkerServer({
   token,
   hostsPath,
   parentPid = null,
+  lockOnExit = false,
   readText = (file) => readFile(file, 'utf8'),
   writeText = (file, content) => writeFile(file, content, 'utf8'),
-  runFirewall = async ({ action, programs, quicPrograms = [], blockStunDnsUdp = true, blockIpv6 = true }) => {
-    const psExe = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
-    const script = buildFirewallOnlyScript({ action, programs, quicPrograms, blockStunDnsUdp, blockIpv6 });
-    const encoded = Buffer.from(script, 'utf16le').toString('base64');
-    try {
-      await execFileAsync(psExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
-        windowsHide: true,
-        timeout: 30000,
-      });
-    } catch (error) {
-      throw new Error(formatPowerShellExecError(error, {
-        actionLabel: '更新 Windows 防火墙规则',
-        timeoutMessage: '更新 Windows 防火墙规则超时，请重试。',
-      }));
-    }
+  runFirewall = async ({ action, programs, quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true }) => {
+    const script = buildFirewallOnlyScript({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6 });
+    await runPowerShellScriptViaStdin(script, {
+      timeout: 30000,
+      actionLabel: '更新 Windows 防火墙规则',
+      timeoutMessage: '更新 Windows 防火墙规则超时，请重试。',
+    });
   },
   isParentAlive = isProcessAlive,
   pollIntervalMs = PARENT_POLL_MS,
@@ -94,6 +112,12 @@ export function createGuardWorkerServer({
   let busy = Promise.resolve();
   let closing = false;
   let parentTimer = null;
+  let keepLockedOnParentExit = lockOnExit === true;
+  let lastAction = null;
+  let lastKnownPrograms = [];
+  let lastKnownDomains = [];
+  let lastBlockStunDnsUdp = true;
+  let lastBlockIpv6 = true;
 
   const serialize = (task) => {
     const next = busy.then(task, task);
@@ -101,7 +125,7 @@ export function createGuardWorkerServer({
     return next;
   };
 
-  async function applyOperation({ action, hostsContent, programs = [], quicPrograms = [], blockStunDnsUdp = true, blockIpv6 = true }) {
+  async function applyOperation({ action, hostsContent, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true, lockOnExit: nextLockOnExit }) {
     if (action !== 'engage' && action !== 'release') {
       throw new Error('不支持的防误连操作。');
     }
@@ -110,14 +134,97 @@ export function createGuardWorkerServer({
     }
     const safePrograms = sanitizePrograms(programs);
     const safeQuicPrograms = sanitizePrograms(quicPrograms);
-    await writeText(hostsPath, hostsContent);
-    await runFirewall({
+    const safeTunPrograms = tunPrograms === null ? null : sanitizePrograms(tunPrograms);
+    if (tunPrograms !== null && (action !== 'release' || !Array.isArray(tunPrograms) || safeTunPrograms.length !== tunPrograms.length)) {
+      throw new Error('TUN 防误连程序列表无效。');
+    }
+    if (typeof nextLockOnExit === 'boolean') {
+      keepLockedOnParentExit = nextLockOnExit;
+    }
+    const trackedPrograms = action === 'engage'
+      ? safePrograms
+      : (Array.isArray(safeTunPrograms) && safeTunPrograms.length > 0 ? safeTunPrograms : safeQuicPrograms);
+    if (trackedPrograms.length > 0) {
+      lastKnownPrograms = trackedPrograms;
+    }
+    lastBlockStunDnsUdp = blockStunDnsUdp !== false;
+    lastBlockIpv6 = blockIpv6 !== false;
+
+    const applyFirewall = () => runFirewall({
       action,
       programs: action === 'engage' ? safePrograms : [],
       quicPrograms: action === 'release' ? safeQuicPrograms : [],
+      ...(safeTunPrograms === null ? {} : { tunPrograms: safeTunPrograms }),
       blockStunDnsUdp: blockStunDnsUdp !== false,
       blockIpv6: blockIpv6 !== false,
     });
+    // Keep the hosts block if the route cannot be verified or WFP rejects the policy.
+    if (safeTunPrograms !== null) await applyFirewall();
+
+    let nextHostsContent;
+    let existingHosts = '';
+    let hostsError = null;
+    try {
+      existingHosts = await readText(hostsPath);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') hostsError = error;
+    }
+
+    if (!hostsError) {
+      if (action === 'engage') {
+        const domains = extractValidatedGuardDomains(hostsContent);
+        if (!domains || domains.length === 0) {
+          throw new Error('hosts 内容缺少合法的 EnvGuardCC 受管区块。');
+        }
+        lastKnownDomains = domains;
+        nextHostsContent = applyHostsBlock(existingHosts, domains);
+      } else {
+        nextHostsContent = stripHostsBlock(existingHosts);
+      }
+      if (nextHostsContent !== existingHosts) {
+        try {
+          await writeText(hostsPath, nextHostsContent);
+        } catch (error) {
+          hostsError = error;
+        }
+      }
+    }
+
+    // 即使 hosts 被安全软件（如火绒）锁定，也必须继续下发 Windows 防火墙规则，不能连带跳过网络层阻断。
+    if (safeTunPrograms === null) await applyFirewall();
+    lastAction = action;
+
+    if (hostsError) {
+      throw new Error(`Windows 防火墙规则已生效，但写入 hosts 失败（可能被安全软件锁定）：${hostsError?.message || hostsError}`);
+    }
+  }
+
+  async function engageOnParentCrash() {
+    if (lastAction === 'engage') return;
+    try {
+      let existing = '';
+      try {
+        existing = await readText(hostsPath);
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
+      if (!hasHostsBlock(existing)) {
+        await writeText(hostsPath, applyHostsBlock(existing, lastKnownDomains.length ? lastKnownDomains : undefined));
+      }
+    } catch {
+      // hosts 写入失败时仍继续下发防火墙全阻断规则
+    }
+    try {
+      await runFirewall({
+        action: 'engage',
+        programs: lastKnownPrograms,
+        quicPrograms: [],
+        blockStunDnsUdp: lastBlockStunDnsUdp,
+        blockIpv6: lastBlockIpv6,
+      });
+    } catch {
+      // 忽略异常确保工作进程能完成退出
+    }
   }
 
   async function releaseAllSafe() {
@@ -170,6 +277,18 @@ export function createGuardWorkerServer({
       }
     }
 
+    if (req.method === 'POST' && req.url === '/exit-lock') {
+      if (closing) return send(503, { error: '工作进程正在关闭。' });
+      try {
+        const { lockOnExit } = await readJsonBody(req);
+        if (typeof lockOnExit !== 'boolean') return send(400, { error: '退出锁定必须是布尔值。' });
+        await serialize(() => { keepLockedOnParentExit = lockOnExit; });
+        return send(200, { ok: true });
+      } catch (error) {
+        return send(400, { error: error?.message || '无法更新退出锁定。' });
+      }
+    }
+
     if (req.method === 'POST' && req.url === '/apply') {
       if (closing) return send(503, { error: '工作进程正在关闭。' });
       try {
@@ -218,7 +337,7 @@ export function createGuardWorkerServer({
       if (!isParentAlive(parentPid)) {
         closing = true;
         stopParentWatch();
-        void serialize(() => releaseAllSafe()).finally(() => {
+        void serialize(() => (keepLockedOnParentExit ? engageOnParentCrash() : releaseAllSafe())).finally(() => {
           server.closeAllConnections?.();
           server.close(() => {
             onShutdown?.();
@@ -258,15 +377,20 @@ async function runCli() {
   const raw = await readFile(configPath, 'utf8');
   await rm(configPath, { force: true }).catch(() => {});
   const config = JSON.parse(raw);
-  const { token, hostsPath, parentPid, infoFile } = config;
+  const { token, parentPid, infoFile } = config;
+  // 提权工作进程固定操作 Windows 系统 hosts，绝不信任非提权配置文件传入的任意路径。
   const worker = createGuardWorkerServer({
     token,
-    hostsPath,
+    hostsPath: DEFAULT_WINDOWS_HOSTS_PATH,
     parentPid,
     onShutdown: () => process.exit(0),
   });
   const { port } = await worker.listen(0);
   if (infoFile) {
+    if (!isAllowedWorkerInfoFile(configPath, infoFile)) {
+      await worker.close();
+      throw new Error('非法的 infoFile 路径，已拒绝写入。');
+    }
     await writeFile(infoFile, JSON.stringify({ port, pid: process.pid }), { mode: 0o600 });
   }
   const shutdownNow = () => {

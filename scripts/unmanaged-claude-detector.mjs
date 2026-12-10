@@ -4,13 +4,14 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-const CLAUDE_CLI_PATH_PATTERN = /(?:^|[\\/])(?:\.claude|\.local[\\/]bin|claude-code|@anthropic-ai|node_modules[\\/]@anthropic-ai)(?:[\\/]|$)/i;
+export const CLAUDE_CLI_PATH_PATTERN = /(?:^|[\\/])(?:\.claude|\.local[\\/]bin|claude-code|@anthropic-ai|node_modules[\\/]@anthropic-ai)(?:[\\/]|$)/i;
 const ELECTRON_SUBPROCESS_PATTERN = /(?:^|\s)--type=/i;
 const ZH_CN_LANG_PATTERN = /(?:^|\s)--lang(?:=|\s+)["']?zh(?:[-_]cn|[-_]hans)?\b/i;
 
 function emptyResult() {
   return {
     detected: false,
+    desktopRunning: false,
     hasZhCnLang: false,
     count: 0,
     pids: [],
@@ -27,6 +28,7 @@ function getManagedProfilePrefixes(stateDir) {
   return [
     normalizePathForMatch(join(stateDir, 'managed-claude-desktop')),
     normalizePathForMatch(join(stateDir, 'protected-desktop')),
+    normalizePathForMatch(join(stateDir, 'profiles')),
   ];
 }
 
@@ -115,7 +117,7 @@ export function inspectClaudeProcesses(rows, { stateDir = '', managedPids = [] }
   const candidatePids = new Set(desktopRootCandidates.map((row) => row.pid));
   const unmanagedRoots = desktopRootCandidates.filter((row) => !candidatePids.has(row.parentPid));
 
-  if (unmanagedRoots.length === 0) return emptyResult();
+  if (unmanagedRoots.length === 0) return { ...emptyResult(), desktopRunning: allDesktopRows.length > 0 };
 
   const zhCnDetected = allDesktopRows.some(
     (row) => !managedSet.has(row.pid) && ZH_CN_LANG_PATTERN.test(row.commandLine),
@@ -128,6 +130,7 @@ export function inspectClaudeProcesses(rows, { stateDir = '', managedPids = [] }
 
   return {
     detected: true,
+    desktopRunning: true,
     hasZhCnLang: zhCnDetected,
     count: unmanagedRoots.length,
     pids,
@@ -173,8 +176,19 @@ export async function detectUnmanagedClaudeDesktop({
   }
 
   try {
-    const script =
-      "Get-CimInstance Win32_Process -Filter \"Name='Claude.exe'\" | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress";
+    const script = `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$session = (Get-Process -Id $PID).SessionId
+$items = @(
+  try {
+    Get-CimInstance Win32_Process -Filter "Name='Claude.exe' AND SessionId=$session" -ErrorAction Stop |
+      Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine
+  } catch {
+    Get-Process -Name Claude -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session } |
+      ForEach-Object { @{ ProcessId = $_.Id; Name = 'Claude.exe'; ExecutablePath = $_.Path } }
+  }
+)
+ConvertTo-Json -InputObject $items -Compress`;
     const result = await run('powershell.exe', [
       '-NoProfile',
       '-NonInteractive',
@@ -197,6 +211,7 @@ export function createUnmanagedClaudeStatusReader(read, { now = () => Date.now()
   let cached = emptyResult();
   let cachedAt = 0;
   let pending = null;
+  let revision = 0;
 
   return {
     peek() {
@@ -204,22 +219,25 @@ export function createUnmanagedClaudeStatusReader(read, { now = () => Date.now()
     },
     invalidate() {
       cachedAt = 0;
+      revision++;
+      pending = null;
     },
     async read({ force = false } = {}) {
       if (!force && cachedAt > 0 && now() - cachedAt < intervalMs) {
         return cached;
       }
       if (pending) return pending;
+      const currentRevision = revision;
       pending = (async () => {
         try {
           const next = await read();
-          cached = next && typeof next === 'object' ? next : emptyResult();
-          cachedAt = now();
-          return cached;
+          const result = next && typeof next === 'object' ? next : emptyResult();
+          if (currentRevision === revision) { cached = result; cachedAt = now(); }
+          return result;
         } catch {
           return cached;
         } finally {
-          pending = null;
+          if (currentRevision === revision) pending = null;
         }
       })();
       return pending;

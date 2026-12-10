@@ -2,6 +2,7 @@
 import Image from 'next/image';
 import { DocumentationDialog } from './DocumentationDialog';
 import { HealthReportDialog } from './HealthReportDialog';
+import { MonitorHistoryDialog } from './MonitorHistoryDialog';
 import { AppUpdateNotice } from './AppUpdateNotice';
 import { WorkspaceIcon, type WorkspaceIconName } from './WorkspaceIcon';
 import { WorkspaceSettingsDialog } from './WorkspaceSettingsDialog';
@@ -186,10 +187,12 @@ export function ProtectionWorkspace(props: Props) {
   const accountMenuRef = useRef<HTMLDivElement>(null);
   const [exitPolicy, setExitPolicy] = useState<ExitPolicyConfig | null>(null);
   const [confirmingAnchor, setConfirmingAnchor] = useState(false);
+  const [anchorError, setAnchorError] = useState('');
   const [docsOpen, setDocsOpen] = useState(false);
   const [subscriptionOpen, setSubscriptionOpen] = useState(false);
   const [vpsOpen, setVpsOpen] = useState(false);
   const [healthOpen, setHealthOpen] = useState(false);
+  const [monitorHistoryOpen, setMonitorHistoryOpen] = useState(false);
   const [healthLoading, setHealthLoading] = useState(false);
   const [healthError, setHealthError] = useState('');
   const [healthData, setHealthData] = useState<HealthReportResponse | null>(null);
@@ -233,10 +236,13 @@ export function ProtectionWorkspace(props: Props) {
   const handleConfirmAnchorFromBanner = async () => {
     if (confirmingAnchor) return;
     setConfirmingAnchor(true);
+    setAnchorError('');
     try {
       const updated = await confirmExitAnchorRequest();
       setExitPolicy(updated);
       props.onProxyChanged();
+    } catch (failure) {
+      setAnchorError(failure instanceof Error ? failure.message : String(failure));
     } finally {
       setConfirmingAnchor(false);
     }
@@ -553,6 +559,7 @@ export function ProtectionWorkspace(props: Props) {
                 {text('出口锚定设置', 'Exit Policy Settings')}
               </button>
             </div>
+            {anchorError && <p className="workspace-state" style={{ margin: '8px 0 0' }} role="alert">{anchorError}</p>}
           </div>
         )}
         <header className="workspace-page-heading">
@@ -904,7 +911,12 @@ export function ProtectionWorkspace(props: Props) {
               </div>
             )}
             <div className="workspace-monitor-timeline">
-              <h3>{text('近期监测事件', 'Recent monitoring events')}</h3>
+              <div className="workspace-monitor-timeline__heading">
+                <h3>{text('近期监测事件', 'Recent monitoring events')}</h3>
+                <button type="button" className="repair-button" aria-haspopup="dialog" onClick={() => setMonitorHistoryOpen(true)}>
+                  {text('查看历史记录', 'View history')}
+                </button>
+              </div>
               {monitor?.recentEvents.length ? (
                 <ol className="workspace-monitor-events">
                   {monitor.recentEvents.slice(0, 30).map((event) => (
@@ -966,6 +978,7 @@ export function ProtectionWorkspace(props: Props) {
     {docsOpen && <DocumentationDialog locale={locale} onClose={() => setDocsOpen(false)} />}
     {subscriptionOpen && <ClaudeSubscriptionDialog locale={locale} onClose={() => setSubscriptionOpen(false)} />}
     {vpsOpen && <VpsRecommendDialog locale={locale} onClose={() => setVpsOpen(false)} />}
+    {monitorHistoryOpen && <MonitorHistoryDialog locale={locale} onClose={() => setMonitorHistoryOpen(false)} />}
     {healthOpen && <HealthReportDialog locale={locale} loading={healthLoading} error={healthError} data={healthData} onReportUpdated={handleAccountCheckUpdated} onRefresh={() => void runHealthCheck()} onClose={() => setHealthOpen(false)} />}
   </section>;
 }

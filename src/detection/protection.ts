@@ -1,4 +1,4 @@
-import { helperRequest, helperUrl } from './local-helper';
+import { getRuntimeToken, helperRequest, helperUrl } from './local-helper';
 
 export type ProtectionTarget = { ip: string; countryCode: string; countryName: string; city: string | null; timezone: string | null; windowsTimezone: string | null; language: string; locale: string };
 export type ProtectionReport = {
@@ -20,7 +20,8 @@ export type ProtectionReport = {
 };
 
 export async function protectionRequest(action?: string, data: object = {}, signal?: AbortSignal): Promise<ProtectionReport> {
-  const session = action ? await helperRequest('/session?tokenOnly=1') : null;
+  const injectedToken = getRuntimeToken();
+  const token = action ? (injectedToken ?? (await helperRequest('/session?tokenOnly=1')).token) : injectedToken;
   const controller = new AbortController();
   const abort = () => controller.abort(signal?.reason);
   signal?.addEventListener('abort', abort, { once: true });
@@ -29,7 +30,7 @@ export async function protectionRequest(action?: string, data: object = {}, sign
   try {
     const response = await fetch(`${helperUrl}/protection`, {
       method: action ? 'POST' : 'GET',
-      headers: { 'X-CheckCC-Client': 'repair-ui', ...(session ? { 'Content-Type': 'application/json', 'X-CheckCC-Token': session.token } : {}) },
+      headers: { 'X-CheckCC-Client': 'repair-ui', ...(token ? { 'X-CheckCC-Token': token } : {}), ...(action ? { 'Content-Type': 'application/json' } : {}) },
       body: action ? JSON.stringify({ action, ...data }) : undefined,
       signal: controller.signal, cache: 'no-store',
     });

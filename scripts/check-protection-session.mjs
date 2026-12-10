@@ -675,3 +675,20 @@ test('固定出口在 Claude 不支持地区时拒绝启动，且不写入任何
   assert.equal(service.report().enabled, false);
   assert.match(service.report().issues.join(), /Claude 不支持的地区：CN/);
 });
+
+test('ProtectionSession.recover() 隔离结构非法的会话文件（如 {} 或 []），不陷入 restore_failed', async t => {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'checkcc-bad-session-shape-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  await writeFile(path.join(stateDir, 'protection-session.json'), '{}', 'utf8');
+  const session = new ProtectionSession({
+    stateDir,
+    snapshot: async () => ({}),
+    apply: async () => [],
+    restore: async () => [],
+    detect: async () => ({}),
+    test: async () => ({}),
+  });
+  const report = await session.recover();
+  assert.equal(report.phase, 'idle');
+  assert.equal(session.pending, null);
+});

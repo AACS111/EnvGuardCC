@@ -31,8 +31,14 @@ export class ProtectionSession {
   report() { return structuredClone({ ...this.state, desiredEnabled: this.desiredEnabled, intervalMs: this.intervalMs, testing: this.testing, ...(this.tunStatus ? { tun: this.tunStatus() } : {}) }); }
   async savePreference(enabled, { monitoring = this.state.monitoring, intervalMs = this.intervalMs } = {}) {
     await mkdir(path.dirname(this.preferenceFile), { recursive: true });
-    await writeFile(this.preferenceFile + '.tmp', JSON.stringify({ enabled, monitoring, intervalMs }), { mode: 0o600 });
-    await rename(this.preferenceFile + '.tmp', this.preferenceFile);
+    const tmp = `${this.preferenceFile}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(tmp, JSON.stringify({ enabled, monitoring, intervalMs }), { mode: 0o600 });
+      await rename(tmp, this.preferenceFile);
+    } catch (error) {
+      await rm(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
     this.desiredEnabled = enabled;
     this.state.monitoring = monitoring;
     this.intervalMs = intervalMs;
@@ -43,8 +49,14 @@ export class ProtectionSession {
   }
   async persist() {
     await mkdir(path.dirname(this.file), { recursive: true });
-    await writeFile(this.file + '.tmp', JSON.stringify(this.pending), { mode: 0o600 });
-    await rename(this.file + '.tmp', this.file);
+    const tmp = `${this.file}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(tmp, JSON.stringify(this.pending), { mode: 0o600 });
+      await rename(tmp, this.file);
+    } catch (error) {
+      await rm(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
   }
   updateIssues(issues) {
     if (!this.state.enabled || !['active', 'partial'].includes(this.state.phase)) return;
@@ -57,16 +69,45 @@ export class ProtectionSession {
     this.queue = next.catch(() => {});
     return next;
   }
+  async quarantineCorruptedFile(filePath, label) {
+    const backup = `${filePath}.corrupted.${Date.now()}.bak`;
+    await rename(filePath, backup).catch(async () => {
+      await rm(filePath, { force: true }).catch(() => {});
+    });
+    this.event(`检测到损坏的${label}文件，已隔离备份并降级启动`);
+  }
   async recover() {
     try {
       const saved = JSON.parse(await readFile(this.preferenceFile, 'utf8'));
-      this.desiredEnabled = saved.enabled === true;
-      if (typeof saved.monitoring === 'boolean') this.state.monitoring = saved.monitoring;
-      if (Number.isInteger(saved.intervalMs) && saved.intervalMs >= 30000 && saved.intervalMs <= 600000) this.intervalMs = saved.intervalMs;
+      if (saved && typeof saved === 'object') {
+        this.desiredEnabled = saved.enabled === true;
+        if (typeof saved.monitoring === 'boolean') this.state.monitoring = saved.monitoring;
+        if (Number.isInteger(saved.intervalMs) && saved.intervalMs >= 30000 && saved.intervalMs <= 600000) this.intervalMs = saved.intervalMs;
+      }
     }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
-    try { this.pending = JSON.parse(await readFile(this.file, 'utf8')); }
-    catch (error) { if (error.code === 'ENOENT') return this.report(); throw error; }
+    catch (error) {
+      if (error.code === 'ENOENT') { /* fresh start */ }
+      else if (error instanceof SyntaxError) await this.quarantineCorruptedFile(this.preferenceFile, '保护偏好配置');
+      else throw error;
+    }
+    try {
+      const parsed = JSON.parse(await readFile(this.file, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !parsed.baseline || typeof parsed.baseline !== 'object' || Array.isArray(parsed.baseline)) {
+        await this.quarantineCorruptedFile(this.file, '保护会话快照');
+        this.pending = null;
+        return this.report();
+      }
+      this.pending = parsed;
+    }
+    catch (error) {
+      if (error.code === 'ENOENT') return this.report();
+      if (error instanceof SyntaxError) {
+        await this.quarantineCorruptedFile(this.file, '保护会话快照');
+        this.pending = null;
+        return this.report();
+      }
+      throw error;
+    }
     if (this.pending) { this.event('检测到未恢复的配置，正在自动恢复'); await this.stop({ shutdown: true }); }
     return this.report();
   }

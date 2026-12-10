@@ -11,6 +11,42 @@ const listen = (server) => new Promise((resolve) => server.listen(0, "127.0.0.1"
 const close = (server) => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); });
 const ui = { Origin: "http://localhost:3000", "X-CheckCC-Client": "gateway-ui" };
 
+test("public direct forwarding waits for verified routing and drops an active stream on TUN loss", async (t) => {
+  let ready = false;
+  const upstream = http.createServer((_request, response) => {
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write("data: first\n\n");
+  });
+  const localUpstream = await listen(upstream);
+  t.after(() => close(upstream));
+  const publicUpstream = "http://192.0.2.1";
+  const request = http.request;
+  const direct = t.mock.method(http, "request", (url, options, callback) => {
+    assert.equal(url.origin, publicUpstream);
+    assert.equal(options.agent, false);
+    return request(new URL(url.pathname, localUpstream), options, callback);
+  });
+  const gateway = createGateway({ upstreamBase: publicUpstream, isTunReady: () => ready, selectProxy: () => null });
+  const url = await listen(gateway);
+  t.after(() => close(gateway));
+  const denied = await fetch(url + "/v1/messages");
+  assert.equal(denied.status, 503);
+  assert.equal((await denied.json()).code, "TUN_NOT_READY");
+  const status = await fetch(url + "/__checkcc/status", { headers: ui }).then(response => response.json());
+  assert.equal(status.transport, "unavailable");
+  assert.equal(direct.mock.callCount(), 0);
+
+  ready = true;
+  const response = await fetch(url + "/v1/messages", { signal: AbortSignal.timeout(5000) });
+  const reader = response.body.getReader();
+  assert.equal(Buffer.from((await reader.read()).value).toString(), "data: first\n\n");
+  ready = false;
+  gateway.dropDirectConnections();
+  await assert.rejects(reader.read(), { name: "TypeError" });
+  assert.equal((await fetch(url + "/v1/messages")).status, 503);
+  assert.equal(direct.mock.callCount(), 1);
+});
+
 test("real forwarding, profile reload, CORS, diagnostics isolation and secret redaction", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "checkcc-gateway-test-"));
   const profileFile = path.join(directory, "profile.json");
@@ -155,7 +191,7 @@ test("optimization configures the gateway without the timezone helper and switch
 
 test("诊断接口附带出口历史，且不因历史文件缺失而失败", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "checkcc-exithist-"));
-  const gateway = createGateway({ collect: async () => ({ exit: { primary: { ip: "8.8.8.8", countryCode: "US" }, sources: [] } }), stateDir: directory });
+  const gateway = createGateway({ collect: async () => ({ exit: { primary: { ip: "8.8.8.8", countryCode: "US" }, sources: [] } }), stateDir: directory, isTunReady: () => true });
   const url = await listen(gateway);
   try {
     for (const expected of [0, 0]) {

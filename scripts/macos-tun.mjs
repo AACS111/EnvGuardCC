@@ -10,15 +10,23 @@ const routeTargets = ['1.1.1.1', '208.67.222.222'];
 export async function readMacTunRoutes({ run = runCommand } = {}) {
   const interfaces = new Set();
   for (const target of routeTargets) {
-    const { stdout } = await run('/sbin/route', ['-n', 'get', '-inet', target], { encoding: 'utf8', timeout: 4000 });
+    let stdout = '';
+    try {
+      ({ stdout } = await run('/sbin/route', ['-n', 'get', '-inet', target], { encoding: 'utf8', timeout: 4000 }));
+    } catch (error) {
+      const text = [error?.stderr, error?.stdout, error?.message].filter(Boolean).join('\n');
+      if (/not in table/i.test(text)) return false;
+      throw error;
+    }
     const name = stdout.match(/^\s*interface:\s*(\S+)\s*$/m)?.[1];
     const flags = stdout.match(/^\s*flags:\s*<([^>]+)>/m)?.[1].split(',') ?? [];
     if (!/^utun\d+$/.test(name ?? '') || !flags.includes('UP') || flags.some(flag => ['REJECT', 'BLACKHOLE'].includes(flag))) return false;
     interfaces.add(name);
   }
+  if (interfaces.size !== 1) return false;
   for (const name of interfaces) {
     const { stdout } = await run('/sbin/ifconfig', [name], { encoding: 'utf8', timeout: 4000 });
-    const flags = stdout.match(new RegExp(`^${name}: flags=\\d+<([^>]+)>`, 'm'))?.[1].split(',') ?? [];
+    const flags = stdout.match(new RegExp(`^${name}: flags=[0-9a-f]+<([^>]+)>`, 'im'))?.[1].split(',') ?? [];
     if (!['UP', 'RUNNING', 'POINTOPOINT'].every(flag => flags.includes(flag))) return false;
   }
   return true;

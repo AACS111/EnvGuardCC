@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createProtocol } from './protocol.mjs';
@@ -93,7 +94,8 @@ const reset = createClaudeReset({
   stateDir: process.env.CHECKCC_STATE_DIR || '',
   trash: target => native('trash', { path: target }),
 });
-const headers = { Origin: origin, 'X-CheckCC-Client': 'repair-ui' };
+const authToken = randomBytes(32).toString('hex');
+const headers = { Origin: origin, 'X-CheckCC-Client': 'repair-ui', 'X-CheckCC-Token': authToken };
 async function report(powerOnly = false) {
   const endpoint = powerOnly ? '/protection?powerOnly=1' : '/protection';
   const response = await fetch(helper.url + endpoint, { headers, signal: AbortSignal.timeout(5000) });
@@ -142,12 +144,10 @@ async function dispatch(method, params) {
   if (stopping) throw new Error('应用正在退出。');
   if (method === 'powerSuspend' || method === 'powerWake') {
     if (!helper?.url) return { ok: false };
-    const sessionRes = await fetch(helper.url + '/session?tokenOnly=1', { headers, signal: AbortSignal.timeout(5000) });
-    const { token } = await sessionRes.json();
     const action = method === 'powerSuspend' ? 'power-suspend' : 'power-wake';
     const res = await fetch(helper.url + '/protection', {
       method: 'POST',
-      headers: { ...headers, 'Content-Type': 'application/json', 'X-CheckCC-Token': token },
+      headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ action }),
       signal: AbortSignal.timeout(30000),
     });
@@ -252,18 +252,12 @@ async function dispatch(method, params) {
     // 清理完成后同步清空旧监测黑匣子，避免切新号后旧账号哈希/告警残留在复盘报告中
     try {
       if (helper?.url) {
-        const sessionRes = await fetch(helper.url + '/session?tokenOnly=1', { headers, signal: AbortSignal.timeout(4000) });
-        if (sessionRes.ok) {
-          const { token } = await sessionRes.json();
-          if (token) {
-            await fetch(helper.url + '/session-monitor/reset', {
-              method: 'POST',
-              headers: { ...headers, 'Content-Type': 'application/json', 'X-CheckCC-Token': token },
-              body: JSON.stringify({ reason: 'claude_reset' }),
-              signal: AbortSignal.timeout(4000),
-            }).catch(() => {});
-          }
-        }
+        await fetch(helper.url + '/session-monitor/reset', {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason: 'claude_reset' }),
+          signal: AbortSignal.timeout(4000),
+        }).catch(() => {});
       }
     } catch {
       // 监测重置失败不影响主清理结果
@@ -280,12 +274,26 @@ try {
   if (!devURL) login = await native('get_login');
   settings = await store.load();
   const { createGateway } = await import('../scripts/claude-gateway.mjs');
-  gateway = createGateway();
+  let tunReadyFn = () => false;
+  let canForwardDirectFn = () => false;
+  gateway = createGateway({
+    authToken,
+    allowedOrigin: () => origin,
+    isTunReady: () => tunReadyFn(),
+    canForwardDirect: () => canForwardDirectFn(),
+  });
   await new Promise((resolve, reject) => { gateway.once('error', reject); gateway.listen(devURL ? 3010 : 0, '127.0.0.1', resolve); });
   process.env.CHECKCC_GATEWAY_URL = `http://127.0.0.1:${gateway.address().port}`;
   const { startRepairHelper } = await import('../scripts/local-repair.mjs');
-  helper = await startRepairHelper(devURL ? 3001 : 0);
+  helper = await startRepairHelper(devURL ? 3001 : 0, {
+    authToken,
+    allowedOrigin: () => origin,
+    requireAuthToken: true,
+    onTunDropped: () => gateway.dropDirectConnections(),
+  });
   if (!helper.server) { helper = null; throw new Error('本机助手端口已被占用，请先退出旧服务。'); }
+  if (typeof helper.isTunReady === 'function') tunReadyFn = helper.isTunReady;
+  if (typeof helper.canForwardDirect === 'function') canForwardDirectFn = helper.canForwardDirect;
   const ports = { helper: helper.server.address().port, gateway: gateway.address().port };
   if (!devURL) {
     site = await startSite(path.join(root, 'out'), ports, sitePort).catch(async error => {
@@ -301,7 +309,7 @@ try {
   }
   // 页面能访问就先出窗口：应用启动保护可能需要等待出口验证，
   // 不能把它们挡在窗口前面，否则用户看到托盘图标却半分钟没有界面。
-  protocol.send({ type: 'ready', url: origin, ports });
+  protocol.send({ type: 'ready', url: origin, ports, token: authToken });
   finishStartup();
   servicesReady = startServices().catch(error => console.error('[desktop] 后台启动未完成：', error.message));
 } catch (error) {
@@ -314,9 +322,6 @@ try {
 
 // 「应用启动保护」放在窗口之后执行；出错只记录真实原因，页面会按时轮询到。
 async function startServices() {
-  await startDesktopServices({ autoStartProtection: settings.autoStartProtection,
-    stopping: () => stopping, configureProtection: applyStartupProtection });
-  if (stopping) return;
   let powerInFlight = false;
   let lastPowerEnabled = null;
   const syncPower = () => {
@@ -333,18 +338,23 @@ async function startServices() {
       .catch(() => {})
       .finally(() => { powerInFlight = false; });
   };
-  syncPower();
-  powerTimer = setInterval(syncPower, 2500);
-  powerTimer.unref();
+  try {
+    await startDesktopServices({ autoStartProtection: settings.autoStartProtection,
+      stopping: () => stopping, configureProtection: applyStartupProtection });
+  } finally {
+    if (!stopping && !powerTimer) {
+      syncPower();
+      powerTimer = setInterval(syncPower, 2500);
+      powerTimer.unref();
+    }
+  }
 }
 
 async function applyStartupProtection(enabled) {
   // 每次启动都执行启动策略：已有会话要 resume 重新应用（退出时已恢复系统时区），不能只看状态。
   await report();
   if (stopping) return;
-  const response = await fetch(helper.url + '/session?tokenOnly=1', { headers });
-  const session = await response.json();
-  const configured = await fetch(helper.url + '/protection', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json', 'X-CheckCC-Token': session.token }, body: JSON.stringify({ action: 'startup', enabled }), signal: AbortSignal.timeout(120000) });
+  const configured = await fetch(helper.url + '/protection', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'startup', enabled }), signal: AbortSignal.timeout(120000) });
   if (!configured.ok) throw new Error('无法应用启动保护设置：' + (await configured.json()).error);
   if (stopping) return;
 }

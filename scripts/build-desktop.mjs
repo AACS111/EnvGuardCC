@@ -70,8 +70,20 @@ if (stage !== path.join(root, 'node_modules', '.checkcc-tauri-backend')) throw n
 await rm(stage, { recursive: true, force: true });
 await mkdir(stage, { recursive: true });
 await cp(exported, path.join(stage, 'out'), { recursive: true });
+const shouldCopyBackendFile = (src) => {
+  const base = path.basename(src);
+  // 排除测试、构建与冒烟脚本（保留运行时自检仍依赖的 check-gateway-simulation.mjs）
+  if (/^(?:check-|smoke-|test-|build-|package-|dev-).*\.(?:mjs|cjs|js)$/i.test(base) && base !== 'check-gateway-simulation.mjs') {
+    return false;
+  }
+  // Windows 包裁剪 macOS 专用构建源码与图标资产
+  if (!isMac && /\.(?:swift|icns)$/i.test(base)) {
+    return false;
+  }
+  return true;
+};
 for (const directory of ['scripts', 'desktop', 'public', 'src/detection', 'src/i18n', 'src/regions']) {
-  await cp(path.join(root, directory), path.join(stage, directory), { recursive: true });
+  await cp(path.join(root, directory), path.join(stage, directory), { recursive: true, filter: shouldCopyBackendFile });
 }
 await cp(path.join(root, 'LICENSE'), path.join(stage, 'LICENSE'));
 const updateEndpoint = process.env.CHECKCC_UPDATE_ENDPOINT?.trim();

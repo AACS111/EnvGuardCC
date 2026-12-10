@@ -1,7 +1,7 @@
 "use client";
 
-import { installRuntimePolicy, restoreRuntimePolicy, verifyRuntimePolicy, migrateRuntimePolicy } from "./runtime-policy.mjs";
-import { helperRequest, helperUrl } from "./local-helper";
+import { installRuntimePolicy, restoreRuntimePolicy, verifyRuntimePolicyFailures, migrateRuntimePolicy } from "./runtime-policy.mjs";
+import { getRuntimeToken, helperRequest, helperUrl } from "./local-helper";
 import { isAppWindowHidden, subscribeAppVisibility } from "./page-visibility";
 import type { RuntimePolicy } from "./environment-actions";
 
@@ -23,7 +23,7 @@ export function installStoredEnvironment() {
 }
 
 async function executeHelper(path: string, body: object, retry = true): Promise<EnvironmentExecution> {
-  if (!helperToken) helperToken = (await helperRequest("/session?tokenOnly=1")).token;
+  if (!helperToken) helperToken = getRuntimeToken() ?? (await helperRequest("/session?tokenOnly=1")).token;
   const response = await fetch(`${helperUrl}${path}`, {
     method: "POST", headers: { "Content-Type": "application/json", "X-CheckCC-Client": "repair-ui", "X-CheckCC-Token": helperToken },
     body: JSON.stringify(body), signal: AbortSignal.timeout(45000), cache: "no-store",
@@ -38,7 +38,8 @@ function applyLocalExecution<T extends EnvironmentExecution>(result: T): T {
   const previous = activeRuntimePolicy();
   try {
     const observed = installRuntimePolicy(result.policy);
-    if (!verifyRuntimePolicy(result.policy, observed)) throw new Error("当前浏览器指定接口的采样结果未达到所选条件。");
+    const failures = verifyRuntimePolicyFailures(result.policy, observed);
+    if (failures.length) throw new Error(`当前浏览器指定接口的采样结果未达到所选条件（未通过：${failures.join(", ")}）。`);
     localStorage.setItem(storageKey, JSON.stringify(result.policy));
     result.results.unshift({ target: "local", state: "verified", detail: "当前检测页面的浏览器接口已应用并采样通过。", pages: 1 });
   } catch (error) {
@@ -126,7 +127,7 @@ export type BrowserCatalog = {
 };
 
 async function browserToken() {
-  if (!helperToken) helperToken = (await helperRequest("/session?tokenOnly=1")).token;
+  if (!helperToken) helperToken = getRuntimeToken() ?? (await helperRequest("/session?tokenOnly=1")).token;
   return helperToken;
 }
 

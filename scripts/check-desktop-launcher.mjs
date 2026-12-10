@@ -7,6 +7,8 @@ import { mkdtemp, rm, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DesktopLauncher } from './desktop-launcher.mjs';
+import { listMacClaudeDesktopPids, stopClaudeDesktopProcesses } from './claude-desktop-processes.mjs';
+import { findDesktop } from './application-paths.mjs';
 import { createDesktopGateway } from './desktop-gateway.mjs';
 import { DesktopLocale } from './desktop-locale.mjs';
 import { HELPER_PROTOCOL } from './helper-connection.mjs';
@@ -94,6 +96,8 @@ async function launcherFixture(t, spawnBehavior) {
   Object.assign(child, { pid: 12345, exitCode: null, signalCode: null, unref() {}, kill() { this.signalCode = 'SIGTERM'; this.emit('exit', null, 'SIGTERM'); return true; } });
   const launcher = new DesktopLauncher({ stateDir, platform: 'win32', findExecutable: async () => path.join(stateDir, 'Claude.exe'), resolveProxy: () => null, startProcess: (_exe, argv, config) => {
     starts++; options = config; args = argv;
+    child.exitCode = null;
+    child.signalCode = null;
     queueMicrotask(() => spawnBehavior ? spawnBehavior(child) : child.emit('spawn'));
     return child;
   } });
@@ -118,10 +122,14 @@ test('桌面语言跟随出口，关闭时只还原语言，保留客户端其�
   assert.equal(JSON.parse(await readFile(profile.preferences, 'utf8')).intl.accept_languages, 'ko-KR,ko,en');
   assert.equal(JSON.parse(await readFile(profile.preferences, 'utf8')).intl.selected_languages, 'ko-KR,ko,en');
   await writeFile(profile.file, JSON.stringify({ locale: 'ko-KR', theme: 'dark', newSetting: true }));
-  await launcher.close();
+  const stopped = await launcher.stop();
+  assert.equal(stopped.state, 'idle');
+  assert.equal(stopped.gateway, null);
   assert.deepEqual(JSON.parse(await readFile(profile.file, 'utf8')), { locale: 'zh-Hans', theme: 'dark', newSetting: true });
   assert.deepEqual(JSON.parse(await readFile(profile.preferences, 'utf8')), { intl: { accept_languages: 'zh-CN,zh', another: true } });
   await assert.rejects(readFile(profile.backup), { code: 'ENOENT' });
+  assert.equal((await launcher.launch()).state, 'running');
+  assert.equal(config().starts, 2);
 });
 
 test('语言切换保留第一次的原始备份，原本无语言字段时恢复为自动选择', async t => {
@@ -209,14 +217,15 @@ test('客户端拒绝网络参数时保留真实原因，异常退出不误报�
   await assert.rejects(crashed.launcher.launch(), /（2）。请检查 Claude 客户端日志/);
 });
 
-test('本机启动接口要求会话认证和已开启保护，保护关闭时不能绕过按钮启动', async t => {
+test('本机接口要求会话认证，保护关闭时仍可退出 Claude 桌面端', async t => {
   const stateDir = await mkdtemp(path.join(tmpdir(), 'checkcc-desktop-api-'));
   const originalState = process.env.CHECKCC_STATE_DIR, originalProxy = process.env.CHECKCC_PROXY;
   process.env.CHECKCC_STATE_DIR = stateDir;
   process.env.CHECKCC_PROXY = 'direct';
   const { startRepairHelper } = await import('./local-repair.mjs');
   const { createTestGuard } = await import('./test-fixtures/local-guard.mjs');
-  const helper = await startRepairHelper(0, { createGuard: createTestGuard });
+  let stopCalls = 0;
+  const helper = await startRepairHelper(0, { createGuard: createTestGuard, stopDesktopProcesses: async () => { stopCalls++; } });
   t.after(async () => {
     await helper.closeRuntime();
     helper.server.closeAllConnections();
@@ -237,6 +246,14 @@ test('本机启动接口要求会话认证和已开启保护，保护关闭时�
   const disabled = await fetch(`${helper.url}/claude-desktop`, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json', 'X-CheckCC-Token': session.token }, body: JSON.stringify({ action: 'launch' }) });
   assert.equal(disabled.status, 409);
   assert.match((await disabled.json()).error, process.platform === 'darwin' ? /不支持托管/ : /请先开启保护/);
+  const stopOptions = { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'stop' }) };
+  const unauthorizedStop = await fetch(`${helper.url}/claude-desktop`, stopOptions);
+  assert.equal(unauthorizedStop.status, 403);
+  assert.equal(stopCalls, 0);
+  const stopped = await fetch(`${helper.url}/claude-desktop`, { ...stopOptions, headers: { ...stopOptions.headers, 'X-CheckCC-Token': session.token } });
+  assert.equal(stopped.status, 200);
+  assert.equal((await stopped.json()).desktopRunning, false);
+  assert.equal(stopCalls, 1);
   const status = await (await fetch(`${helper.url}/claude-desktop`, { headers })).json();
   assert.equal(status.state, 'idle');
   assert.equal(status.gateway, null);
@@ -248,4 +265,100 @@ test('本机启动接口要求会话认证和已开启保护，保护关闭时�
   const repeated = await fetch(`${helper.url}/shutdown`, { method: 'POST', headers: { ...headers, 'X-CheckCC-Token': session.token } });
   assert.equal(repeated.status, 200);
   assert.deepEqual(await repeated.json(), { restored: true });
+});
+
+test('macOS 退出 Claude 桌面端和残留辅助进程，独立 CLI 不进入关闭列表', async () => {
+  const found = await listMacClaudeDesktopPids({
+    uid: 501,
+    run: async () => ({ stdout: [
+      ' 100 501 /Applications/Claude.app/Contents/MacOS/Claude',
+      ' 101 501 /Applications/Claude.app/Contents/Frameworks/Claude Helper (GPU).app/Contents/MacOS/Claude Helper (GPU)',
+      ' 102 501 /Users/test/.local/bin/claude',
+      ' 103 502 /Applications/Claude.app/Contents/MacOS/Claude',
+    ].join('\n') }),
+  });
+  assert.deepEqual(found, [100, 101]);
+  const scans = [found, [101], []];
+  const signals = [];
+  await stopClaudeDesktopProcesses({ platform: 'darwin', listMac: async () => scans.shift(), wait: async () => {}, signal: (...args) => signals.push(args) });
+  assert.deepEqual(signals, [[100, 'SIGTERM'], [101, 'SIGTERM'], [101, 'SIGKILL']]);
+});
+
+test('findDesktop 在 Windows 上跳过 Squirrel 外层 stub 与 claude-code CLI，优先选择带 resources 的桌面主程序', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'checkcc-find-desktop-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stub = path.join(root, 'AnthropicClaude', 'Claude.exe');
+  const versioned = path.join(root, 'AnthropicClaude', 'app-1.2.3', 'Claude.exe');
+  const cli = path.join(root, 'Claude-Data', 'claude_pkg', 'claude-code', '2.0.0', 'claude.exe');
+  await mkdir(path.dirname(stub), { recursive: true });
+  await mkdir(path.join(path.dirname(versioned), 'resources'), { recursive: true });
+  await mkdir(path.dirname(cli), { recursive: true });
+  await writeFile(stub, '');
+  await writeFile(versioned, '');
+  await writeFile(path.join(path.dirname(versioned), 'resources', 'app.asar'), '');
+  await writeFile(cli, '');
+
+  const picked = await findDesktop({
+    platform: 'win32',
+    env: {},
+    targets: async () => ({ packages: [], programs: [stub, versioned, cli] }),
+  });
+  assert.equal(picked, versioned);
+
+  await assert.rejects(
+    findDesktop({
+      platform: 'win32',
+      env: {},
+      targets: async () => ({ packages: [], programs: [cli] }),
+    }),
+    /未找到 Claude 桌面应用包/,
+  );
+});
+
+test('Issue #18: 新版 unpacked/pak 结构的 Windows Claude Desktop 通过界面语言校验', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'checkcc-unpacked-pak-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const exe = path.join(root, 'Claude_18.35363', 'app', 'Claude.exe');
+  await mkdir(path.join(path.dirname(exe), 'resources', 'app'), { recursive: true });
+  await mkdir(path.join(path.dirname(exe), 'locales'), { recursive: true });
+  await writeFile(exe, '');
+  await writeFile(path.join(path.dirname(exe), 'locales', 'en-US.pak'), '');
+
+  const child = new EventEmitter();
+  child.stderr = new EventEmitter();
+  Object.assign(child, { pid: 22345, exitCode: null, signalCode: null, unref() {}, kill() { this.signalCode = 'SIGTERM'; this.emit('exit', null, 'SIGTERM'); return true; } });
+  const launcher = new DesktopLauncher({
+    stateDir: path.join(root, 'state'),
+    platform: 'win32',
+    findExecutable: async () => exe,
+    resolveProxy: () => null,
+    startProcess: () => { queueMicrotask(() => child.emit('spawn')); return child; },
+  });
+  t.after(() => launcher.close());
+  const res = await launcher.launch({ locale: 'en-US' });
+  assert.equal(res.state, 'running');
+  assert.equal(res.locale, 'en-US');
+});
+
+test('windowsClaudeTargets 忽略空的 Appx InstallLocation 且 stopClaudeDesktopProcesses 过滤空路径桌面进程', async () => {
+  const { windowsClaudeTargets } = await import('./windows-claude-targets.mjs');
+  const found = await windowsClaudeTargets({
+    env: { LOCALAPPDATA: path.join(tmpdir(), 'nonexistent-local-' + Date.now()) },
+    home: path.join(tmpdir(), 'nonexistent-home-' + Date.now()),
+    exec: async (_ps, args) => {
+      assert.ok(args[3].includes('if ($_.InstallLocation)'));
+      return { stdout: JSON.stringify([{ package: 'Claude_pzs8sxrjxfjjc', exe: '' }]) };
+    },
+  });
+  assert.deepEqual(found.packages, ['Claude_pzs8sxrjxfjjc']);
+  assert.deepEqual(found.programs, []);
+
+  let capturedScript = '';
+  await stopClaudeDesktopProcesses({
+    platform: 'win32',
+    run: async (_ps, args) => { capturedScript = args[3]; return { stdout: '' }; },
+  });
+  assert.ok(capturedScript.includes('if ($_.SessionId -ne $session) { return $false }'));
+  assert.ok(capturedScript.includes('if (-not $_.Path -or ($_.Path -match $cliPath)) { return $false }'));
+  assert.ok(capturedScript.includes('try { $exited = $_.HasExited }'));
 });

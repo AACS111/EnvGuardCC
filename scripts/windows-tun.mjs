@@ -6,8 +6,8 @@ import { promisify } from 'node:util';
 import { windowsSystemExecutable } from './windows-timezone.mjs';
 
 const runCommand = promisify(execFile);
-const PROBE_TARGETS = ['1.1.1.1', '208.67.222.222'];
-const TUN_PATTERN = /\b(?:wintun|u?tun\d*|mihomo|flclash|clash|sing-box|meta\s+tunnel)\b/i;
+export const PROBE_TARGETS = Object.freeze(['1.1.1.1', '208.67.222.222']);
+export const TUN_PATTERN = /\b(?:wintun|u?tun\d*|mihomo|flclash|clash|sing-box|meta\s+tunnel)\b/i;
 const UNREACHABLE_CODES = new Set(['ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL', 'WSAENETUNREACH', 'WSAEHOSTUNREACH']);
 const COMMAND_TIMEOUT_MS = 8000;
 const ADAPTER_CACHE_TTL_MS = 60_000;
@@ -66,8 +66,12 @@ function formatTunError(error) {
   return detail || String(error);
 }
 
+function isTunAdapterNameOrDesc(adapter) {
+  return Boolean(adapter) && TUN_PATTERN.test(`${adapter.name ?? ''} ${adapter.description ?? ''}`);
+}
+
 function isTunAdapter(adapter) {
-  return adapter?.up === true && TUN_PATTERN.test(`${adapter.name ?? ''} ${adapter.description ?? ''}`);
+  return adapter?.up === true && isTunAdapterNameOrDesc(adapter);
 }
 
 function ipv4ToInt(ip) {
@@ -255,6 +259,23 @@ export async function readWindowsTunRoutes({
   const matched = routeIps.map((ip) => activeByIp.get(ip) ?? null);
   if (matched.every((iface) => iface && isTunAdapter(iface))) return true;
 
+  // Fast-path on TUN drop: only short-circuit when routeIps fell back to a definitely
+  // non-TUN physical adapter already cached (within TTL). Never short-circuit if a cached
+  // TUN adapter was previously down (up: false) and is now reported up by os.networkInterfaces().
+  if (adapterCache && (now() - adapterCache.updatedAt) < ADAPTER_CACHE_TTL_MS) {
+    let anyKnownNonTun = false;
+    for (let i = 0; i < routeIps.length; i++) {
+      const ip = routeIps[i];
+      const iface = matched[i];
+      const cached = adapterCache.byIp?.get(ip) ?? (iface ? adapterCache.byName?.get(iface.name) : null);
+      if (cached && (!iface || cached.name === iface.name) && !isTunAdapterNameOrDesc(cached)) {
+        anyKnownNonTun = true;
+        break;
+      }
+    }
+    if (anyKnownNonTun) return false;
+  }
+
   const adapters = await getAdapters({ signature, run: exec, env, timeoutMs, adapterCache, now });
   return routeIps.every((ip, index) => {
     const iface = matched[index];
@@ -262,6 +283,60 @@ export async function readWindowsTunRoutes({
     if (!adapter) return false;
     return isTunAdapter(iface ? { ...adapter, up: adapter.up && iface.up } : adapter);
   });
+}
+
+async function probeIpv6RouteIp(remoteIp = '2606:4700:4700::1111', { timeoutMs = 1500, createSocket = dgram.createSocket } = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let socket;
+    const finish = (ip) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { socket?.close(); } catch { /* ignore */ }
+      resolve(ip);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    timer.unref?.();
+    try {
+      socket = createSocket('udp6');
+      socket.once('error', () => finish(null));
+      socket.connect(53, remoteIp, () => {
+        try { finish(socket.address().address); } catch { finish(null); }
+      });
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+function isGlobalUnicastIpv6(ip) {
+  if (typeof ip !== 'string') return false;
+  const clean = ip.trim().toLowerCase().split('%')[0];
+  if (!clean || clean === '::' || clean === '::1') return false;
+  // 2000::/3 starts with 2 or 3
+  return /^[23][0-9a-f]{0,3}:/.test(clean);
+}
+
+export async function detectWindowsIpv6DirectRoute({
+  probeIpv6 = probeIpv6RouteIp,
+  listInterfaces = os.networkInterfaces,
+} = {}) {
+  const localIp = await probeIpv6();
+  if (!isGlobalUnicastIpv6(localIp)) return { exposed: false, localIp: null, adapterName: null };
+  const interfaces = listInterfaces() ?? {};
+  for (const [name, entries] of Object.entries(interfaces)) {
+    for (const entry of entries ?? []) {
+      if (!entry || !entry.address) continue;
+      if (entry.address.toLowerCase().split('%')[0] === localIp.toLowerCase().split('%')[0]) {
+        if (isTunAdapter({ name, description: '', up: true })) {
+          return { exposed: false, localIp, adapterName: name };
+        }
+        return { exposed: true, localIp, adapterName: name };
+      }
+    }
+  }
+  return { exposed: true, localIp, adapterName: null };
 }
 
 function controllerUrl(env) {
@@ -284,19 +359,28 @@ function hasKnownTunInterface(interfaces, adapterCache) {
   return false;
 }
 
-function classifyFastRouteIps(routeIps, interfaces, adapterCache) {
+function classifyFastRouteIps(routeIps, interfaces, adapterCache, now = Date.now) {
   if (!Array.isArray(routeIps) || routeIps.length !== PROBE_TARGETS.length || routeIps.some((ip) => !ip || ip === '0.0.0.0')) {
     return 'missing';
   }
   const { activeByIp, internalIps } = activeIpv4Interfaces(interfaces);
   if (routeIps.some((ip) => internalIps.has(ip))) return 'missing';
+  const cacheFresh = Boolean(adapterCache && (now() - adapterCache.updatedAt) < ADAPTER_CACHE_TTL_MS);
   let needsMetadata = false;
   for (const ip of routeIps) {
     const iface = activeByIp.get(ip) ?? null;
     if (iface && isTunAdapter(iface)) continue;
-    const cached = adapterCache?.byIp?.get(ip) ?? (iface ? adapterCache?.byName?.get(iface.name) : null);
-    if (cached) {
+    const cached = cacheFresh
+      ? (adapterCache?.byIp?.get(ip) ?? (iface ? adapterCache?.byName?.get(iface.name) : null))
+      : null;
+    if (cached && (!iface || cached.name === iface.name)) {
       if (isTunAdapter(iface ? { ...cached, up: cached.up && iface.up } : cached)) continue;
+      // If a TUN adapter was cached as down (up: false) but is now up in os.networkInterfaces(),
+      // force a metadata refresh rather than locking state to 'missing'.
+      if (isTunAdapterNameOrDesc(cached) && iface?.up === true) {
+        needsMetadata = true;
+        continue;
+      }
       return 'missing';
     }
     needsMetadata = true;
@@ -318,13 +402,18 @@ export function createWindowsTun({
 } = {}) {
   let state = 'checking';
   let lastError = null;
+  let ipv6DirectRoute = null;
   let checking;
   let watchTimer = null;
   let watchStopped = true;
   let watchInFlight = false;
   const listeners = new Set();
   const adapterCache = { signature: null, updatedAt: 0, byIp: new Map(), byName: new Map() };
-  const status = () => (lastError ? { state, error: lastError } : { state });
+  const status = () => ({
+    state,
+    ...(lastError ? { error: lastError } : {}),
+    ...(ipv6DirectRoute?.exposed ? { ipv6DirectRoute } : {}),
+  });
   const usesCustomReadRoutes = readRoutes !== readWindowsTunRoutes;
 
   function notify(previousState, previousError) {
@@ -356,6 +445,11 @@ export function createWindowsTun({
         const ready = await runReadRoutes();
         lastError = null;
         state = ready ? 'ready' : 'missing';
+        if (ready && !usesCustomReadRoutes) {
+          ipv6DirectRoute = await detectWindowsIpv6DirectRoute({ listInterfaces }).catch(() => null);
+        } else {
+          ipv6DirectRoute = null;
+        }
         notify(previousState, previousError);
         return status();
       } catch (error) {
@@ -429,7 +523,7 @@ export function createWindowsTun({
     watchStopped = false;
     const unsubscribe = typeof onStateChange === 'function' ? subscribe(onStateChange) : null;
     const baseMs = Number.isFinite(intervalMs) && intervalMs >= 10 ? intervalMs : 250;
-    const idleMs = baseMs >= 200 ? Math.max(baseMs, 1000) : baseMs;
+    const idleMs = baseMs >= 200 ? Math.max(baseMs, 350) : baseMs;
     let lastObservedState = state;
     let stableTicks = 0;
     const scheduleNext = () => {

@@ -346,12 +346,20 @@ fn native(
     }
 }
 
-fn bridge(ports: &Value) -> String {
+fn bridge(ports: &Value, token: Option<&str>) -> String {
     let origin = origin();
+    let token_line = match token {
+        Some(value) if !value.is_empty() => format!(
+            "globalThis.__CHECKCC_TOKEN__ = {};",
+            serde_json::to_string(value).unwrap_or_else(|_| "null".into())
+        ),
+        _ => String::new(),
+    };
     format!(
         r#"
       if (location.origin === '{origin}' && window === window.top) {{
         globalThis.__CHECKCC_PORTS__ = {ports};
+        {token_line}
         const call = (operation, patch) => window.__TAURI_INTERNALS__.invoke('desktop_call', {{ operation, patch }})
           .catch(error => {{ throw new Error(typeof error === 'string' ? error : error?.message || String(error)); }});
         if (!window.envGuardDesktop) Object.defineProperty(window, 'envGuardDesktop', {{ value: Object.freeze({{
@@ -553,15 +561,16 @@ fn start(app: &tauri::AppHandle, backend: Arc<Backend>) -> Result<(), Box<dyn st
         .inner_size(1440.0, 1000.0)
         .min_inner_size(420.0, 640.0)
         .visible(false)
-        .initialization_script(bridge(&ready["ports"]))
+        .initialization_script(bridge(&ready["ports"], ready["token"].as_str()))
         .on_page_load({
             let ports = ready["ports"].clone();
+            let token = ready["token"].as_str().map(str::to_string);
             move |window, payload| {
                 if payload.event() == tauri::webview::PageLoadEvent::Finished
                     && trusted_url(window.label(), payload.url())
                 {
                     // Retry after navigation has committed so early renderer reads can recover.
-                    let _ = window.eval(bridge(&ports));
+                    let _ = window.eval(bridge(&ports, token.as_deref()));
                     let visible = window.is_visible().unwrap_or(false)
                         && !window.is_minimized().unwrap_or(false);
                     notify_window_visibility(&window, visible);

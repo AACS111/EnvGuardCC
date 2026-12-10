@@ -24,18 +24,24 @@ export async function resolveExistingWindowsDesktopProfile({ env = process.env, 
 }
 
 export class DesktopLauncher {
-  constructor({ stateDir, findExecutable = findDesktop, startProcess = spawn, resolveProxy = selectedProxy, platform = process.platform, openApplication = promisify(execFile), reuseExistingProfile = false, resolveExistingProfile = resolveExistingWindowsDesktopProfile } = {}) {
+  constructor({ stateDir, findExecutable = findDesktop, startProcess = spawn, resolveProxy = selectedProxy, allowDirect = null, platform = process.platform, openApplication = promisify(execFile), reuseExistingProfile = false, resolveExistingProfile = resolveExistingWindowsDesktopProfile } = {}) {
     this.stateDir = stateDir;
     this.platform = platform;
     this.openApplication = openApplication;
     this.findExecutable = findExecutable;
     this.startProcess = startProcess;
     this.resolveProxy = resolveProxy;
+    this.allowDirect = allowDirect;
     this.reuseExistingProfile = reuseExistingProfile;
     this.resolveExistingProfile = resolveExistingProfile;
     this.state = 'idle';
     this.error = null;
     this.localeProfile = new DesktopLocale(stateDir);
+  }
+  dropDirectConnections() {
+    if (this.relay?.snapshot?.().mode === 'direct') {
+      this.relay.dropActiveConnections?.();
+    }
   }
   snapshot() {
     return { version: 1, mode: this.platform === 'darwin' ? 'standard' : 'managed', detail: this.platform === 'darwin' ? '普通打开请求不代表独立资料、网关转发或接口保护已验证。' : null, state: this.state, pid: this.child?.pid ?? null, startedAt: this.startedAt ?? null, error: this.error, locale: this.localeProfile.locale ?? null, gateway: this.relay ? { url: this.gatewayUrl, ...this.relay.snapshot() } : null };
@@ -68,14 +74,32 @@ export class DesktopLauncher {
       if (target.locale || target.language) {
         const locale = desktopLocale(target.locale || target.language);
         const resourcesDir = applicationResources(executable);
-        const hasLooseLocale = await access(path.join(resourcesDir, `${locale}.json`)).then(() => true, () => false);
-        const hasBundledAsar = hasLooseLocale ? false : await access(path.join(resourcesDir, 'app.asar')).then(() => true, () => false);
-        if (!hasLooseLocale && !hasBundledAsar) {
+        const appDir = path.dirname(executable);
+        const pakCandidates = [...new Set([
+          locale,
+          ...(locale === 'zh-Hans' ? ['zh-CN'] : []),
+          ...(locale === 'zh-Hant' ? ['zh-TW'] : []),
+          locale.split('-')[0],
+        ].filter(Boolean))];
+        const exists = (file) => access(file).then(() => true, () => false);
+        const hasLooseLocale = await exists(path.join(resourcesDir, `${locale}.json`));
+        const hasBundledAsar = hasLooseLocale ? false : await exists(path.join(resourcesDir, 'app.asar'));
+        const hasUnpackedApp = (hasLooseLocale || hasBundledAsar) ? false : await exists(path.join(resourcesDir, 'app'));
+        let hasLocalePak = false;
+        if (hasUnpackedApp) {
+          for (const candidate of pakCandidates) {
+            if (await exists(path.join(appDir, 'locales', `${candidate}.pak`))) {
+              hasLocalePak = true;
+              break;
+            }
+          }
+        }
+        if (!hasLooseLocale && !hasBundledAsar && !hasLocalePak) {
           throw new Error(`当前 Claude 版本未提供 ${locale} 界面语言。`);
         }
         await this.localeProfile.apply(locale);
       }
-      relay = createDesktopGateway({ proxy: target.proxy !== undefined ? target.proxy : this.resolveProxy() });
+      relay = createDesktopGateway({ proxy: target.proxy !== undefined ? target.proxy : this.resolveProxy(), allowDirect: this.allowDirect });
       await new Promise((resolve, reject) => { relay.server.once('error', reject); relay.server.listen(0, '127.0.0.1', resolve); });
       this.relay = relay;
       this.gatewayUrl = `http://127.0.0.1:${relay.server.address().port}`;
@@ -129,11 +153,23 @@ export class DesktopLauncher {
       throw error;
     }
   }
-  async close() {
-    this.closed = true;
+  async stop() {
     await this.pending?.catch(() => {});
     await stopManagedProcess(this.child);
-    await this.localeProfile.restore();
-    await this.relay?.close();
+    try { await this.localeProfile.restore(); }
+    finally {
+      await this.relay?.close();
+      this.child = null;
+      this.relay = null;
+      this.gatewayUrl = null;
+      this.startedAt = null;
+      this.state = 'idle';
+      this.error = null;
+    }
+    return this.snapshot();
+  }
+  close() {
+    this.closed = true;
+    return this.stop();
   }
 }
