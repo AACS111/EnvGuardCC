@@ -12,7 +12,11 @@ $session = (Get-Process -Id $PID).SessionId
 $cliPath = '${CLAUDE_CLI_PATH_PATTERN.source}'
 function Get-ClaudeDesktop {
   Get-Process -Name Claude -ErrorAction SilentlyContinue | Where-Object {
-    $_.SessionId -eq $session -and $_.Path -notmatch $cliPath
+    if ($_.SessionId -ne $session) { return $false }
+    if (-not $_.Path -or ($_.Path -match $cliPath)) { return $false }
+    $exited = $false
+    try { $exited = $_.HasExited } catch { $exited = $false }
+    -not $exited
   }
 }
 $desktop = @(Get-ClaudeDesktop)

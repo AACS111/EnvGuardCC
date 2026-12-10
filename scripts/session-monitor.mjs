@@ -117,7 +117,7 @@ function isSuspiciousUdpLocalAddress(rawIp) {
   let ip = stripIpDecoration(rawIp);
   if (!ip) return false;
   if (ip.startsWith('::ffff:')) ip = ip.slice(7);
-  if (ip === '0.0.0.0' || ip === '::' || ip === '*' || ip === '127.0.0.1' || ip === '::1' || ip === '198.18.0.1') {
+  if (ip === '0.0.0.0' || ip === '::' || ip === '*' || ip === '127.0.0.1' || ip === '::1' || isTunLocalIp(ip)) {
     return false;
   }
   if (ip.startsWith('127.')) return false;
@@ -144,8 +144,9 @@ function collectActiveTunLocalIps(listInterfaces = networkInterfaces) {
       if (!TUN_INTERFACE_PATTERN.test(name)) continue;
       for (const entry of entries ?? []) {
         if (!entry || entry.internal || !entry.address) continue;
-        if (entry.family === 'IPv4' || entry.family === 4) {
-          ips.add(String(entry.address).trim());
+        if (entry.family === 'IPv4' || entry.family === 4 || entry.family === 'IPv6' || entry.family === 6) {
+          const normalized = stripIpDecoration(entry.address);
+          if (normalized) ips.add(normalized);
         }
       }
     }
@@ -190,7 +191,7 @@ export async function detectBypassSockets({
       if (proto === 'TCP') {
         const remote = safeString(row?.remote, 128);
         const port = Number(row?.port) || 0;
-        const localIp = safeString(row?.localIp, 128) || '';
+        const localIp = stripIpDecoration(safeString(row?.localIp, 128) || '');
         if (!remote || port <= 0 || !isPublicIpAddress(remote)) continue;
         // 本端地址属于 TUN 虚拟网卡网段（如 198.18.0.1 或当前活跃 TUN 网卡 IP）说明该连接经由 TUN 转发，并非直连绕行。
         if (isTunLocalIp(localIp) || activeTunIps.has(localIp)) continue;
@@ -205,7 +206,7 @@ export async function detectBypassSockets({
           detail: `claude.exe (${local || localIp}) 直接连接公网地址 ${remote}:${port}（未经过 TUN 虚拟网卡或本机代理）`,
         });
       } else if (proto === 'UDP') {
-        const localIp = safeString(row?.localIp, 128) || '';
+        const localIp = stripIpDecoration(safeString(row?.localIp, 128) || '');
         const local = safeString(row?.local, 128) || localIp;
         const port = Number(row?.port) || 0;
         if (!isSuspiciousUdpLocalAddress(localIp) || activeTunIps.has(localIp)) continue;
@@ -3122,7 +3123,8 @@ export function createSessionMonitor({
   let state = defaultState();
   let events = [];
   let timer = null;
-  let loaded = false;
+  let loadPromise = null;
+  let persistQueue = Promise.resolve();
   let sampling = null;
   let persistedLineCount = 0;
   let latestIdentities = null;
@@ -3157,87 +3159,102 @@ export function createSessionMonitor({
     }
   }
 
+  const serializePersist = (task) => {
+    const next = persistQueue.then(task, task);
+    persistQueue = next.catch(() => {});
+    return next;
+  };
+
   async function persistState() {
     if (!stateFile) return;
-    await atomicWriteJson(stateFile, state);
+    const stateSnapshot = structuredClone(state);
+    await serializePersist(() => atomicWriteJson(stateFile, stateSnapshot));
   }
 
   async function persistEventAppend(event) {
     if (!eventsFile) return;
-    await mkdir(path.dirname(eventsFile), { recursive: true });
-    persistedLineCount += 1;
-    if (persistedLineCount > maxEvents + 50) {
-      const content = events.map((item) => JSON.stringify(item)).join('\n') + (events.length ? '\n' : '');
-      const tmp = `${eventsFile}.${randomUUID()}.tmp`;
-      try {
-        await writeFile(tmp, content, { mode: 0o600 });
-        await rename(tmp, eventsFile);
-        persistedLineCount = events.length;
-      } finally {
-        await rm(tmp, { force: true }).catch(() => {});
+    const shouldCompact = persistedLineCount + 1 > maxEvents + 50;
+    const compactSnapshot = shouldCompact ? events.map((item) => JSON.stringify(item)).join('\n') + (events.length ? '\n' : '') : null;
+    const compactCount = events.length;
+    await serializePersist(async () => {
+      await mkdir(path.dirname(eventsFile), { recursive: true });
+      persistedLineCount += 1;
+      if (shouldCompact && compactSnapshot !== null) {
+        const tmp = `${eventsFile}.${randomUUID()}.tmp`;
+        try {
+          await writeFile(tmp, compactSnapshot, { mode: 0o600 });
+          await rename(tmp, eventsFile);
+          persistedLineCount = compactCount;
+        } finally {
+          await rm(tmp, { force: true }).catch(() => {});
+        }
+        return;
       }
-      return;
-    }
-    await appendFile(eventsFile, `${JSON.stringify(event)}\n`, { mode: 0o600 });
+      await appendFile(eventsFile, `${JSON.stringify(event)}\n`, { mode: 0o600 });
+    });
   }
 
   async function load() {
-    if (loaded) return snapshot();
-    loaded = true;
-    if (stateFile) {
-      try {
-        const raw = await readOptionalText(stateFile);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed === 'object') {
-            state = {
-              ...defaultState(),
-              ...parsed,
-              // Never claim a timer is actively running after process restart until startSession() is called.
-              active: false,
-              currentExit: normalizeExit(parsed.currentExit),
-              tunState: normalizeTunState(parsed.tunState),
-              seenAccountHashes: Array.isArray(parsed.seenAccountHashes)
-                ? [...new Set(parsed.seenAccountHashes.map(normalizeHashPrefix).filter(Boolean))]
-                : [],
-              interceptionCounts: normalizeInterceptionCounts(parsed.interceptionCounts),
-              interceptions: Array.isArray(parsed.interceptions)
-                ? parsed.interceptions.map(normalizeInterceptionItem).filter(Boolean).slice(-MAX_INTERCEPTIONS)
-                : [],
-            };
-            seenInterceptionIds.clear();
-            for (const item of state.interceptions) {
-              if (item?.id) seenInterceptionIds.add(item.id);
+    if (!loadPromise) {
+      loadPromise = (async () => {
+        if (stateFile) {
+          try {
+            const raw = await readOptionalText(stateFile);
+            if (raw) {
+              const parsed = JSON.parse(raw);
+              if (parsed && typeof parsed === 'object') {
+                state = {
+                  ...defaultState(),
+                  ...parsed,
+                  // Never claim a timer is actively running after process restart until startSession() is called.
+                  active: false,
+                  currentExit: normalizeExit(parsed.currentExit),
+                  tunState: normalizeTunState(parsed.tunState),
+                  seenAccountHashes: Array.isArray(parsed.seenAccountHashes)
+                    ? [...new Set(parsed.seenAccountHashes.map(normalizeHashPrefix).filter(Boolean))]
+                    : [],
+                  interceptionCounts: normalizeInterceptionCounts(parsed.interceptionCounts),
+                  interceptions: Array.isArray(parsed.interceptions)
+                    ? parsed.interceptions.map(normalizeInterceptionItem).filter(Boolean).slice(-MAX_INTERCEPTIONS)
+                    : [],
+                };
+                seenInterceptionIds.clear();
+                for (const item of state.interceptions) {
+                  if (item?.id) seenInterceptionIds.add(item.id);
+                }
+              }
             }
+          } catch {
+            state = defaultState();
           }
         }
-      } catch {
-        state = defaultState();
-      }
-    }
-    if (eventsFile) {
-      try {
-        const raw = await readOptionalText(eventsFile);
-        if (raw) {
-          const parsed = raw
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .filter(Boolean)
-            .map((line) => {
-              try { return JSON.parse(line); } catch { return null; }
-            })
-            .filter((item) => item && typeof item === 'object' && typeof item.kind === 'string');
-          persistedLineCount = parsed.length;
-          events = parsed.slice(-maxEvents);
+        if (eventsFile) {
+          try {
+            const raw = await readOptionalText(eventsFile);
+            if (raw) {
+              const parsed = raw
+                .split(/\r?\n/)
+                .map((line) => line.trim())
+                .filter(Boolean)
+                .map((line) => {
+                  try { return JSON.parse(line); } catch { return null; }
+                })
+                .filter((item) => item && typeof item === 'object' && typeof item.kind === 'string');
+              persistedLineCount = parsed.length;
+              events = parsed.slice(-maxEvents);
+            }
+          } catch {
+            events = [];
+          }
         }
-      } catch {
-        events = [];
-      }
+      })();
     }
+    await loadPromise;
     return snapshot();
   }
 
   async function recordEvent({ level = 'info', kind = 'note', title = '', detail = '', at } = {}) {
+    await load();
     const safeLevel = VALID_LEVELS.has(level) ? level : 'info';
     const entry = {
       id: randomUUID(),
@@ -3600,6 +3617,7 @@ export function createSessionMonitor({
     await load();
     clearInterval(timer);
     timer = null;
+    if (sampling) await sampling.catch(() => {});
 
     const startedAt = isoNow();
     const preservedAccounts = [...state.seenAccountHashes];
@@ -3744,11 +3762,9 @@ export function createSessionMonitor({
     const preservedQuic = state.quicBlockedPrograms;
     const preservedTz = state.timezoneSynced;
     const timestamp = isoNow();
-
     seenInterceptionIds.clear();
     recentInterceptionKeys.clear();
     events = [];
-    persistedLineCount = 0;
     latestAccountCheck = null;
 
     state = {
@@ -3766,10 +3782,16 @@ export function createSessionMonitor({
     };
     if (preservedExit) recordExitTrailPoint(preservedExit, timestamp);
 
-    if (eventsFile) {
-      await rm(eventsFile, { force: true }).catch(() => {});
-    }
-    await persistState().catch(() => {});
+    const resetStateSnapshot = structuredClone(state);
+    await serializePersist(async () => {
+      persistedLineCount = 0;
+      if (eventsFile) {
+        await rm(eventsFile, { force: true }).catch(() => {});
+      }
+      if (stateFile) {
+        await atomicWriteJson(stateFile, resetStateSnapshot);
+      }
+    }).catch(() => {});
     await refreshIdentities();
     await recordEvent({
       at: timestamp,

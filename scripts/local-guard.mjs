@@ -3,8 +3,8 @@
 // 阻止本机直连或 TUN 下的 Claude 误连；开启保护时仅允许经已验证的 TUN 出站。
 
 import http from 'node:http';
-import { execFile } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { execFile, spawn } from 'node:child_process';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -220,6 +220,19 @@ export function buildWindowsFirewallRules({
     'Get-NetFirewallRule -DisplayName "EnvGuardCC-Ipv6Guard-*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue',
     `Get-NetFirewallRule -Group '${LEGACY_FIREWALL_GROUP}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule`,
   ];
+  const buildTunWfpPolicy = (appsList) => {
+    const source = readFileSync(new URL('./windows-tun-firewall.cs', import.meta.url), 'utf8');
+    const apps = normalizeProgramList(appsList, 'win32').map(psSingleQuote).join(', ');
+    const targets = PROBE_TARGETS.map(psSingleQuote).join(', ');
+    return [
+      "if (-not ([System.Management.Automation.PSTypeName]'EnvGuardTunFirewall').Type) {",
+      "Add-Type -TypeDefinition @'",
+      source.trimEnd(),
+      "'@",
+      '}',
+      `[EnvGuardTunFirewall]::Update([string[]]@(${apps}), [string[]]@(${targets}), ${psSingleQuote(TUN_PATTERN.source)})`,
+    ];
+  };
   if (action === 'engage') {
     const normalizedPrograms = normalizeProgramList(programs, 'win32');
     normalizedPrograms.forEach((program, index) => {
@@ -232,6 +245,7 @@ export function buildWindowsFirewallRules({
     lines.push(`$egccListedPrograms = @(${listedLiteral})`);
     lines.push(...FIREWALL_ENGAGE_LIVE_AND_RESET_LINES);
     lines.push(...FIREWALL_LOG_ENABLE_LINES);
+    lines.push('try {', ...buildTunWfpPolicy([]), '} catch {}');
   } else if (action === 'release') {
     const normalizedQuic = normalizeProgramList(quicPrograms, 'win32');
     const udpPorts = STUN_DNS_UDP_PORTS.join(',');
@@ -258,15 +272,7 @@ export function buildWindowsFirewallRules({
     } else {
       lines.push(...FIREWALL_LOG_RESTORE_LINES);
     }
-    const source = readFileSync(new URL('./windows-tun-firewall.cs', import.meta.url), 'utf8');
-    const apps = normalizeProgramList(tunPrograms ?? [], 'win32').map(psSingleQuote).join(', ');
-    const targets = PROBE_TARGETS.map(psSingleQuote).join(', ');
-    const tunPolicy = [
-      "Add-Type -TypeDefinition @'",
-      source.trimEnd(),
-      "'@",
-      `[EnvGuardTunFirewall]::Update([string[]]@(${apps}), [string[]]@(${targets}), ${psSingleQuote(TUN_PATTERN.source)})`,
-    ];
+    const tunPolicy = buildTunWfpPolicy(tunPrograms ?? []);
     if (tunPrograms === null) lines.push(...tunPolicy);
     else lines.unshift(...tunPolicy); // 先提交 TUN 限定策略，再移除全量阻断。
   }
@@ -285,18 +291,96 @@ export function buildWindowsFirewallScript({
   hostsContent,
 }) {
   const firewall = buildWindowsFirewallRules({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6 });
+  const hostsBytes = Buffer.from(hostsContent, 'utf8');
+  const expectedHostsHash = createHash('sha256').update(hostsBytes).digest('hex').toUpperCase();
   const lines = [
     '$ErrorActionPreference = "Stop"',
     ...(tunPrograms !== null ? firewall : []),
     `$hostsPath = ${psSingleQuote(hostsPath)}`,
-    `$hostsB64 = ${psSingleQuote(Buffer.from(hostsContent, 'utf8').toString('base64'))}`,
+    `$hostsB64 = ${psSingleQuote(hostsBytes.toString('base64'))}`,
     '$bytes = [Convert]::FromBase64String($hostsB64)',
     '$egccHostsErr = $null',
-    'try { [System.IO.File]::WriteAllBytes($hostsPath, $bytes) } catch { $egccHostsErr = $_.Exception.Message }',
+    'try {',
+    '  $egccSame = $false',
+    '  if (Test-Path -LiteralPath $hostsPath) {',
+    `    $egccSame = ((Get-FileHash -LiteralPath $hostsPath -Algorithm SHA256).Hash -eq '${expectedHostsHash}')`,
+    '  }',
+    '  if (-not $egccSame) { [System.IO.File]::WriteAllBytes($hostsPath, $bytes) }',
+    '} catch { $egccHostsErr = $_.Exception.Message }',
     ...(tunPrograms === null ? firewall : []),
     'if ($egccHostsErr) { throw "Windows 防火墙规则已生效，但写入 hosts 失败（可能被安全软件锁定）：$egccHostsErr" }',
   ];
   return lines.join('\r\n') + '\r\n';
+}
+
+const PS_STDIN_COMMAND = '[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; & ([ScriptBlock]::Create([Console]::In.ReadToEnd()))';
+
+export async function runPowerShellScriptViaStdin(
+  scriptContent,
+  {
+    timeout = 30000,
+    actionLabel = '执行本地防误连系统操作',
+    timeoutMessage = `${actionLabel}超时，请重试。`,
+    psExe = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe'),
+  } = {},
+) {
+  const payload = String(scriptContent ?? '').replace(/^\uFEFF/, '');
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    let timedOut = false;
+    const child = spawn(psExe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_STDIN_COMMAND], {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk) => { stdout = (stdout + chunk).slice(-8192); });
+    child.stderr?.on('data', (chunk) => { stderr = (stderr + chunk).slice(-8192); });
+    child.stdin?.on('error', () => {});
+    const timer = timeout > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          if (process.platform === 'win32' && child.pid) {
+            execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {
+              try { child.kill(); } catch {}
+            });
+          } else {
+            try { child.kill(); } catch {}
+          }
+        }, timeout)
+      : null;
+    timer?.unref?.();
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (!err) resolve();
+      else reject(err);
+    };
+    child.once('error', (error) => {
+      finish(new Error(formatPowerShellExecError(error, { actionLabel, timeoutMessage })));
+    });
+    child.once('close', (code, signal) => {
+      if (timedOut) {
+        finish(new Error(formatPowerShellExecError(
+          Object.assign(new Error(stderr || 'PowerShell script timed out'), { stderr, killed: true, signal: signal || 'SIGTERM', code: 'ETIMEDOUT' }),
+          { actionLabel, timeoutMessage },
+        )));
+        return;
+      }
+      if (code === 0) {
+        finish(null);
+        return;
+      }
+      finish(new Error(formatPowerShellExecError(
+        Object.assign(new Error(stderr || stdout || `PowerShell exited with code ${code}`), { code, signal, stderr, stdout }),
+        { actionLabel, timeoutMessage },
+      )));
+    });
+    child.stdin.end(payload, 'utf8');
+  });
 }
 
 async function isWindowsElevated(exec = execFileAsync) {
@@ -313,6 +397,14 @@ async function isWindowsElevated(exec = execFileAsync) {
 }
 
 async function runWindowsGuardScriptDirect(scriptContent, { exec = execFileAsync } = {}) {
+  if (exec === execFileAsync) {
+    await runPowerShellScriptViaStdin(scriptContent, {
+      timeout: 30000,
+      actionLabel: '执行本地防误连系统操作',
+      timeoutMessage: '执行本地防误连系统操作超时，请重试。',
+    });
+    return;
+  }
   const scriptPath = path.join(tmpdir(), `envguard-local-guard-${randomUUID()}.ps1`);
   await writeFile(scriptPath, '\ufeff' + scriptContent, 'utf8');
   const psExe = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
@@ -613,9 +705,48 @@ export function createWindowsGuardWorkerClient({
   };
 }
 
+export function buildVerifiedElevatedLauncher(scriptPath, expectedHash) {
+  const inner = [
+    '$ErrorActionPreference = "Stop"',
+    `$p = ${psSingleQuote(scriptPath)}`,
+    '$b = [System.IO.File]::ReadAllBytes($p)',
+    '$sha = [System.Security.Cryptography.SHA256]::Create()',
+    'try { $h = ([System.BitConverter]::ToString($sha.ComputeHash($b)) -replace "-", "").ToUpperInvariant() } finally { $sha.Dispose() }',
+    `if ($h -ne ${psSingleQuote(expectedHash)}) { throw "EnvGuardCC script integrity check failed." }`,
+    '$text = [System.Text.Encoding]::UTF8.GetString($b)',
+    'if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }',
+    '& ([ScriptBlock]::Create($text))',
+  ].join('\n');
+  const encodedInner = Buffer.from(inner, 'utf16le').toString('base64');
+  return [
+    '$ErrorActionPreference = "Stop"',
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    'try {',
+    `  $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','${encodedInner}') -Verb RunAs -WindowStyle Hidden -Wait -PassThru`,
+    '  exit $p.ExitCode',
+    '} catch {',
+    '  $code = $_.Exception.NativeErrorCode',
+    '  if (-not $code -and $_.Exception.InnerException) { $code = $_.Exception.InnerException.NativeErrorCode }',
+    '  if ($code -eq 1223) { [Console]::Error.WriteLine("ENVGUARD_UAC_CANCELLED"); exit 1223 }',
+    '  [Console]::Error.WriteLine($_.Exception.Message)',
+    '  exit 1',
+    '}',
+  ].join('\n');
+}
+
 async function runWindowsGuardScript(scriptContent, { exec = execFileAsync } = {}) {
+  if (exec === execFileAsync && await isWindowsElevated(exec)) {
+    await runPowerShellScriptViaStdin(scriptContent, {
+      timeout: 30000,
+      actionLabel: '执行本地防误连系统操作',
+      timeoutMessage: '执行本地防误连系统操作超时，请重试。',
+    });
+    return;
+  }
+  const scriptBytes = Buffer.from('\ufeff' + scriptContent, 'utf8');
+  const expectedHash = createHash('sha256').update(scriptBytes).digest('hex').toUpperCase();
   const scriptPath = path.join(tmpdir(), `envguard-local-guard-${randomUUID()}.ps1`);
-  await writeFile(scriptPath, '\ufeff' + scriptContent, 'utf8');
+  await writeFile(scriptPath, scriptBytes);
   const psExe = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
   try {
     if (await isWindowsElevated(exec)) {
@@ -625,8 +756,8 @@ async function runWindowsGuardScript(scriptContent, { exec = execFileAsync } = {
       });
       return;
     }
-    const launcher = `$p = Start-Process -FilePath ${psSingleQuote(psExe)} -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',${psSingleQuote(scriptPath)}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode`;
-    await exec(psExe, ['-NoProfile', '-NonInteractive', '-Command', launcher], {
+    const encodedLauncher = Buffer.from(buildVerifiedElevatedLauncher(scriptPath, expectedHash), 'utf16le').toString('base64');
+    await exec(psExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedLauncher], {
       windowsHide: true,
       timeout: 60000,
     });
@@ -678,10 +809,12 @@ export function createLocalGuard({
   let blockIpv6 = initialSettings.blockIpv6;
   let blockStunDnsUdp = initialSettings.blockStunDnsUdp;
   const useMacService = platform === 'darwin' && hostsPath === defaultHostsPath('darwin') && writePosixHosts === writeHostsPosix;
+  let macEverApplied = false;
   async function applyMacGuard(blocked) {
     if (!await configureMacGuard(blocked, blocked ? resolveDomains() : [])) {
       throw new Error('当前构建未包含本地防误连系统服务，请升级或重新构建桌面版。');
     }
+    if (blocked) macEverApplied = true;
   }
   let lastQuicTargets = [];
   let cachedClaudePrograms = null;
@@ -874,13 +1007,22 @@ export function createLocalGuard({
         const claudePrograms = shouldApplyQuic ? await resolveClaudePrograms({ requireCurrent: tunOnly }) : [];
         const quicPrograms = shouldApplyQuic ? await resolveQuicPrograms(claudePrograms) : [];
         assertCanUnblock();
-        await applyWindowsGuard({
-          action: 'release',
-          programs: [],
-          quicPrograms,
-          tunPrograms: tunOnly ? claudePrograms : null,
-          hostsContent: nextHosts,
-        });
+        try {
+          await applyWindowsGuard({
+            action: 'release',
+            programs: [],
+            quicPrograms,
+            tunPrograms: tunOnly ? claudePrograms : null,
+            hostsContent: nextHosts,
+          });
+        } catch (error) {
+          if (/防火墙规则已生效/.test(String(error?.message || ''))) {
+            lastQuicTargets = quicPrograms;
+            windowsRulesApplied = quicPrograms.length > 0;
+            windowsEverApplied = true;
+          }
+          throw error;
+        }
         lastQuicTargets = quicPrograms;
         windowsRulesApplied = quicPrograms.length > 0;
       } else if (useMacService) {
@@ -906,7 +1048,7 @@ export function createLocalGuard({
       if (keepEngaged) {
         const hasSystemSession = platform === 'win32'
           ? (windowsEverApplied || hasHostsBlock(await currentHostsContent()) || windowsRulesApplied || lastTargets.length > 0 || lastQuicTargets.length > 0 || Boolean(workerClient?.hasSession?.()))
-          : true;
+          : (macEverApplied || active || hasHostsBlock(await currentHostsContent()));
         if (hasSystemSession) {
           await engage();
         } else {

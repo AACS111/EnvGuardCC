@@ -78,6 +78,13 @@ test('inspectClaudeProcesses does not false-positive on EGCC-managed desktop or 
         ExecutablePath: 'C:\\Users\\demo\\AppData\\Local\\AnthropicClaude\\app-1.0\\Claude.exe',
         CommandLine: 'claude.exe',
       },
+      {
+        ProcessId: 2006,
+        ParentProcessId: 888,
+        Name: 'Claude.exe',
+        ExecutablePath: 'C:\\Users\\demo\\AppData\\Local\\AnthropicClaude\\app-1.0\\Claude.exe',
+        CommandLine: `"C:\\Users\\demo\\AppData\\Local\\AnthropicClaude\\app-1.0\\Claude.exe" "--user-data-dir=${path.win32.join(STATE_DIR, 'profiles', 'prof-1', 'desktop')}"`,
+      },
     ],
     { stateDir: STATE_DIR, managedPids: [2005] },
   );

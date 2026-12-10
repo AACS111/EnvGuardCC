@@ -85,31 +85,60 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     const networkLabel = platform === 'win32' ? ' Windows 网络状态' : '系统网络状态';
     if (state !== 'ready') throw new Error(state === 'error' ? `无法确认虚拟网卡路由，请检查${networkLabel}${error ? `（${error}）` : ''}。` : '请先在代理客户端开启虚拟网卡并启用自动路由。');
   };
-  let guardEpoch = 0;
+  let releaseEpoch = 0;
+  let engageEpoch = -1;
+  let engagePreferCache = true;
+  let engageIsConditional = false;
   const releaseGuard = async (options) => {
-    guardEpoch++;
+    releaseEpoch++;
     guardArmed = false;
     try { await localGuard?.release(options); guardError = null; }
     catch (error) { throw new Error('本地防误连放行失败：' + error.message, { cause: error }); }
   };
   const engageGuard = (options) => {
-    if (engagePromise) return engagePromise;
+    const callerHasCondition = typeof options?.canEngage === 'function';
+    const callerCanEngage = callerHasCondition ? options.canEngage : () => true;
+    if (!callerCanEngage()) return Promise.resolve({ skipped: true });
+    const preferCache = options?.preferCachedTargets !== false;
+    if (
+      engagePromise &&
+      engageEpoch === releaseEpoch &&
+      !engageIsConditional &&
+      !(preferCache === false && engagePreferCache)
+    ) {
+      return engagePromise;
+    }
     guardPending = true;
-    const epoch = ++guardEpoch;
-    const callerCanEngage = typeof options?.canEngage === 'function' ? options.canEngage : () => true;
+    const myReleaseEpoch = releaseEpoch;
+    const prev = engagePromise;
     const nextOptions = options
-      ? { ...options, canEngage: () => epoch === guardEpoch && callerCanEngage() }
-      : { canEngage: () => epoch === guardEpoch };
-    engagePromise = (async () => {
+      ? { ...options, canEngage: () => myReleaseEpoch === releaseEpoch && callerCanEngage() }
+      : { canEngage: () => myReleaseEpoch === releaseEpoch };
+    engageEpoch = myReleaseEpoch;
+    engagePreferCache = preferCache;
+    engageIsConditional = callerHasCondition;
+    const current = (async () => {
       try {
+        if (prev) await prev.catch(() => {});
+        if (!nextOptions.canEngage()) return { skipped: true };
         await localGuard?.engage(nextOptions);
-        if (nextOptions.canEngage()) guardArmed = true;
-        guardError = null;
+        const applied = Boolean(nextOptions.canEngage());
+        if (applied) guardArmed = true;
+        if (myReleaseEpoch === releaseEpoch) guardError = null;
+        return { skipped: !applied };
+      } catch (error) {
+        if (myReleaseEpoch === releaseEpoch) guardError = error.message;
+        throw error;
+      } finally {
+        if (engagePromise === current) {
+          guardPending = false;
+          engagePromise = null;
+          engageIsConditional = false;
+        }
       }
-      catch (error) { guardError = error.message; throw error; }
-      finally { guardPending = false; engagePromise = null; }
     })();
-    return engagePromise;
+    engagePromise = current;
+    return current;
   };
   const browserErrors = report => [...report.results.filter(result => result.state !== "verified").map(result => result.detail), ...(report.requestProbe?.state !== "verified" ? [report.requestProbe?.detail || "浏览器实际请求尚未验证。"] : [])];
   const session = new ProtectionSession({
@@ -149,7 +178,16 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
         exitContextFromTarget(previousTarget),
         exitContextFromTarget(nextTarget),
       );
-      const policy = await readExitPolicy(stateDir);
+      let policy;
+      try {
+        policy = await readExitPolicy(stateDir);
+      } catch (error) {
+        await session.triggerExitCircuitBreak(
+          { violation: 'corrupt_policy', reason: error.message },
+          { closeBrowser: true },
+        ).catch(() => {});
+        throw error;
+      }
       const evaluation = evaluateExitPolicy(policy, nextTarget);
       if (!evaluation.allowed && policy.autoCircuitBreak !== false) {
         await session.triggerExitCircuitBreak(evaluation, { closeBrowser: policy.closeBrowserOnBreak });
@@ -164,7 +202,16 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       const exit = detectExit ? await detectExit() : (await collectNetworkDiagnostics(new URL(process.env.CHECKCC_UPSTREAM || 'https://api.anthropic.com'), { signalId: 'country', proxy: selectedProxy({ stateDir }) })).exit;
       const target = targetFromExit(exit);
       assertClaudeSupportedExit(exit.primary);
-      const policy = await readExitPolicy(stateDir);
+      let policy;
+      try {
+        policy = await readExitPolicy(stateDir);
+      } catch (error) {
+        await session.triggerExitCircuitBreak(
+          { violation: 'corrupt_policy', reason: error.message },
+          { closeBrowser: true, stopSession: false },
+        ).catch(() => {});
+        throw error;
+      }
       const evaluation = evaluateExitPolicy(policy, { ...exit.primary, ...target });
       if (!evaluation.allowed) {
         if (policy.autoCircuitBreak !== false && (evaluation.violation === 'mainland_cn' || evaluation.violation?.endsWith('_drift'))) {
@@ -269,7 +316,8 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   session.armGuard = () => session.serialize(engageGuard);
   const engageGuardSafely = async (scene, options) => {
     try {
-      await engageGuard(options);
+      const res = await engageGuard(options);
+      if (res?.skipped) return { ok: false, skipped: true, error: null };
       return { ok: true, error: null };
     } catch (error) {
       const reason = error?.message || String(error || '未知错误');
@@ -291,7 +339,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       engageGuardSafely('检测到绕过直连', { preferCachedTargets: false, canEngage: canStillRemediate }),
       canStillRemediate() ? localGuard?.blockProxy?.() : Promise.resolve(),
     ]);
-    if (engaged.ok && canStillRemediate()) {
+    if (engaged.ok && !engaged.skipped && canStillRemediate()) {
       const first = findings[0];
       const target = first?.remote ? `${first.remote}${first.port ? `:${first.port}` : ''}` : '公网地址';
       session.event(`检测到 Claude 绕过代理直连（${target}），已重新合闸，并尝试断开现有连接`);
@@ -316,7 +364,9 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       if (!sameIntent() || !session.desiredEnabled || !session.state.enabled) return;
       const notice = engaged.ok
         ? '虚拟网卡路由中断，已停止放行，等待重新核验'
-        : `虚拟网卡路由中断，但防误连合闸失败（${engaged.error}），请立即检查权限或安全软件 hosts 保护`;
+        : engaged.skipped
+          ? '虚拟网卡路由状态已变化，已跳过本轮防误连合闸，等待重新核验'
+          : `虚拟网卡路由中断，但防误连合闸失败（${engaged.error}），请立即检查权限或安全软件 hosts 保护`;
       session.event(notice);
       void sessionMonitor?.notifyTunDropped?.(`${notice}。`)?.catch?.(() => {});
       const suspended = session.stop({ preserveIntent: true });
@@ -448,7 +498,12 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     if (closeBrowser) {
       tasks.push(runtime?.close?.().catch?.(() => {}));
     }
-    await Promise.all(tasks);
+    const [engaged] = await Promise.all(tasks);
+    if (!engaged.ok && engaged.skipped) {
+      const skippedIssue = '出口硬熔断时防误连合闸被跳过，请立即检查通道门禁状态。';
+      session.event(skippedIssue);
+      session.updateIssues([...(session.state.issues ?? []), skippedIssue]);
+    }
     if (stopSession && session.state.enabled) {
       await session.stop({ preserveIntent: false }).catch(() => {});
     }

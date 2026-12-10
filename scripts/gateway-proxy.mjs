@@ -157,9 +157,11 @@ export function proxyRequest(url, options, onResponse, proxyOverride) {
   const agent = new (secure ? https.Agent : http.Agent)({ keepAlive: false });
   agent.createConnection = (connectionOptions, callback) => {
     const port = url.port || (secure ? "443" : "80");
+    const bareHost = url.hostname.replace(/^\[|\]$/g, "");
+    const servername = isIP(bareHost) ? undefined : bareHost;
     const secureSocket = tunnel => {
       if (!secure) { callback(null, tunnel); return; }
-      const socket = tls.connect({ ...connectionOptions, socket: tunnel, servername: isIP(url.hostname) ? undefined : url.hostname, rejectUnauthorized: true });
+      const socket = tls.connect({ ...connectionOptions, socket: tunnel, servername, rejectUnauthorized: true });
       const abort = () => socket.destroy(Object.assign(new Error('Proxy connection aborted'), { code: 'ABORT_ERR' }));
       lifecycle.signal.addEventListener('abort', abort, { once: true });
       const failed = error => { lifecycle.signal.removeEventListener('abort', abort); callback(error); };
@@ -223,7 +225,7 @@ export function proxyRequest(url, options, onResponse, proxyOverride) {
       tunnel.setTimeout(0);
       if (head.length) tunnel.unshift(head);
       if (!secure) { finish(null, tunnel); return; }
-      socket = tls.connect({ ...connectionOptions, socket: tunnel, servername: isIP(url.hostname) ? undefined : url.hostname, rejectUnauthorized: true });
+      socket = tls.connect({ ...connectionOptions, socket: tunnel, servername, rejectUnauthorized: true });
       const onTlsError = (error) => {
         tunnel.destroy();
         finish(error);

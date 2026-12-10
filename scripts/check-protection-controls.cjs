@@ -479,7 +479,7 @@ test('设置弹窗移除网络出口手动配置卡片，仅保留出口监测�
   assert.doesNotMatch(html, /<h3>网络出口<\/h3>/);
   assert.doesNotMatch(html, /扫描本机端口/);
   assert.doesNotMatch(html, /id="external-proxy-address"/);
-  assert.match(html, /出口监测/);
+  assert.match(html, /代理与出口对照/);
   assert.match(html, /检测出口/);
   assert.doesNotMatch(html, /启用 TUN|自建节点推荐/);
 });

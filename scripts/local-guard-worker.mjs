@@ -4,18 +4,13 @@
 // 同时监听父进程存活，父进程异常退出时自动清理 hosts 区块与防火墙规则并退出。
 
 import http from 'node:http';
-import { execFile } from 'node:child_process';
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual } from 'node:crypto';
 import { readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
-import { windowsSystemExecutable } from './windows-timezone.mjs';
-import { applyHostsBlock, buildWindowsFirewallRules, formatPowerShellExecError, GUARD_END_MARKER, GUARD_START_MARKER, stripHostsBlock, hasHostsBlock } from './local-guard.mjs';
+import { applyHostsBlock, buildWindowsFirewallRules, GUARD_END_MARKER, GUARD_START_MARKER, stripHostsBlock, hasHostsBlock, runPowerShellScriptViaStdin } from './local-guard.mjs';
 import { readWindowsFirewallDrops } from './session-monitor.mjs';
 
-const execFileAsync = promisify(execFile);
 const MAX_BODY_BYTES = 512 * 1024;
 const PARENT_POLL_MS = 2000;
 const DEFAULT_WINDOWS_HOSTS_PATH = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts');
@@ -94,23 +89,12 @@ export function createGuardWorkerServer({
   readText = (file) => readFile(file, 'utf8'),
   writeText = (file, content) => writeFile(file, content, 'utf8'),
   runFirewall = async ({ action, programs, quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true }) => {
-    const psExe = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
     const script = buildFirewallOnlyScript({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6 });
-    const scriptPath = path.join(tmpdir(), `envguard-worker-fw-${randomUUID()}.ps1`);
-    await writeFile(scriptPath, '\ufeff' + script, 'utf8');
-    try {
-      await execFileAsync(psExe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
-        windowsHide: true,
-        timeout: 30000,
-      });
-    } catch (error) {
-      throw new Error(formatPowerShellExecError(error, {
-        actionLabel: '更新 Windows 防火墙规则',
-        timeoutMessage: '更新 Windows 防火墙规则超时，请重试。',
-      }));
-    } finally {
-      await rm(scriptPath, { force: true }).catch(() => {});
-    }
+    await runPowerShellScriptViaStdin(script, {
+      timeout: 30000,
+      actionLabel: '更新 Windows 防火墙规则',
+      timeoutMessage: '更新 Windows 防火墙规则超时，请重试。',
+    });
   },
   isParentAlive = isProcessAlive,
   pollIntervalMs = PARENT_POLL_MS,

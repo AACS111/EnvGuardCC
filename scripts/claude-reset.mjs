@@ -663,7 +663,7 @@ export async function isClaudeCodeRunning({ platform = process.platform, run = e
   }
   if (platform === 'win32') {
     try {
-      const cmd = "@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { ($_.Name -ieq 'claude.exe') -or ($_.Name -ieq 'node.exe' -and $_.CommandLine -match '@anthropic-ai[\\\\/]claude-code|\\\\claude(\\.cmd|\\.js)?(\\s|$)' -and $_.CommandLine -notmatch 'claude-reset') }).Count";
+      const cmd = "@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { ($_.Name -ieq 'claude.exe' -and (-not $_.ExecutablePath -or ($_.ExecutablePath -notmatch '[\\\\/]AnthropicClaude(?:[\\\\/]|$)|[\\\\/]WindowsApps[\\\\/]Claude_')) -and (-not $_.CommandLine -or ($_.CommandLine -notmatch '(?:^|\\s)--(?:type|user-data-dir)(?:=|\\s)'))) -or ($_.Name -ieq 'node.exe' -and $_.CommandLine -match '@anthropic-ai[\\\\/]claude-code|\\\\claude(\\.cmd|\\.js)?(\\s|$)' -and $_.CommandLine -notmatch 'claude-reset') }).Count";
       const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], { windowsHide: true, timeout: 10000, maxBuffer: 4096 });
       return /^\d+$/.test(stdout.trim()) && Number(stdout.trim()) > 0;
     } catch { return false; }

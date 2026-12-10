@@ -123,3 +123,19 @@ test('macOS 助手实际接入 TUN 门槛：缺少路由不启动保护，单开
   report = await (await fetch(helper.url + '/protection', { headers })).json();
   assert.equal(report.enabled, false);
 });
+
+test('macOS 解析含十六进制标志 (80d1) 的 utun 接口，route not in table 返回 false 而非报错', async () => {
+  const hexOk = await readMacTunRoutes({
+    run: async (file) => file === '/sbin/route'
+      ? { stdout: route('utun3') }
+      : { stdout: 'utun3: flags=80d1<UP,POINTOPOINT,RUNNING,NOARP,MULTICAST> mtu 1500\n' },
+  });
+  assert.equal(hexOk, true);
+
+  const notInTable = await readMacTunRoutes({
+    run: async () => {
+      throw Object.assign(new Error('Command failed'), { stderr: 'route: writing to routing socket: not in table\n' });
+    },
+  });
+  assert.equal(notInTable, false);
+});

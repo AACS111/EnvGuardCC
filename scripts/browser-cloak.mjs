@@ -2,7 +2,7 @@
 import { environmentProfile } from "../src/detection/environment-profile.mjs";
 
 export class BrowserCloakController {
-  fingerprint = null; report = null; origin = null; pending = null; timer = null;
+  fingerprint = null; report = null; origin = null; pending = null; timer = null; epoch = 0;
   constructor(runtime, { gatewayUrl = "http://127.0.0.1:3010", intervalMs = 10000, acquire = () => true, release = () => {}, getAuthToken = () => null } = {}) { this.runtime = runtime; this.gatewayUrl = gatewayUrl; this.intervalMs = intervalMs; this.acquire = acquire; this.release = release; this.getAuthToken = getAuthToken; }
   async gatewayState(origin) {
     const token = this.getAuthToken?.();
@@ -16,12 +16,24 @@ export class BrowserCloakController {
   detach() { clearInterval(this.timer); this.timer = null; this.origin = null; this.fingerprint = null; this.report = null; }
   async sync(origin, { launch = false, force = false } = {}) {
     if (!/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) throw new Error("只接受本机页面。");
-    if (this.pending) { await this.pending; return this.sync(origin, { launch, force }); }
-    this.pending = this.run(origin, { launch, force }).catch(async (error) => { this.invalidate(); await this.runtime.suspend().catch(() => {}); throw error; });
+    const opEpoch = this.epoch;
+    if (this.pending) {
+      await this.pending.catch(() => {});
+      if (opEpoch !== this.epoch) return this.report;
+      return this.sync(origin, { launch, force });
+    }
+    this.pending = this.run(origin, { launch, force, opEpoch }).catch(async (error) => {
+      if (opEpoch === this.epoch) {
+        this.invalidate();
+        await this.runtime.suspend().catch(() => {});
+      }
+      throw error;
+    });
     try { return await this.pending; } finally { this.pending = null; }
   }
-  async run(origin, { launch, force }) {
+  async run(origin, { launch, force, opEpoch }) {
     const state = await this.gatewayState(origin);
+    if (opEpoch !== this.epoch) return this.report;
     const fingerprint = this.key(state);
     const connected = [...this.runtime.clients.keys()].sort().join(",") + this.runtime.enabled;
     const cached = !force && this.fingerprint === fingerprint + connected && this.report;
@@ -33,24 +45,28 @@ export class BrowserCloakController {
     } else {
       if (!state.profile?.language || !state.profile?.locale) throw new Error("请先配置网关出口语言与区域。");
       await this.runtime.load();
+      if (opEpoch !== this.epoch) return this.report;
       const language = state.profile.language === "en" ? "en-US" : state.profile.language;
       // 声明面参数一律由单一画像派生（语言/区域/时区/偏移/地理位置），避免三处各自拼接产生矛盾。
       const profile = environmentProfile({ language, locale: state.profile.locale, timezone: state.profile.timezone ?? null, latitude: state.profile.latitude ?? null, longitude: state.profile.longitude ?? null });
       const policy = { fontMode: "none", vendorFontLimit: 0, ...this.runtime.policy, webrtcDisabled: false, webrtcRelayOnly: true, languages: profile.languages, locale: profile.locale, ...(profile.timezone ? { timezone: profile.timezone, offsetMinutes: profile.offsetMinutes } : {}), geolocation: profile.geolocation };
       const kinds = [...this.runtime.clients.keys()];
       if (launch && !kinds.includes("web")) kinds.unshift("web");
-      execution = cached ? await this.runtime.inspectCurrent() : await this.runtime.apply(policy, origin, kinds);
+      const needsApply = !cached || kinds.some((kind) => !this.runtime.clients.has(kind));
+      execution = needsApply ? await this.runtime.apply(policy, origin, kinds) : await this.runtime.inspectCurrent();
       if (!kinds.includes("web")) execution.results.unshift({ target: "web", state: "unverified", detail: "独立浏览器未运行，可点击接入浏览器模拟保护。", pages: 0 });
       requestProbe = await this.runtime.probeBrowserHeaders(this.gatewayUrl);
       const browser = execution.results.find((item) => item.target === "web");
       if (browser?.state === "verified" && requestProbe.state !== "verified") { browser.state = "unverified"; browser.detail = requestProbe.detail; }
     }
+    if (opEpoch !== this.epoch) return this.report;
     const after = await this.gatewayState(origin);
+    if (opEpoch !== this.epoch) return this.report;
     if (this.key(after) !== fingerprint) throw new Error("网关配置在接入期间发生变化，浏览器已撤销覆盖，请重试。");
     this.report = { ...execution, enabled: state.cloak.enabled, gatewayUpdatedAt: state.cloak.updatedAt, requestProbe };
     this.fingerprint = fingerprint + [...this.runtime.clients.keys()].sort().join(",") + this.runtime.enabled;
     this.origin = origin;
-    if (!this.timer) {
+    if (!this.timer && opEpoch === this.epoch) {
       this.timer = setInterval(() => {
         if (this.pending || !this.origin || !this.acquire()) return;
         void this.sync(this.origin).catch(async (error) => {
@@ -62,5 +78,12 @@ export class BrowserCloakController {
     }
     return this.report;
   }
-  async close() { this.detach(); if (this.pending) await this.pending.catch(() => {}); this.detach(); }
+  async close() {
+    this.epoch += 1;
+    this.detach();
+    while (this.pending) {
+      await this.pending.catch(() => {});
+    }
+    this.detach();
+  }
 }

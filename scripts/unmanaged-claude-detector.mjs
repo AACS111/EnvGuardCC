@@ -28,6 +28,7 @@ function getManagedProfilePrefixes(stateDir) {
   return [
     normalizePathForMatch(join(stateDir, 'managed-claude-desktop')),
     normalizePathForMatch(join(stateDir, 'protected-desktop')),
+    normalizePathForMatch(join(stateDir, 'profiles')),
   ];
 }
 

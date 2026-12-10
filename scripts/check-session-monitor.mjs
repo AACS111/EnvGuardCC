@@ -1636,3 +1636,32 @@ test('formatLocalTimestamp and buildHealthReport render evidence timestamps in l
   assert.ok(finding.evidence.includes(expectedClaude), `expected local time ${expectedClaude} in ${finding.evidence}`);
   assert.ok(finding.evidence.includes(expectedProt), `expected local time ${expectedProt} in ${finding.evidence}`);
 });
+
+test('detectBypassSockets exempts 198.18.0.0/15 UDP and IPv6 TUN IPs, and createSessionMonitor serializes concurrent load/persist', async () => {
+  const rows = [
+    { proto: 'TCP', local: '[fd00:1::2]:51000', localIp: 'fd00:1::2%12', remote: '160.79.104.10', port: 443, pid: 10 },
+    { proto: 'UDP', local: '198.18.0.2:5353', localIp: '198.18.0.2', port: 5353, pid: 10 },
+    { proto: 'UDP', local: '192.168.1.25:3478', localIp: '192.168.1.25', port: 3478, pid: 10 },
+  ];
+  const findings = await detectBypassSockets({
+    platform: 'win32',
+    run: async () => ({ stdout: JSON.stringify(rows) }),
+    listInterfaces: () => ({ Mihomo: [{ address: 'fd00:1::2%12', family: 'IPv6', internal: false }] }),
+  });
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].proto, 'UDP');
+  assert.equal(findings[0].local, '192.168.1.25:3478');
+
+  await withTempDir(async (stateDir) => {
+    const pre = createSessionMonitor({ stateDir, intervalMs: 0 });
+    await pre.recordEvent({ level: 'warning', kind: 'pre_event', title: 'Pre-existing' });
+    const monitor = createSessionMonitor({ stateDir, intervalMs: 0 });
+    await Promise.all([
+      monitor.load(),
+      monitor.recordEvent({ level: 'info', kind: 'concurrent_event', title: 'Concurrent' }),
+    ]);
+    const loadedEvents = monitor.getEvents();
+    assert.ok(loadedEvents.some((e) => e.kind === 'pre_event'));
+    assert.ok(loadedEvents.some((e) => e.kind === 'concurrent_event'));
+  });
+});

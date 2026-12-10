@@ -130,9 +130,9 @@ export function ClaudeResetDialog({ locale, onClose, onComplete, previewReset, e
     }
   }, []);
 
-  const loadPreview = useCallback(async () => {
+  const loadPreview = useCallback(async ({ preserveError = false } = {}) => {
     setLoading(true);
-    setError('');
+    if (!preserveError) setError('');
     try {
       const result = await previewResetRef.current();
       if (result.error) setError(result.error);
@@ -222,7 +222,7 @@ export function ClaudeResetDialog({ locale, onClose, onComplete, previewReset, e
             ? text(`（已清理 ${result.cleared.length} 项，其余未完成）`, ` (${result.cleared.length} items cleared; remaining items were not reset)`)
             : ''),
         );
-        await loadPreview();
+        await loadPreview({ preserveError: true });
       } else if (!result.cancelled) {
         const finalMessage = result.message || text('所选 Claude 本地数据已清理完成。', 'Selected Claude local data has been reset.');
         const reminders = result.manualReminders ?? preview?.manualReminders ?? [];
@@ -238,7 +238,7 @@ export function ClaudeResetDialog({ locale, onClose, onComplete, previewReset, e
       }
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
-      await loadPreview();
+      await loadPreview({ preserveError: true });
     } finally {
       setExecuting(false);
     }

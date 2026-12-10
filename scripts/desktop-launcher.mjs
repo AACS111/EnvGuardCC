@@ -68,9 +68,27 @@ export class DesktopLauncher {
       if (target.locale || target.language) {
         const locale = desktopLocale(target.locale || target.language);
         const resourcesDir = applicationResources(executable);
-        const hasLooseLocale = await access(path.join(resourcesDir, `${locale}.json`)).then(() => true, () => false);
-        const hasBundledAsar = hasLooseLocale ? false : await access(path.join(resourcesDir, 'app.asar')).then(() => true, () => false);
-        if (!hasLooseLocale && !hasBundledAsar) {
+        const appDir = path.dirname(executable);
+        const pakCandidates = [...new Set([
+          locale,
+          ...(locale === 'zh-Hans' ? ['zh-CN'] : []),
+          ...(locale === 'zh-Hant' ? ['zh-TW'] : []),
+          locale.split('-')[0],
+        ].filter(Boolean))];
+        const exists = (file) => access(file).then(() => true, () => false);
+        const hasLooseLocale = await exists(path.join(resourcesDir, `${locale}.json`));
+        const hasBundledAsar = hasLooseLocale ? false : await exists(path.join(resourcesDir, 'app.asar'));
+        const hasUnpackedApp = (hasLooseLocale || hasBundledAsar) ? false : await exists(path.join(resourcesDir, 'app'));
+        let hasLocalePak = false;
+        if (hasUnpackedApp) {
+          for (const candidate of pakCandidates) {
+            if (await exists(path.join(appDir, 'locales', `${candidate}.pak`))) {
+              hasLocalePak = true;
+              break;
+            }
+          }
+        }
+        if (!hasLooseLocale && !hasBundledAsar && !hasLocalePak) {
           throw new Error(`当前 Claude 版本未提供 ${locale} 界面语言。`);
         }
         await this.localeProfile.apply(locale);

@@ -90,7 +90,15 @@ export class ProtectionSession {
       else if (error instanceof SyntaxError) await this.quarantineCorruptedFile(this.preferenceFile, '保护偏好配置');
       else throw error;
     }
-    try { this.pending = JSON.parse(await readFile(this.file, 'utf8')); }
+    try {
+      const parsed = JSON.parse(await readFile(this.file, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !parsed.baseline || typeof parsed.baseline !== 'object' || Array.isArray(parsed.baseline)) {
+        await this.quarantineCorruptedFile(this.file, '保护会话快照');
+        this.pending = null;
+        return this.report();
+      }
+      this.pending = parsed;
+    }
     catch (error) {
       if (error.code === 'ENOENT') return this.report();
       if (error instanceof SyntaxError) {

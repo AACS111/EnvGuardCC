@@ -279,7 +279,7 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
         let profile = null;
         let profileError = null;
         try { profile = await loadProfile(profileFile); } catch { profileError = "INVALID_PROFILE"; }
-        const status = proxyStatus({ stateDir });
+        const status = proxyStatus({ stateDir, tunReady: Boolean(isTunReady?.()) });
         let cachedSelected;
         let hasSelected = false;
         const selectOnce = () => {
@@ -360,21 +360,60 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
         && !contentEncoding
         && (!Number.isFinite(declaredLength) || declaredLength <= maxScrubBodyBytes);
 
+      if (request.destroyed || request.aborted) {
+        if (!response.headersSent && !response.writableEnded) response.destroy();
+        return;
+      }
       let bufferedBody = null;
       if (shouldInspectBody) {
-        const chunks = [];
-        let totalBytes = 0;
-        let overflowed = false;
-        for await (const chunk of request) {
-          totalBytes += chunk.length;
-          if (totalBytes > maxScrubBodyBytes) {
-            overflowed = true;
+        const swallowPrePipeError = () => {};
+        const readResult = await new Promise((resolve, reject) => {
+          const chunks = [];
+          let totalBytes = 0;
+          let settled = false;
+          const cleanup = () => {
+            request.off('data', onData);
+            request.off('end', onEnd);
+            request.off('error', onError);
+            request.off('aborted', onAborted);
+            request.off('close', onClose);
+          };
+          const finish = (err, value) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (err) reject(err);
+            else resolve(value);
+          };
+          const onData = (chunk) => {
+            totalBytes += chunk.length;
             chunks.push(chunk);
-            break;
-          }
-          chunks.push(chunk);
+            if (totalBytes > maxScrubBodyBytes) {
+              request.on('error', swallowPrePipeError);
+              request.pause();
+              finish(null, { overflowed: true, chunks });
+            }
+          };
+          const onEnd = () => finish(null, { overflowed: false, chunks });
+          const onError = (err) => finish(err);
+          const onAborted = () => finish(Object.assign(new Error('Request aborted'), { code: 'ECONNRESET' }));
+          const onClose = () => {
+            if (!request.complete) finish(Object.assign(new Error('Request closed'), { code: 'ECONNRESET' }));
+          };
+          request.on('data', onData);
+          request.on('end', onEnd);
+          request.on('error', onError);
+          request.on('aborted', onAborted);
+          request.on('close', onClose);
+        }).catch(() => null);
+        if (!readResult) {
+          request.off('error', swallowPrePipeError);
+          if (!response.headersSent && !response.writableEnded) response.destroy();
+          return;
         }
+        const { overflowed, chunks } = readResult;
         if (!overflowed) {
+          request.off('error', swallowPrePipeError);
           const rawBody = Buffer.concat(chunks);
           const scrub = scrubAnthropicMessagesPayload(rawBody);
           if (scrub.attachmentsScanned > 0) {
@@ -412,6 +451,7 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
           });
           proxy.write(prefix);
           request.pipe(proxy);
+          request.off('error', swallowPrePipeError);
           request.on("aborted", () => proxy.destroy());
           response.on("close", () => { if (!response.writableEnded) proxy.destroy(); });
           return;

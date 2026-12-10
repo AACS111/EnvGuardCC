@@ -74,6 +74,7 @@ const profileFile = path.join(stateDir, "region-profile.json");
 const isTunReady = () => Boolean(tun && tun.status().state === "ready");
 const selectProxy = () => selectedProxy({ stateDir, tunReady: isTunReady() });
 async function verifyProfileBoundExit(profile, { existingExit = null } = {}) {
+  if (profile?.proxyError) resolveProfileProxy(profile);
   if (!profile?.boundExitIp) return existingExit;
   if (existingExit?.ip) {
     assertProfileExitIpMatch(profile, existingExit.ip);
@@ -387,7 +388,7 @@ async function handleRequest(req, res) {
         ...protectionState.target,
         ...(activeProfile && !activeProfile.builtin ? { profileDir: path.join(stateDir, "profiles", activeProfile.id, "desktop") } : {}),
         ...(activeProfile && !activeProfile.builtin && activeProfile.claudeConfigDir ? { claudeConfigDir: activeProfile.claudeConfigDir } : {}),
-        ...(activeProfile?.proxyUrl ? { proxy: resolveProfileProxy(activeProfile, selectProxy()) } : {}),
+        ...(activeProfile?.proxyUrl || activeProfile?.proxyError ? { proxy: resolveProfileProxy(activeProfile, selectProxy()) } : {}),
       };
       if (process.platform === "win32" && tun) {
         await localGuard.syncQuicGuard({
@@ -625,7 +626,10 @@ async function handleRequest(req, res) {
       }
       if (body?.action === 'bind-current-exit') {
         const store = await loadAccountProfiles(stateDir);
-        const targetProfile = store.profiles.find((p) => p.id === body.id) || store.profiles[0];
+        const targetProfile = body?.id
+          ? store.profiles.find((p) => p.id === body.id)
+          : (store.profiles.find((p) => p.id === store.activeId) || store.profiles[0]);
+        if (!targetProfile) throw new Error('未找到指定的账号配置。');
         const proxy = resolveProfileProxy(targetProfile, selectProxy());
         const upstream = new URL(process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com");
         const { exit } = await collectNetworkDiagnostics(upstream, { signalId: "country", proxy });
@@ -642,7 +646,10 @@ async function handleRequest(req, res) {
       }
       if (body?.action === 'verify-exit') {
         const store = await loadAccountProfiles(stateDir);
-        const targetProfile = store.profiles.find((p) => p.id === body.id) || store.profiles[0];
+        const targetProfile = body?.id
+          ? store.profiles.find((p) => p.id === body.id)
+          : (store.profiles.find((p) => p.id === store.activeId) || store.profiles[0]);
+        if (!targetProfile) throw new Error('未找到指定的账号配置。');
         const proxy = resolveProfileProxy(targetProfile, selectProxy());
         const upstream = new URL(process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com");
         const { exit, checkedAt } = await collectNetworkDiagnostics(upstream, { signalId: "country", proxy });
@@ -831,7 +838,7 @@ async function handleRequest(req, res) {
     try {
       const activeProfile = await getActiveProfile(stateDir).catch(() => null);
       await verifyProfileBoundExit(activeProfile);
-      const profileProxy = activeProfile?.proxyUrl ? resolveProfileProxy(activeProfile, selectProxy()) : undefined;
+      const profileProxy = activeProfile?.proxyUrl || activeProfile?.proxyError ? resolveProfileProxy(activeProfile, selectProxy()) : undefined;
       const accountCheck = await environmentRuntime.inspectClaudeAccount({
         autoLaunch: true,
         autoOpenTab: true,

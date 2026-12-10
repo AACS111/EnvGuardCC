@@ -3,6 +3,7 @@
 // 拦截普通浏览器、Claude 桌面端与 Claude Code 对 Claude 域名的访问；其他网站原样透传。
 
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import { execFileSync, spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -137,16 +138,22 @@ export function isLoopbackPortAlive(host, port, timeoutMs = 500) {
   });
 }
 
+function safeDecodeUriComponent(value) {
+  try { return decodeURIComponent(value || ''); } catch { return value || ''; }
+}
+
 function connectViaHttpProxy(proxyUrl, targetHost, targetPort) {
   return new Promise((resolve, reject) => {
-    const authority = `${targetHost}:${targetPort}`;
+    const formattedHost = net.isIPv6(targetHost) && !targetHost.startsWith('[') ? `[${targetHost}]` : targetHost;
+    const authority = `${formattedHost}:${targetPort}`;
     const headers = { Host: authority };
     if (proxyUrl.username || proxyUrl.password) {
-      headers['Proxy-Authorization'] = `Basic ${Buffer.from(`${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`).toString('base64')}`;
+      headers['Proxy-Authorization'] = `Basic ${Buffer.from(`${safeDecodeUriComponent(proxyUrl.username)}:${safeDecodeUriComponent(proxyUrl.password)}`).toString('base64')}`;
     }
-    const req = http.request({
-      host: proxyUrl.hostname,
-      port: Number(proxyUrl.port) || 80,
+    const transport = proxyUrl.protocol === 'https:' ? https : http;
+    const req = transport.request({
+      host: proxyUrl.hostname.replace(/^\[|\]$/g, ''),
+      port: Number(proxyUrl.port) || (proxyUrl.protocol === 'https:' ? 443 : 80),
       method: 'CONNECT',
       path: authority,
       headers,
@@ -216,11 +223,11 @@ export function createLocalGatekeeper({
   const getUpstream = () => {
     try {
       const upstream = resolveUpstream?.();
-      if (upstream?.url && !isSelfProxy(upstream.url)) return upstream;
-    } catch {
-      // 上游解析失败时不自环
+      if (upstream?.url && !isSelfProxy(upstream.url)) return { ok: true, upstream };
+      return { ok: true, upstream: null };
+    } catch (error) {
+      return { ok: false, upstream: null, error };
     }
-    return null;
   };
 
   function startWatchdog() {
@@ -416,7 +423,14 @@ export function createLocalGatekeeper({
     }
     tunnels.set(clientSocket, target.host);
     clientSocket.once('close', () => tunnels.delete(clientSocket));
-    const upstream = getUpstream();
+    const upstreamResult = getUpstream();
+    if (!upstreamResult.ok) {
+      if (!clientSocket.destroyed) {
+        clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+      }
+      return;
+    }
+    const upstream = upstreamResult.upstream;
     const connectPromise = upstream
       ? (upstream.url.protocol === 'socks5:'
         ? connectSocksProxy(upstream, target.host, target.port).then((socket) => ({ socket, head: Buffer.alloc(0) }))
@@ -466,29 +480,75 @@ export function createLocalGatekeeper({
     }
     requests.set(res, targetUrl.hostname);
     res.once('close', () => requests.delete(res));
-    const upstream = getUpstream();
+    const upstreamResult = getUpstream();
+    if (!upstreamResult.ok) {
+      res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Bad Gateway');
+      return;
+    }
+    const upstream = upstreamResult.upstream;
     const headers = { ...req.headers };
     delete headers['proxy-connection'];
-    const options = upstream && upstream.url.protocol !== 'socks5:'
-      ? {
-          host: upstream.url.hostname,
-          port: Number(upstream.url.port) || 80,
-          method: req.method,
-          path: targetUrl.href,
-          headers,
-        }
-      : {
-          host: targetUrl.hostname,
-          port: Number(targetUrl.port) || 80,
-          method: req.method,
-          path: `${targetUrl.pathname}${targetUrl.search}`,
-          headers,
-        };
-    const proxyReq = http.request(options, (proxyRes) => {
-      proxyRes.on('error', () => res.destroy());
-      res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
-      proxyRes.pipe(res);
-    });
+    delete headers['proxy-authorization'];
+    let proxyReq;
+    if (upstream && upstream.url.protocol === 'socks5:') {
+      const targetHost = targetUrl.hostname.replace(/^\[|\]$/g, '');
+      const targetPort = Number(targetUrl.port) || 80;
+      const agent = new http.Agent({ keepAlive: false });
+      const socksAbort = new AbortController();
+      agent.createConnection = (_opts, callback) => {
+        void connectSocksProxy(upstream, targetHost, targetPort, socksAbort.signal).then(
+          (sock) => callback(null, sock),
+          (err) => callback(err),
+        );
+      };
+      proxyReq = http.request({
+        host: targetHost,
+        port: targetPort,
+        method: req.method,
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        headers,
+        agent,
+      }, (proxyRes) => {
+        proxyRes.on('error', () => res.destroy());
+        res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+        proxyRes.pipe(res);
+      });
+      proxyReq.once('close', () => {
+        socksAbort.abort();
+        agent.destroy();
+      });
+    } else if (upstream) {
+      if (upstream.url.username || upstream.url.password) {
+        headers['proxy-authorization'] = `Basic ${Buffer.from(`${safeDecodeUriComponent(upstream.url.username)}:${safeDecodeUriComponent(upstream.url.password)}`).toString('base64')}`;
+      }
+      const upstreamTransport = upstream.url.protocol === 'https:' ? https : http;
+      proxyReq = upstreamTransport.request({
+        host: upstream.url.hostname.replace(/^\[|\]$/g, ''),
+        port: Number(upstream.url.port) || (upstream.url.protocol === 'https:' ? 443 : 80),
+        method: req.method,
+        path: targetUrl.href,
+        headers,
+        agent: false,
+      }, (proxyRes) => {
+        proxyRes.on('error', () => res.destroy());
+        res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+        proxyRes.pipe(res);
+      });
+    } else {
+      proxyReq = http.request({
+        host: targetUrl.hostname.replace(/^\[|\]$/g, ''),
+        port: Number(targetUrl.port) || 80,
+        method: req.method,
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        headers,
+        agent: false,
+      }, (proxyRes) => {
+        proxyRes.on('error', () => res.destroy());
+        res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+        proxyRes.pipe(res);
+      });
+    }
     proxyReq.setTimeout(30000, () => proxyReq.destroy(new Error('Upstream HTTP request timed out')));
     res.once('close', () => {
       if (!res.writableEnded) proxyReq.destroy();
@@ -560,15 +620,19 @@ export function createLocalGatekeeper({
     if (stopping) return stopping;
     stopping = (async () => {
       stopDriftMonitor();
-      await restoreSystemProxyTakeover();
-      const active = server;
-      server = null;
-      listenPort = null;
-      if (!active) return;
-      const closed = new Promise(resolve => active.close(resolve));
-      active.closeAllConnections?.();
-      for (const socket of tunnels.keys()) socket.destroy();
-      await closed;
+      try {
+        await restoreSystemProxyTakeover();
+      } finally {
+        const active = server;
+        server = null;
+        listenPort = null;
+        if (active) {
+          const closed = new Promise(resolve => active.close(resolve));
+          active.closeAllConnections?.();
+          for (const socket of tunnels.keys()) socket.destroy();
+          await closed;
+        }
+      }
     })().finally(() => { stopping = null; });
     return stopping;
   }

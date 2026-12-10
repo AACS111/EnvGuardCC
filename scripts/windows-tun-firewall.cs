@@ -180,7 +180,10 @@ public static class EnvGuardTunFirewall
         {
             if (adapter.OperationalStatus != OperationalStatus.Up ||
                 !Regex.IsMatch(adapter.Name + " " + adapter.Description, tunPattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) continue;
-            var properties = adapter.GetIPProperties().GetIPv4Properties();
+            IPv4InterfaceProperties properties;
+            try { properties = adapter.GetIPProperties().GetIPv4Properties(); }
+            catch (NetworkInformationException) { continue; }
+            catch (PlatformNotSupportedException) { continue; }
             if (properties == null || properties.Index != index) continue;
             ulong luid;
             Check(ConvertInterfaceIndexToLuid(index, out luid), "ConvertInterfaceIndexToLuid");

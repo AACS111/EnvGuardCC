@@ -11,7 +11,7 @@ export async function windowsClaudeTargets({ env = process.env, home = homedir()
     '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
     "$ErrorActionPreference = 'Stop'",
     'try { $p = @(Get-AppxPackage -Name Claude) } catch { $p = @() }',
-    "$rows = @($p | ForEach-Object { @{ package = $_.PackageFamilyName; exe = (Join-Path $_.InstallLocation 'app/Claude.exe') } })",
+    "$rows = @($p | ForEach-Object { $exe = if ($_.InstallLocation) { Join-Path $_.InstallLocation 'app/Claude.exe' } else { '' }; @{ package = $_.PackageFamilyName; exe = if ($exe -and (Test-Path -LiteralPath $exe)) { $exe } else { '' } } })",
     'try { $running = @(Get-Process -Name claude -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Path } catch { $null } } | Where-Object { $_ } | Sort-Object -Unique); foreach ($rp in $running) { $rows += @{ package = ""; exe = $rp } } } catch {}',
     'ConvertTo-Json -Compress -InputObject @($rows)',
   ].join('; ');

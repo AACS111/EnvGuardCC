@@ -314,3 +314,51 @@ test('findDesktop 在 Windows 上跳过 Squirrel 外层 stub 与 claude-code CLI
     /未找到 Claude 桌面应用包/,
   );
 });
+
+test('Issue #18: 新版 unpacked/pak 结构的 Windows Claude Desktop 通过界面语言校验', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'checkcc-unpacked-pak-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const exe = path.join(root, 'Claude_18.35363', 'app', 'Claude.exe');
+  await mkdir(path.join(path.dirname(exe), 'resources', 'app'), { recursive: true });
+  await mkdir(path.join(path.dirname(exe), 'locales'), { recursive: true });
+  await writeFile(exe, '');
+  await writeFile(path.join(path.dirname(exe), 'locales', 'en-US.pak'), '');
+
+  const child = new EventEmitter();
+  child.stderr = new EventEmitter();
+  Object.assign(child, { pid: 22345, exitCode: null, signalCode: null, unref() {}, kill() { this.signalCode = 'SIGTERM'; this.emit('exit', null, 'SIGTERM'); return true; } });
+  const launcher = new DesktopLauncher({
+    stateDir: path.join(root, 'state'),
+    platform: 'win32',
+    findExecutable: async () => exe,
+    resolveProxy: () => null,
+    startProcess: () => { queueMicrotask(() => child.emit('spawn')); return child; },
+  });
+  t.after(() => launcher.close());
+  const res = await launcher.launch({ locale: 'en-US' });
+  assert.equal(res.state, 'running');
+  assert.equal(res.locale, 'en-US');
+});
+
+test('windowsClaudeTargets 忽略空的 Appx InstallLocation 且 stopClaudeDesktopProcesses 过滤空路径桌面进程', async () => {
+  const { windowsClaudeTargets } = await import('./windows-claude-targets.mjs');
+  const found = await windowsClaudeTargets({
+    env: { LOCALAPPDATA: path.join(tmpdir(), 'nonexistent-local-' + Date.now()) },
+    home: path.join(tmpdir(), 'nonexistent-home-' + Date.now()),
+    exec: async (_ps, args) => {
+      assert.ok(args[3].includes('if ($_.InstallLocation)'));
+      return { stdout: JSON.stringify([{ package: 'Claude_pzs8sxrjxfjjc', exe: '' }]) };
+    },
+  });
+  assert.deepEqual(found.packages, ['Claude_pzs8sxrjxfjjc']);
+  assert.deepEqual(found.programs, []);
+
+  let capturedScript = '';
+  await stopClaudeDesktopProcesses({
+    platform: 'win32',
+    run: async (_ps, args) => { capturedScript = args[3]; return { stdout: '' }; },
+  });
+  assert.ok(capturedScript.includes('if ($_.SessionId -ne $session) { return $false }'));
+  assert.ok(capturedScript.includes('if (-not $_.Path -or ($_.Path -match $cliPath)) { return $false }'));
+  assert.ok(capturedScript.includes('try { $exited = $_.HasExited }'));
+});

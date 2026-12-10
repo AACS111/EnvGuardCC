@@ -1,16 +1,34 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { createGateway } from './claude-gateway.mjs';
-import { applyHostsBlock } from './local-guard.mjs';
+import { createGateway, setCloak } from './claude-gateway.mjs';
+import { createDesktopGateway } from './desktop-gateway.mjs';
+import { DesktopLocale } from './desktop-locale.mjs';
+import { loadAccountProfiles, resolveProfileProxy } from './account-profiles.mjs';
+import { createLocalGatekeeper } from './local-gatekeeper.mjs';
+import {
+  applyHostsBlock,
+  buildVerifiedElevatedLauncher,
+  buildWindowsFirewallRules,
+  buildWindowsFirewallScript,
+  createLocalGuard,
+} from './local-guard.mjs';
 import { createGuardWorkerServer, isAllowedWorkerInfoFile } from './local-guard-worker.mjs';
 import { collectNegativeProbes, parseStunMappedAddress } from './gateway-diagnostics.mjs';
-import { detectBypassSockets } from './session-monitor.mjs';
+import { createSessionMonitor, detectBypassSockets } from './session-monitor.mjs';
 import { ProtectionSession } from './protection-session.mjs';
 import { createProtectionService } from './protection-service.mjs';
+import { BrowserCloakController } from './browser-cloak.mjs';
+import { DebugConnection, EnvironmentRuntime } from './environment-runtime.mjs';
+import {
+  confirmExitAnchor,
+  readExitPolicy,
+  updateExitPolicySettings,
+} from './exit-policy-store.mjs';
 import { detectWindowsIpv6DirectRoute } from './windows-tun.mjs';
 
 test('P0-1: createGateway 在启用 authToken 与 allowedOrigin 时拒绝任意 localhost 与无令牌请求', async (t) => {
@@ -228,4 +246,679 @@ test('回归: createProtectionService 不传 mock gatewayRequest 时可经精确
   assert.equal(started.enabled, true);
   const stopped = await service.stop({ shutdown: true });
   assert.equal(stopped.enabled, false);
+});
+
+test('Round-2 回归: buildWindowsFirewallScript 在 engage 清理 WFP 且相同 hosts 用 SHA256 比对；verified launcher 包含 SHA-256 校验', async (t) => {
+  const engage = buildWindowsFirewallRules({ action: 'engage', programs: ['C:\\Apps\\Claude.exe'] }).join('\n');
+  assert.ok(engage.includes('EnvGuardTunFirewall'));
+  assert.ok(engage.includes('[EnvGuardTunFirewall]::Update([string[]]@()'));
+
+  const script = buildWindowsFirewallScript({
+    action: 'release',
+    programs: [],
+    hostsPath: 'C:\\Windows\\System32\\drivers\\etc\\hosts',
+    hostsContent: '127.0.0.1 localhost\n',
+  });
+  assert.ok(script.includes('$egccSame'));
+  assert.ok(script.includes('Get-FileHash -LiteralPath $hostsPath -Algorithm SHA256'));
+  assert.ok(script.includes('if (-not $egccSame) { [System.IO.File]::WriteAllBytes'));
+
+  const launcher = buildVerifiedElevatedLauncher('C:\\temp\\test.ps1', 'A'.repeat(64));
+  const m = /-EncodedCommand','([A-Za-z0-9+/=]+)'/.exec(launcher);
+  assert.ok(m);
+  const decodedInner = Buffer.from(m[1], 'base64').toString('utf16le');
+  assert.ok(decodedInner.includes('SHA256'));
+  assert.ok(decodedInner.includes('A'.repeat(64)));
+
+  const dir = await mkdtemp(path.join(tmpdir(), 'egcc-mac-noop-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let macCalls = 0;
+  const macGuard = createLocalGuard({
+    stateDir: dir,
+    platform: 'darwin',
+    hostsPath: path.join(dir, 'hosts'),
+    configureMacGuard: async () => { macCalls++; return true; },
+  });
+  await macGuard.shutdown();
+  assert.equal(macCalls, 0);
+});
+
+test('Round-2 回归: protection-service 在 release/remediate 竞态下保持合闸且不复用过期 epoch', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'egcc-epoch-race-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let firstStarted;
+  let finishFirst;
+  const waitFirstStart = new Promise((resolve) => { firstStarted = resolve; });
+  const holdFirst = new Promise((resolve) => { finishFirst = resolve; });
+  let engageCount = 0;
+  let actualEngaged = false;
+  const localGuard = {
+    isEnabled: () => true,
+    engage: async ({ canEngage = () => true } = {}) => {
+      const idx = ++engageCount;
+      if (idx === 1) {
+        firstStarted();
+        await holdFirst;
+      }
+      if (canEngage()) actualEngaged = true;
+      return { active: actualEngaged };
+    },
+    release: async () => { actualEngaged = false; return { active: false }; },
+    blockProxy: async () => {},
+  };
+  let tunState = 'ready';
+  const tun = { status: () => ({ state: tunState }), refresh: async () => ({ state: tunState }) };
+  const service = createProtectionService({
+    stateDir: dir,
+    runtime: { policy: {}, enabled: false, clients: new Map(), load: async () => {}, restore: async () => ({ results: [] }), close: async () => ({ results: [] }) },
+    browserCloak: { sync: async () => ({ results: [], requestProbe: { state: 'verified' } }), close: async () => {} },
+    currentZone: async () => 'UTC',
+    setZone: async () => {},
+    canTest: () => true,
+    detectExit: async () => ({ primary: { ip: '198.51.100.1', countryCode: 'US', timezone: 'America/Los_Angeles', hosting: false }, consistentCountry: true }),
+    localGuard,
+    tun,
+    platform: 'win32',
+    gatewayRequest: async () => ({ cloak: { enabled: false } }),
+  });
+
+  // 1. Invalid remediateDirectBypass while TUN is ready must not disturb an active armGuard() engage
+  const armP = service.armGuard();
+  await waitFirstStart;
+  const skipped = await service.remediateDirectBypass([{ remote: '160.79.104.10', port: 443 }]);
+  assert.equal(skipped.skipped, true);
+  finishFirst();
+  await armP;
+  assert.equal(actualEngaged, true);
+  assert.equal(engageCount, 1);
+
+  // 2. When TUN is ready and service.start() runs afterApply->releaseGuard() mid-remediateDirectBypass,
+  // releaseEpoch advances so the stale in-flight remediateDirectBypass must not mark guardArmed = true.
+  const dir2 = await mkdtemp(path.join(tmpdir(), 'egcc-epoch-real-'));
+  t.after(() => rm(dir2, { recursive: true, force: true }));
+  let guard2EngageIdx = 0;
+  let remediateEntered;
+  let releaseRemediate;
+  const waitRemediateEnter = new Promise((resolve) => { remediateEntered = resolve; });
+  const holdRemediate = new Promise((resolve) => { releaseRemediate = resolve; });
+  let bypassCanEngageResult = null;
+  let service2TunState = 'missing';
+  const guard2 = {
+    isEnabled: () => true,
+    engage: async ({ canEngage = () => true } = {}) => {
+      const idx = ++guard2EngageIdx;
+      if (idx === 2) {
+        remediateEntered();
+        await holdRemediate;
+        bypassCanEngageResult = Boolean(canEngage());
+        return { active: bypassCanEngageResult };
+      }
+      return { active: Boolean(canEngage()) };
+    },
+    release: async () => ({ active: false }),
+    blockProxy: async () => {},
+  };
+  const service2 = createProtectionService({
+    stateDir: dir2,
+    runtime: { policy: {}, enabled: false, clients: new Map(), load: async () => {}, apply: async () => ({ results: [], requestProbe: { state: 'verified' } }), restore: async () => ({ results: [] }), close: async () => ({ results: [] }) },
+    browserCloak: { sync: async () => ({ results: [], requestProbe: { state: 'verified' } }), close: async () => {} },
+    currentZone: async () => 'UTC',
+    setZone: async () => {},
+    canTest: () => true,
+    detectExit: async () => ({ primary: { ip: '198.51.100.1', countryCode: 'US', timezone: 'America/Los_Angeles', hosting: false }, consistentCountry: true }),
+    localGuard: guard2,
+    tun: { status: () => ({ state: service2TunState }), refresh: async () => ({ state: service2TunState }) },
+    platform: 'win32',
+    gatewayRequest: async () => ({ cloak: { enabled: false } }),
+  });
+  await service2.armGuard();
+  const staleBypassP = service2.remediateDirectBypass([{ remote: '160.79.104.10', port: 443 }]);
+  await waitRemediateEnter;
+  service2TunState = 'ready';
+  await service2.start('http://127.0.0.1:3030');
+  releaseRemediate();
+  const staleBypassRes = await staleBypassP;
+  assert.equal(staleBypassRes.skipped, true);
+  assert.equal(bypassCanEngageResult, false);
+  await service2.stop({ preserveIntent: false });
+  service2.stopTunWatch?.();
+});
+
+test('Round-2 回归: local-gatekeeper 经 SOCKS5 上游转发普通 HTTP（不直连泄漏），stop() 在 reg 恢复失败时仍关闭端口', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'egcc-gk-socks-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const socksConnects = [];
+  let seenHeaders = null;
+  const targetServer = http.createServer((req, res) => { seenHeaders = req.headers; res.end('via-socks-http'); });
+  await new Promise((resolve) => targetServer.listen(0, '127.0.0.1', resolve));
+  const netMod = await import('node:net');
+  const socksServer = netMod.createServer((socket) => {
+    socket.once('data', () => {
+      socket.write(Buffer.from([0x05, 0x00]));
+      socket.once('data', (reqBuf) => {
+        const atyp = reqBuf[3];
+        let host = '';
+        let portOffset = 4;
+        if (atyp === 1) {
+          host = `${reqBuf[4]}.${reqBuf[5]}.${reqBuf[6]}.${reqBuf[7]}`;
+          portOffset = 8;
+        } else if (atyp === 3) {
+          const len = reqBuf[4];
+          host = reqBuf.subarray(5, 5 + len).toString('utf8');
+          portOffset = 5 + len;
+        }
+        const port = reqBuf.readUInt16BE(portOffset);
+        socksConnects.push(`${host}:${port}`);
+        const up = netMod.connect(port, host, () => {
+          socket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+          socket.pipe(up);
+          up.pipe(socket);
+        });
+        up.on('error', () => socket.destroy());
+      });
+    });
+  });
+  await new Promise((resolve) => socksServer.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    socksServer.closeAllConnections?.();
+    await new Promise((r) => socksServer.close(r));
+    targetServer.closeAllConnections?.();
+    await new Promise((r) => targetServer.close(r));
+  });
+
+  const targetPort = targetServer.address().port;
+  const gatekeeper = createLocalGatekeeper({
+    stateDir: dir,
+    takeoverSystemProxy: false,
+    resolveUpstream: () => ({ url: new URL(`socks5://127.0.0.1:${socksServer.address().port}`) }),
+  });
+  const { port } = await gatekeeper.start(0);
+  t.after(() => gatekeeper.stop());
+  const body = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      method: 'GET',
+      path: `http://127.0.0.1:${targetPort}/ping`,
+      headers: { Host: `127.0.0.1:${targetPort}`, 'Proxy-Authorization': 'Basic dXNlcjpzZWNyZXQ=' },
+    }, (res) => {
+      let text = '';
+      res.on('data', (c) => { text += c; });
+      res.once('end', () => resolve({ status: res.statusCode, text }));
+    });
+    req.once('error', reject);
+    req.end();
+  });
+  assert.equal(body.status, 200);
+  assert.equal(body.text, 'via-socks-http');
+  assert.equal(socksConnects.length, 1);
+  assert.equal(seenHeaders['proxy-authorization'], undefined);
+
+  const gkDir = await mkdtemp(path.join(tmpdir(), 'egcc-gk-stop-'));
+  t.after(() => rm(gkDir, { recursive: true, force: true }));
+  const brokenGk = createLocalGatekeeper({
+    stateDir: gkDir,
+    platform: 'win32',
+    takeoverSystemProxy: false,
+    run: () => { throw new Error('reg failed'); },
+  });
+  await brokenGk.start(0);
+  await writeFile(
+    path.join(gkDir, 'gatekeeper-backup.json'),
+    JSON.stringify({ version: 1, platform: 'win32', gatekeeperAddress: 'http://127.0.0.1:4444', original: { proxyEnable: false, proxyServer: null } }),
+  );
+  await assert.rejects(() => brokenGk.stop(), /reg failed/);
+  assert.equal(brokenGk.status().running, false);
+});
+
+test('Round-2 回归: desktop-gateway 拒绝 [::] 与 [::ffff:127.0.0.1] 回环 SSRF，且凭据含 % 不崩溃', async (t) => {
+  const relay = createDesktopGateway({ proxy: { url: new URL('http://user:100%@127.0.0.1:65535') } });
+  await new Promise((resolve) => relay.server.listen(0, '127.0.0.1', resolve));
+  t.after(() => relay.close());
+  const netMod = await import('node:net');
+  const port = relay.server.address().port;
+
+  for (const auth of ['[::]:3010', '[::ffff:127.0.0.1]:3010', '[::7f00:1]:3010', '0.0.0.0:3010']) {
+    const sock = netMod.connect(port, '127.0.0.1');
+    await new Promise((resolve) => sock.once('connect', resolve));
+    const reply = new Promise((resolve) => sock.once('data', resolve));
+    sock.write(`CONNECT ${auth} HTTP/1.1\r\nHost: ${auth}\r\n\r\n`);
+    assert.match(String(await reply), /400 Bad Request/);
+    sock.destroy();
+  }
+
+  const sock2 = netMod.connect(port, '127.0.0.1');
+  await new Promise((resolve) => sock2.once('connect', resolve));
+  const reply2 = new Promise((resolve) => sock2.once('data', resolve));
+  sock2.write('CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n');
+  assert.match(String(await reply2), /502 Bad Gateway/);
+  sock2.destroy();
+});
+
+test('Round-2 回归: claude-gateway >32MiB chunked POST /v1/messages 正常流式转发，并传递 tunReady', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'egcc-gw-large-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let receivedBytes = 0;
+  let upstreamTransferEncoding = null;
+  let upstreamContentLength = undefined;
+  const upstream = http.createServer((req, res) => {
+    upstreamTransferEncoding = req.headers['transfer-encoding'] ?? null;
+    upstreamContentLength = req.headers['content-length'];
+    req.on('data', (c) => { receivedBytes += c.length; });
+    req.once('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, receivedBytes }));
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const prevUpstream = process.env.CHECKCC_UPSTREAM;
+  process.env.CHECKCC_UPSTREAM = `http://127.0.0.1:${upstream.address().port}`;
+  await writeFile(
+    path.join(dir, 'region-profile.json'),
+    JSON.stringify({ updatedAt: new Date().toISOString(), target: { language: 'en-US', locale: 'en-US' } }),
+  );
+  const tunDir = await mkdtemp(path.join(tmpdir(), 'egcc-gw-tunstatus-'));
+  t.after(() => rm(tunDir, { recursive: true, force: true }));
+  await writeFile(path.join(tunDir, 'external-proxy.json'), JSON.stringify({ mode: 'custom', address: 'http://127.0.0.1:7890' }), 'utf8');
+  const gw = createGateway({
+    stateDir: dir,
+    upstreamBase: `http://127.0.0.1:${upstream.address().port}`,
+    profileFile: path.join(dir, 'region-profile.json'),
+    isTunReady: () => true,
+  });
+  await new Promise((resolve) => gw.listen(0, '127.0.0.1', resolve));
+  const tunGw = createGateway({
+    stateDir: tunDir,
+    profileFile: path.join(dir, 'region-profile.json'),
+    isTunReady: () => true,
+  });
+  await new Promise((resolve) => tunGw.listen(0, '127.0.0.1', resolve));
+  const nonTunGw = createGateway({
+    stateDir: tunDir,
+    profileFile: path.join(dir, 'region-profile.json'),
+    isTunReady: () => false,
+  });
+  await new Promise((resolve) => nonTunGw.listen(0, '127.0.0.1', resolve));
+  let savedCloakEnabled = false;
+  t.after(async () => {
+    setCloak(savedCloakEnabled);
+    if (prevUpstream === undefined) delete process.env.CHECKCC_UPSTREAM;
+    else process.env.CHECKCC_UPSTREAM = prevUpstream;
+    nonTunGw.closeAllConnections?.();
+    await new Promise((r) => nonTunGw.close(r));
+    tunGw.closeAllConnections?.();
+    await new Promise((r) => tunGw.close(r));
+    gw.closeAllConnections?.();
+    await new Promise((r) => gw.close(r));
+    upstream.closeAllConnections?.();
+    await new Promise((r) => upstream.close(r));
+  });
+  const statusBefore = await (await fetch(`http://127.0.0.1:${tunGw.address().port}/__checkcc/status`, {
+    headers: { Origin: 'http://127.0.0.1:3030', 'X-CheckCC-Client': 'gateway-ui' },
+  })).json();
+  const statusNonTun = await (await fetch(`http://127.0.0.1:${nonTunGw.address().port}/__checkcc/status`, {
+    headers: { Origin: 'http://127.0.0.1:3030', 'X-CheckCC-Client': 'gateway-ui' },
+  })).json();
+  savedCloakEnabled = statusBefore.cloak.enabled;
+  assert.equal(statusBefore.transport, 'node-native-direct');
+  assert.equal(statusBefore.proxy.mode, 'direct');
+  assert.equal(statusNonTun.transport, 'node-native-proxy');
+  assert.equal(statusNonTun.proxy.source, 'custom');
+  assert.equal(statusNonTun.proxy.address, 'http://127.0.0.1:7890');
+  setCloak(true);
+
+  const chunk = Buffer.alloc(1024 * 1024, 0x61);
+  const totalChunks = 33;
+  const expectedBytes = chunk.length * totalChunks;
+  const res = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: gw.address().port,
+      method: 'POST',
+      path: '/v1/messages',
+      headers: { 'Content-Type': 'application/json', 'Transfer-Encoding': 'chunked' },
+    }, (r) => {
+      let text = '';
+      r.on('data', (c) => { text += c; });
+      r.once('end', () => resolve({ status: r.statusCode, json: JSON.parse(text) }));
+    });
+    req.once('error', reject);
+    for (let i = 0; i < totalChunks; i++) req.write(chunk);
+    req.end();
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.receivedBytes, expectedBytes);
+  assert.equal(upstreamTransferEncoding, 'chunked');
+  assert.equal(upstreamContentLength, undefined);
+});
+
+test('Round-2 回归: BrowserCloakController cached 后 launch:true 启动浏览器，EnvironmentRuntime TUN 模式禁用 QUIC 且出错清理', async (t) => {
+  const applyCalls = [];
+  let inspectCalls = 0;
+  const runtime = {
+    clients: new Map(),
+    policy: {},
+    enabled: true,
+    load: async () => {},
+    apply: async (_p, _o, kinds) => {
+      applyCalls.push([...kinds]);
+      return { results: kinds.map((k) => ({ target: k, state: 'verified', pages: 1 })) };
+    },
+    inspectCurrent: async () => { inspectCalls++; return { results: [] }; },
+    probeBrowserHeaders: async () => ({ state: 'verified' }),
+    suspend: async () => ({ results: [] }),
+  };
+  const fakeState = {
+    version: 1,
+    cloak: { enabled: true, updatedAt: '2026-12-01T00:00:00Z' },
+    profile: { language: 'en-US', locale: 'en-US', updatedAt: '2026-12-01T00:00:00Z' },
+    proxy: { mode: 'system', source: 'system', address: null },
+  };
+  const controller = new BrowserCloakController(runtime, { intervalMs: 60_000 });
+  controller.gatewayState = async () => fakeState;
+  await controller.sync('http://127.0.0.1:3000', { launch: false, force: true });
+  assert.equal(applyCalls.length, 1);
+  assert.deepEqual(applyCalls[0], []);
+
+  await controller.sync('http://127.0.0.1:3000', { launch: true });
+  assert.equal(applyCalls.length, 2);
+  assert.deepEqual(applyCalls[1], ['web']);
+  assert.equal(inspectCalls, 0);
+  await controller.close();
+  assert.equal(controller.timer, null);
+
+  // Must remain restartable after close()!
+  const restarted = await controller.sync('http://127.0.0.1:3000', { launch: true, force: true });
+  assert.equal(restarted.enabled, true);
+  assert.equal(applyCalls.length, 3);
+  await controller.close();
+
+  // EnvironmentRuntime TUN mode (networkProxy: null) disables QUIC & non-proxied WebRTC UDP, and inspectClaudeAccount cleans up on mismatch
+  const dir = await mkdtemp(path.join(tmpdir(), 'egcc-envrt-tun-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let capturedArgs = null;
+  let closedCalled = false;
+  const envRt = new EnvironmentRuntime({
+    stateDir: dir,
+    headless: false,
+    networkProxy: null,
+    browserPathProvider: async () => 'C:\\fake\\chrome.exe',
+    spawnProcess: (_exe, args) => {
+      capturedArgs = args;
+      const fakeChild = { pid: 99999, exitCode: 1, unref() {}, on() {}, once() {} };
+      return fakeChild;
+    },
+  });
+  await assert.rejects(() => envRt.launch('web', 'http://127.0.0.1:3000'), /受管浏览器未开放脚本接入/);
+  assert.ok(Array.isArray(capturedArgs));
+  assert.ok(capturedArgs.includes('--no-proxy-server'));
+  assert.ok(capturedArgs.includes('--disable-quic'));
+  assert.ok(capturedArgs.includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'));
+
+  let killed = false;
+  const { EventEmitter } = await import('node:events');
+  const mismatchRt = new EnvironmentRuntime({ stateDir: dir, networkProxy: null });
+  mismatchRt.load = async () => {};
+  mismatchRt.launch = async () => {
+    const fakeChild = Object.assign(new EventEmitter(), {
+      pid: 43210,
+      exitCode: null,
+      signalCode: null,
+      kill() { killed = true; this.exitCode = 0; this.emit('exit', 0); return true; },
+    });
+    const inst = {
+      kind: 'web',
+      reused: false,
+      networkKey: 'http://127.0.0.1:9999',
+      child: fakeChild,
+      client: { closed: false, send: async () => { closedCalled = true; }, disconnect() {} },
+      proxyRelay: { close: async () => {} },
+      sessions: new Map(),
+      tasks: new Set(),
+    };
+    mismatchRt.clients.set('web', inst);
+    return inst;
+  };
+  await assert.rejects(() => mismatchRt.inspectClaudeAccount({ tunReady: true, autoLaunch: true }), /未绑定到当前保护通道/);
+  assert.equal(closedCalled, true);
+  assert.equal(killed, true);
+  assert.equal(mismatchRt.clients.has('web'), false);
+});
+
+test('Round-2 回归: exit-policy-store 损坏失败关闭并可显式恢复、account-profiles 暴露无效默认代理、DesktopLocale 切换配置先还原旧目录', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'egcc-state-robust-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await writeFile(path.join(dir, 'exit-policy.json'), '{"mode":"static","anchor":{"ip":"not-an-ip"}}', 'utf8');
+  await assert.rejects(() => readExitPolicy(dir), /exit-policy|损坏|失败/);
+  await assert.rejects(() => confirmExitAnchor(dir, {}), /缺少有效的出口信息/);
+  await assert.rejects(() => confirmExitAnchor(dir, { ip: 'not-an-ip', countryCode: 'US' }), /格式无效/);
+  await assert.rejects(() => confirmExitAnchor(dir, { ip: '203.0.113.10', countryCode: 'US' }), /exit-policy|损坏|失败/);
+  await assert.rejects(() => updateExitPolicySettings(dir, { closeBrowserOnBreak: true }), /exit-policy|损坏|失败/);
+  await assert.rejects(() => readExitPolicy(dir), /exit-policy|损坏|失败/);
+  const recovered = await updateExitPolicySettings(dir, { mode: 'country', clearAnchor: true });
+  assert.equal(recovered.mode, 'country');
+  await writeFile(path.join(dir, 'exit-policy.json'), '{"mode":"static","anchor":{"countryCode":"US"}}', 'utf8');
+  await assert.rejects(() => readExitPolicy(dir), /exit-policy|损坏|失败/);
+  await updateExitPolicySettings(dir, { mode: 'country', clearAnchor: true });
+  await confirmExitAnchor(dir, { ip: '203.0.113.10', countryCode: 'US' });
+  assert.equal((await readExitPolicy(dir)).anchor.countryCode, 'US');
+
+  await writeFile(path.join(dir, 'account-profiles.json'), JSON.stringify({
+    activeId: 'default',
+    profiles: [{ id: 'default', name: '默认', proxyUrl: 'http://example.com:7890' }],
+  }), 'utf8');
+  const profiles = await loadAccountProfiles(dir);
+  assert.equal(profiles.profiles[0].proxyUrl, null);
+  assert.ok(profiles.profiles[0].proxyError);
+  assert.throws(() => resolveProfileProxy(profiles.profiles[0], null), /账号配置代理无效/);
+  const { updateAccountProfile } = await import('./account-profiles.mjs');
+  const afterRename = await updateAccountProfile(dir, 'default', { name: '重命名' });
+  assert.ok(afterRename.profiles[0].proxyError);
+  const afterClear = await updateAccountProfile(dir, 'default', { proxyUrl: null });
+  assert.equal(afterClear.profiles[0].proxyError, undefined);
+  assert.equal((await loadAccountProfiles(dir)).profiles[0].proxyError, undefined);
+
+  const profA = path.join(dir, 'profileA');
+  const profB = path.join(dir, 'profileB');
+  const dl = new DesktopLocale(dir, { profileDir: profA });
+  await dl.apply('ja-JP');
+  assert.equal(JSON.parse(await readFile(path.join(profA, 'config.json'), 'utf8')).locale, 'ja-JP');
+  dl.setProfileDir(profB);
+  await dl.apply('ko-KR');
+  const afterA = JSON.parse(await readFile(path.join(profA, 'config.json'), 'utf8'));
+  const afterB = JSON.parse(await readFile(path.join(profB, 'config.json'), 'utf8'));
+  assert.equal(Object.hasOwn(afterA, 'locale'), false);
+  assert.equal(afterB.locale, 'ko-KR');
+  await dl.restore();
+});
+
+test('Round-3 回归: desktop-gateway IPv6/0.x/CONNECT 重绑定拦截、gatekeeper 上游失败关闭、熔断不复用跳过条件及会话隔离', async (t) => {
+  const netMod = await import('node:net');
+  let reachedVictim = false;
+  const victim = http.createServer((_req, res) => {
+    reachedVictim = true;
+    res.writeHead(200);
+    res.end('victim');
+  });
+  await new Promise((resolve) => victim.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => victim.close(resolve)));
+
+  // 1. Direct mode: 0.1.2.3, uncompressed [0:0:0:0:0:ffff:127.0.0.1], HTTP DNS rebind & CONNECT DNS rebind
+  const dg = createDesktopGateway({
+    proxy: null,
+    lookup: async () => [{ address: '::ffff:127.0.0.1', family: 6 }],
+  });
+  await new Promise((resolve) => dg.server.listen(0, '127.0.0.1', resolve));
+  t.after(() => dg.close());
+  const dgPort = dg.server.address().port;
+
+  for (const auth of [`0.1.2.3:${victim.address().port}`, `[0:0:0:0:0:ffff:127.0.0.1]:${victim.address().port}`, `[0:0:0:0:0:ffff:7f00:1]:${victim.address().port}`]) {
+    const sock = netMod.connect(dgPort, '127.0.0.1');
+    await new Promise((resolve) => sock.once('connect', resolve));
+    const reply = new Promise((resolve) => sock.once('data', resolve));
+    sock.write(`CONNECT ${auth} HTTP/1.1\r\nHost: ${auth}\r\n\r\n`);
+    assert.match(String(await reply), /400 Bad Request/);
+    sock.destroy();
+  }
+
+  const httpBlocked = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: dgPort,
+      method: 'GET',
+      path: `http://rebind.example.test:${victim.address().port}/probe`,
+    }, (res) => { res.resume(); resolve(res.statusCode); });
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(httpBlocked, 400);
+  assert.equal(dg.snapshot().lastConnection?.error, 'LOOPBACK_BLOCKED');
+
+  const connectSock = netMod.connect(dgPort, '127.0.0.1');
+  await new Promise((resolve) => connectSock.once('connect', resolve));
+  const connectReply = new Promise((resolve) => connectSock.once('data', resolve));
+  connectSock.write(`CONNECT rebind.example.test:${victim.address().port} HTTP/1.1\r\nHost: rebind.example.test:${victim.address().port}\r\n\r\n`);
+  assert.match(String(await connectReply), /400 Bad Request/);
+  connectSock.destroy();
+
+  // 2. Proxy mode CONNECT DNS rebinding veto
+  const dgProxy = createDesktopGateway({
+    proxy: { url: new URL(`http://127.0.0.1:${victim.address().port}`) },
+    lookup: async () => [{ address: '0:0:0:0:0:ffff:127.0.0.1', family: 6 }],
+  });
+  await new Promise((resolve) => dgProxy.server.listen(0, '127.0.0.1', resolve));
+  t.after(() => dgProxy.close());
+  const proxyConnectSock = netMod.connect(dgProxy.server.address().port, '127.0.0.1');
+  await new Promise((resolve) => proxyConnectSock.once('connect', resolve));
+  const proxyConnectReply = new Promise((resolve) => proxyConnectSock.once('data', resolve));
+  proxyConnectSock.write(`CONNECT rebind.example.test:${victim.address().port} HTTP/1.1\r\nHost: rebind.example.test:${victim.address().port}\r\n\r\n`);
+  assert.match(String(await proxyConnectReply), /400 Bad Request/);
+  proxyConnectSock.destroy();
+  assert.equal(reachedVictim, false);
+
+  // 3. local-gatekeeper fails closed (502) when resolveUpstream throws
+  const gkDir = await mkdtemp(path.join(tmpdir(), 'egcc-gk-failclosed-'));
+  t.after(() => rm(gkDir, { recursive: true, force: true }));
+  const failGk = createLocalGatekeeper({
+    stateDir: gkDir,
+    takeoverSystemProxy: false,
+    resolveUpstream: () => { throw new Error('broken upstream'); },
+  });
+  const { port: gkPort } = await failGk.start(0);
+  t.after(() => failGk.stop());
+  const gkHttpStatus = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: gkPort,
+      method: 'GET',
+      path: `http://127.0.0.1:${victim.address().port}/probe`,
+    }, (res) => { res.resume(); resolve(res.statusCode); });
+    req.once('error', reject);
+    req.end();
+  });
+  assert.equal(gkHttpStatus, 502);
+  const gkConnSock = netMod.connect(gkPort, '127.0.0.1');
+  await new Promise((resolve) => gkConnSock.once('connect', resolve));
+  const gkConnReply = new Promise((resolve) => gkConnSock.once('data', resolve));
+  gkConnSock.write(`CONNECT 127.0.0.1:${victim.address().port} HTTP/1.1\r\nHost: 127.0.0.1:${victim.address().port}\r\n\r\n`);
+  assert.match(String(await gkConnReply), /502 Bad Gateway/);
+  gkConnSock.destroy();
+  assert.equal(reachedVictim, false);
+
+  // 4. Hard circuit-break must NOT coalesce onto conditional remediateDirectBypass and must trip on corrupt_policy
+  const dir = await mkdtemp(path.join(tmpdir(), 'egcc-ps-guard-cancel-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let engageCalls = 0;
+  let releaseFirst;
+  let notifyFirstEntered;
+  const onFirstEntered = new Promise((resolve) => { notifyFirstEntered = resolve; });
+  const fakeGuard = {
+    isEnabled: () => true,
+    engage: async () => {
+      engageCalls++;
+      if (engageCalls === 1) {
+        notifyFirstEntered();
+        await new Promise((resolve) => { releaseFirst = resolve; });
+      }
+      return { active: true };
+    },
+    release: async () => ({ active: false }),
+    blockProxy: async () => {},
+  };
+  let tunState = 'missing';
+  const service = createProtectionService({
+    stateDir: dir,
+    runtime: { policy: {}, enabled: false, clients: new Map(), load: async () => {}, restore: async () => ({ results: [] }), close: async () => ({ results: [] }) },
+    browserCloak: { sync: async () => ({ results: [], requestProbe: { state: 'verified' } }), close: async () => {} },
+    currentZone: async () => 'UTC',
+    setZone: async () => {},
+    canTest: () => true,
+    detectExit: async () => ({ primary: { ip: '198.51.100.1', countryCode: 'US', timezone: 'America/Los_Angeles', hosting: false }, consistentCountry: true }),
+    localGuard: fakeGuard,
+    tun: { refresh: async () => ({ state: tunState, error: null }), status: () => ({ state: tunState, error: null }) },
+    platform: 'win32',
+    gatewayRequest: async () => ({ cloak: { enabled: false } }),
+  });
+  t.after(() => service.stopTunWatch?.());
+  const p1 = service.remediateDirectBypass([{ remote: '160.79.104.10', port: 443 }]);
+  await onFirstEntered;
+  tunState = 'ready';
+  const pBreak = service.triggerExitCircuitBreak({ violation: 'drift', reason: 'forced test break' }, { stopSession: false });
+  releaseFirst();
+  const [p1Res] = await Promise.all([p1, pBreak]);
+  assert.equal(p1Res.skipped, true);
+  assert.equal(engageCalls, 2);
+  assert.equal(service.report().tun?.guardPending, false);
+
+  const corruptDir = await mkdtemp(path.join(tmpdir(), 'egcc-corrupt-break-'));
+  t.after(() => rm(corruptDir, { recursive: true, force: true }));
+  await writeFile(path.join(corruptDir, 'exit-policy.json'), '{"mode":"bad"}', 'utf8');
+  const corruptService = createProtectionService({
+    stateDir: corruptDir,
+    runtime: { policy: {}, enabled: false, clients: new Map(), load: async () => {}, restore: async () => ({ results: [] }), close: async () => ({ results: [] }) },
+    browserCloak: { sync: async () => ({ results: [], requestProbe: { state: 'verified' } }), close: async () => {} },
+    currentZone: async () => 'UTC',
+    setZone: async () => {},
+    canTest: () => true,
+    detectExit: async () => ({ primary: { ip: '198.51.100.1', countryCode: 'US', timezone: 'America/Los_Angeles', hosting: false }, consistentCountry: true }),
+    localGuard: fakeGuard,
+    tun: { refresh: async () => ({ state: 'ready', error: null }), status: () => ({ state: 'ready', error: null }) },
+    platform: 'win32',
+    gatewayRequest: async () => ({ cloak: { enabled: false } }),
+  });
+  t.after(() => corruptService.stopTunWatch?.());
+  await assert.rejects(() => corruptService.start('http://127.0.0.1:3030'), /exit-policy|损坏|失败/);
+  assert.ok(corruptService.report().history.some((e) => String(e.message || e).includes('读取出口锚定策略文件失败')));
+
+  // 5. session-monitor startSession awaits prior sampling before resetting state + DebugConnection null frame
+  const monDir = await mkdtemp(path.join(tmpdir(), 'egcc-mon-overlap-'));
+  t.after(() => rm(monDir, { recursive: true, force: true }));
+  let resolveOldSample;
+  const oldSampleGate = new Promise((resolve) => { resolveOldSample = resolve; });
+  let sampleSeq = 0;
+  const monitor = createSessionMonitor({
+    stateDir: monDir,
+    intervalMs: 0,
+    sampleSnapshot: async () => {
+      const idx = ++sampleSeq;
+      if (idx === 1) {
+        await oldSampleGate;
+        return { currentExit: { ip: '198.51.100.222', countryCode: 'JP' }, tunState: 'ready' };
+      }
+      return { currentExit: { ip: '203.0.113.10', countryCode: 'US' }, tunState: 'ready' };
+    },
+  });
+  const pendingSample = monitor.sampleNow();
+  const startPromise = monitor.startSession({ currentExit: { ip: '203.0.113.10', countryCode: 'US' }, tunState: 'ready' });
+  resolveOldSample();
+  await Promise.all([pendingSample, startPromise]);
+  const snap = monitor.snapshot();
+  assert.equal(snap.currentExit?.ip, '203.0.113.10');
+  assert.equal(snap.exitChangeCount, 0);
+  assert.equal(snap.exitTrail.some((e) => e.ip === '198.51.100.222'), false);
+  await monitor.stopSession?.({ reason: 'test' });
+
+  const dbg = new DebugConnection(() => {}, () => {});
+  assert.doesNotThrow(() => dbg.receive('null'));
 });
