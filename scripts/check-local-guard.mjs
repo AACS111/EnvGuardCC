@@ -553,6 +553,10 @@ test('Windows 提权工作进程仅首次启动弹窗一次，后续反复启停
 
   await guard.engage();
   await guard.release();
+  await guard.setLockOnExit(false);
+  assert.equal(readLocalGuardSettings(dir).lockOnExit, false);
+  await guard.setLockOnExit(true);
+  assert.equal(readLocalGuardSettings(dir).lockOnExit, true);
   await guard.engage();
   await guard.release();
   await guard.shutdown({ keepEngaged: false });
@@ -611,6 +615,38 @@ test('提权工作进程拒绝无效令牌并在父进程异常退出后自动�
   assert.equal(shutdownCalled, true);
   assert.equal(releasedOnExit, true);
   assert.equal(hasHostsBlock(await readFile(hostsFile, 'utf8')), false);
+});
+
+test('守护进程在父进程退出时采用刚同步的退出锁定设置', { timeout: 5000 }, async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-guard-exit-lock-'));
+  const hostsPath = path.join(dir, 'hosts');
+  const actions = [];
+  let parentAlive = true;
+  let finishShutdown;
+  const shutdown = new Promise(resolve => { finishShutdown = resolve; });
+  const token = 'b'.repeat(64);
+  const worker = createGuardWorkerServer({
+    token, hostsPath, lockOnExit: false, parentPid: 999999, pollIntervalMs: 15,
+    isParentAlive: () => parentAlive,
+    runFirewall: async ({ action }) => { actions.push(action); },
+    onShutdown: finishShutdown,
+  });
+  t.after(async () => {
+    await worker.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const { port } = await worker.listen();
+  const response = await fetch(`http://127.0.0.1:${port}/exit-lock`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-EnvGuard-Worker-Token': token },
+    body: JSON.stringify({ lockOnExit: true }),
+  });
+  assert.deepEqual(await response.json(), { ok: true });
+  assert.deepEqual(actions, [], '更新设置时无需重建系统规则');
+  parentAlive = false;
+  await shutdown;
+  assert.deepEqual(actions, ['engage']);
+  assert.equal(hasHostsBlock(await readFile(hostsPath, 'utf8')), true);
 });
 
 test('门卫优先绑定固定端口，端口被占用时自动回退到随机端口', async (t) => {

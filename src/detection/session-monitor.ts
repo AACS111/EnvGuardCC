@@ -323,6 +323,11 @@ export function fetchSessionMonitor(): Promise<SessionMonitorSnapshot> {
   return helperRequest<SessionMonitorSnapshot>('/session-monitor');
 }
 
+export async function fetchSessionMonitorHistory(): Promise<{ events: SessionMonitorEvent[] }> {
+  const session = await helperRequest('/session?tokenOnly=1');
+  return helperRequest<{ events: SessionMonitorEvent[] }>('/session-monitor/history', session.token, {});
+}
+
 export async function generateHealthReport(): Promise<HealthReportResponse> {
   const session = await helperRequest('/session?tokenOnly=1');
   return helperRequest<HealthReportResponse>('/session-monitor/report', session.token, {});

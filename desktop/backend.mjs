@@ -275,7 +275,7 @@ try {
   settings = await store.load();
   const { createGateway } = await import('../scripts/claude-gateway.mjs');
   let tunReadyFn = () => false;
-  let canForwardDirectFn = () => true;
+  let canForwardDirectFn = () => false;
   gateway = createGateway({
     authToken,
     allowedOrigin: () => origin,
@@ -289,6 +289,7 @@ try {
     authToken,
     allowedOrigin: () => origin,
     requireAuthToken: true,
+    onTunDropped: () => gateway.dropDirectConnections(),
   });
   if (!helper.server) { helper = null; throw new Error('本机助手端口已被占用，请先退出旧服务。'); }
   if (typeof helper.isTunReady === 'function') tunReadyFn = helper.isTunReady;

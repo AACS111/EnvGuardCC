@@ -667,6 +667,22 @@ export function createWindowsGuardWorkerClient({
     }
   }
 
+  async function syncExitLock(lockOnExit) {
+    const current = session;
+    if (!current) return;
+    const response = await requestImpl({
+      port: current.port,
+      method: 'POST',
+      urlPath: '/exit-lock',
+      headers: { 'X-EnvGuard-Worker-Token': current.token },
+      body: { lockOnExit },
+      timeoutMs: 4000,
+    });
+    if (!response.ok) {
+      throw new Error(response.json?.error || `无法同步退出锁定（HTTP ${response.status}）`);
+    }
+  }
+
   async function shutdown({ release = false } = {}) {
     const current = session;
     session = null;
@@ -708,6 +724,7 @@ export function createWindowsGuardWorkerClient({
 
   return {
     apply,
+    syncExitLock,
     shutdown,
     readFirewallDrops,
     hasSession: () => Boolean(session),
@@ -1075,11 +1092,26 @@ export function createLocalGuard({
     }
   }
 
-  async function setLockOnExit(value) {
+  function setLockOnExit(value) {
+    return serializeGuard(() => updateLockOnExit(value));
+  }
+
+  async function updateLockOnExit(value) {
     const next = value === true;
-    if (stateDir) {
-      const current = readLocalGuardSettings(stateDir);
-      await saveLocalGuardSettings(stateDir, { ...current, lockOnExit: next });
+    const previous = lockOnExit;
+    try {
+      await workerClient?.syncExitLock?.(next);
+      if (stateDir) {
+        const current = readLocalGuardSettings(stateDir);
+        await saveLocalGuardSettings(stateDir, { ...current, lockOnExit: next });
+      }
+    } catch (error) {
+      try {
+        await workerClient?.syncExitLock?.(previous);
+      } catch {
+        throw new Error('退出锁定同步失败，无法确认守护进程状态。请重试。', { cause: error });
+      }
+      throw error;
     }
     lockOnExit = next;
     return lockOnExit;

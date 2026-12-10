@@ -350,7 +350,8 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   let tunLoss = null;
   const handleTunMissing = () => {
     if (tunLoss) return tunLoss;
-    if (!isProtectionActiveOrStarting()) return;
+    const relayCut = Promise.resolve().then(() => onTunDropped?.()).catch(() => {});
+    if (!isProtectionActiveOrStarting()) return relayCut;
     const version = session.intentVersion;
     const sameIntent = () => !stopped && session.intentVersion === version;
     tunLoss = (async () => {
@@ -363,7 +364,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
         engagedPromise,
         blocked,
         browserCut,
-        Promise.resolve(onTunDropped?.()).catch(() => {}),
+        relayCut,
       ]);
       // 已执行阻断的会话需要完整恢复，即使 TUN 在等待期间已经重新就绪。
       if (!sameIntent() || !session.desiredEnabled || !session.state.enabled) return;

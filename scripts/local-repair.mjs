@@ -803,6 +803,13 @@ async function handleRequest(req, res) {
       return send(200, sessionMonitor.snapshot());
     } catch (error) { return send(500, { error: error.message }); }
   }
+  if (req.url === "/session-monitor/history") {
+    if (req.method !== "POST") return send(405, { error: "仅支持 POST。" });
+    if (!authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效。" });
+    try {
+      return send(200, { events: await sessionMonitor.getEventHistory() });
+    } catch (error) { return send(500, { error: error.message }); }
+  }
   if (req.url === "/session-monitor/report") {
     if (req.method !== "POST") return send(405, { error: "仅支持 POST。" });
     if (!authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效。" });
@@ -1022,7 +1029,7 @@ const server = http.createServer((req, res) => {
 server.requestTimeout = 120000;
 server.headersTimeout = 10000;
 server.on("error", (error) => { if (error.code !== "EADDRINUSE") console.error(`[repair] ${error.code}: ${error.message}`); });
-export async function startRepairHelper(listenPort = port, { readTimezone = readSystemTimezone, createGuard = createLocalGuard, createTun = createPlatformTun, stopDesktopProcesses = stopClaudeDesktopProcesses, authToken = null, allowedOrigin = null, requireAuthToken = false } = {}) {
+export async function startRepairHelper(listenPort = port, { readTimezone = readSystemTimezone, createGuard = createLocalGuard, createTun = createPlatformTun, stopDesktopProcesses = stopClaudeDesktopProcesses, authToken = null, allowedOrigin = null, requireAuthToken = false, onTunDropped } = {}) {
   stopDesktop = stopDesktopProcesses;
   if (typeof authToken === "string" && /^[a-f0-9]{64}$/.test(authToken)) {
     secret = authToken;
@@ -1139,7 +1146,10 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
       };
     },
   });
-  protection = createProtectionService({ stateDir, runtime: environmentRuntime, browserCloak, currentZone, setZone, restoreTimezone: process.platform === "darwin" ? restoreSavedTimezone : undefined, canTest: () => !changing && !protectionChanging && !closing, detectExit: sampleExit, localGuard, tun, claudeLocaleSettings, sessionMonitor, authToken: strictTokenMode ? secret : null, defaultOrigin: allowedOrigin, onTunDropped: () => desktopLauncher.dropDirectConnections?.() });
+  protection = createProtectionService({ stateDir, runtime: environmentRuntime, browserCloak, currentZone, setZone, restoreTimezone: process.platform === "darwin" ? restoreSavedTimezone : undefined, canTest: () => !changing && !protectionChanging && !closing, detectExit: sampleExit, localGuard, tun, claudeLocaleSettings, sessionMonitor, authToken: strictTokenMode ? secret : null, defaultOrigin: allowedOrigin, onTunDropped: () => {
+    try { desktopLauncher.dropDirectConnections(); }
+    finally { onTunDropped?.(); }
+  } });
   timezoneReader = readTimezone;
   try {
     // Never silently abandon an active routing configuration from an older version.

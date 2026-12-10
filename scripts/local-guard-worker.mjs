@@ -277,6 +277,18 @@ export function createGuardWorkerServer({
       }
     }
 
+    if (req.method === 'POST' && req.url === '/exit-lock') {
+      if (closing) return send(503, { error: '工作进程正在关闭。' });
+      try {
+        const { lockOnExit } = await readJsonBody(req);
+        if (typeof lockOnExit !== 'boolean') return send(400, { error: '退出锁定必须是布尔值。' });
+        await serialize(() => { keepLockedOnParentExit = lockOnExit; });
+        return send(200, { ok: true });
+      } catch (error) {
+        return send(400, { error: error?.message || '无法更新退出锁定。' });
+      }
+    }
+
     if (req.method === 'POST' && req.url === '/apply') {
       if (closing) return send(503, { error: '工作进程正在关闭。' });
       try {

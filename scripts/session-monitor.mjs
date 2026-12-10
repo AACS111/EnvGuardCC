@@ -3194,6 +3194,17 @@ export function createSessionMonitor({
     });
   }
 
+  async function readEventLog() {
+    const raw = eventsFile ? await readOptionalText(eventsFile) : null;
+    return (raw ?? '')
+      .split(/\r?\n/)
+      .filter((line) => line.trim())
+      .map((line) => {
+        try { return JSON.parse(line); } catch { return null; }
+      })
+      .filter((item) => item && typeof item === 'object' && typeof item.kind === 'string');
+  }
+
   async function load() {
     if (!loadPromise) {
       loadPromise = (async () => {
@@ -3230,19 +3241,9 @@ export function createSessionMonitor({
         }
         if (eventsFile) {
           try {
-            const raw = await readOptionalText(eventsFile);
-            if (raw) {
-              const parsed = raw
-                .split(/\r?\n/)
-                .map((line) => line.trim())
-                .filter(Boolean)
-                .map((line) => {
-                  try { return JSON.parse(line); } catch { return null; }
-                })
-                .filter((item) => item && typeof item === 'object' && typeof item.kind === 'string');
-              persistedLineCount = parsed.length;
-              events = parsed.slice(-maxEvents);
-            }
+            const parsed = await readEventLog();
+            persistedLineCount = parsed.length;
+            events = parsed.slice(-maxEvents);
           } catch {
             events = [];
           }
@@ -3855,6 +3856,16 @@ export function createSessionMonitor({
     return [...events];
   }
 
+  async function getEventHistory() {
+    await load();
+    const persisted = await readEventLog();
+    const byId = new Map();
+    for (const event of [...persisted, ...events]) {
+      if (typeof event.id === 'string' && typeof event.at === 'string') byId.set(event.id, event);
+    }
+    return [...byId.values()].reverse().sort((a, b) => b.at.localeCompare(a.at));
+  }
+
   async function refreshHistory() {
     if (typeof inspectHistory !== 'function') return latestHistory;
     try {
@@ -3921,6 +3932,7 @@ export function createSessionMonitor({
     recordCircuitBreak,
     snapshot,
     getEvents,
+    getEventHistory,
     generateReport,
   };
 }

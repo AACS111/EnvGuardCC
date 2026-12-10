@@ -349,6 +349,7 @@ test('TUN 掉线事件驱动毫秒级触发 localGuard.engage()，普通探测�
     canTest: () => true,
     detectExit: async () => ({ primary: { ip: '198.51.100.10', countryCode: 'US', timezone: 'America/Los_Angeles', hosting: false }, consistentCountry: true }),
     gatewayRequest: async endpoint => endpoint === '/__checkcc/simulation' ? { state: 'passed' } : { cloak: { enabled: false } },
+    onTunDropped: () => events.push('dropDirectConnections'),
   });
   t.after(() => service.stopTunWatch?.());
 
@@ -367,6 +368,7 @@ test('TUN 掉线事件驱动毫秒级触发 localGuard.engage()，普通探测�
   assert.equal(service.report().enabled, true);
   assert.equal(tun.status().state, 'ready');
   assert.equal(events.filter(e => e === 'engage').length, 0);
+  assert.ok(!events.includes('dropDirectConnections'));
   probeTimeoutJitter = false;
 
   // 2. TUN 网卡真正断开（FlClash 退出/关闭虚拟网卡）-> 毫秒级触发 localGuard.engage() 并暂停放行
@@ -378,6 +380,7 @@ test('TUN 掉线事件驱动毫秒级触发 localGuard.engage()，普通探测�
   }
   assert.equal(blocked, true);
   assert.ok(events.includes('engage'));
+  assert.ok(events.includes('dropDirectConnections'));
   assert.equal(tun.status().state, 'missing');
   const deadlineSuspended = Date.now() + 1000;
   while (service.report().enabled && Date.now() < deadlineSuspended) {

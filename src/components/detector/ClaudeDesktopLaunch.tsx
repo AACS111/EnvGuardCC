@@ -91,12 +91,12 @@ export function ClaudeDesktopLaunch({ locale, connected, protectionEnabled }: { 
     : managedRunning ? count ? text(`客户端运行中，EnvGuardCC 已转发 ${count} 条连接。`, `Client running. EnvGuardCC forwarded ${count} connections.`) : text('客户端进程已启动，尚未收到网关连接。', 'Client process started. No gateway connection received yet.')
     : running ? text('Claude 桌面客户端正在运行。', 'Claude Desktop is running.')
     : !protectionEnabled ? text('请先开启虚拟网卡和环境防护。', 'Enable TUN and environment protection first.')
-    : status?.state === 'opened' ? text('已请求普通打开；客户端保护及网络路径尚未验证。', 'Open requested; client protection and routing are unverified.')
+    : status?.state === 'opened' ? text('已请求普通打开。断线防直连依赖系统出站策略。', 'Open requested. Direct-connection blocking on tunnel loss depends on the system egress policy.')
     : status?.state === 'exited' ? text('启动进程已退出，可重新启动。', 'The launch process exited. You can start again.')
     : text('点击打开 Claude 桌面客户端。', 'Open the Claude desktop client.');
   const failure = error || readError || status?.error || (running && last?.state === 'failed' ? text('最近一次连接失败：', 'Last connection failed: ') + last.error : '');
   const hint = running ? text('关闭所有 Claude 桌面客户端实例。', 'Close all Claude Desktop instances.')
-    : standard ? text('普通打开已安装的 Claude，不注入代理或修改个人资料。', 'Open installed Claude normally without changing its profile or proxy.')
+    : standard ? text('普通打开使用系统网络。需要防止隧道断线后直连时，请在系统防火墙或 TUN 客户端启用断线阻断。', 'Normal launch uses system networking. To block direct connections after tunnel loss, enable fail-closed egress in the firewall or TUN client.')
     : text('通过 EnvGuardCC 代理启动，对齐出口语言与环境。', 'Starts through the EnvGuardCC managed launcher aligned with exit locale.');
   const title = [detail, failure, hint].filter(Boolean).join('\n');
   const label = stopping ? text('关闭中…', 'Closing…') : starting ? text('启动中…', 'Starting…')

@@ -201,12 +201,34 @@ test('persists history after stopSession and reloads cleanly into a new instance
     assert.equal(second.getEvents().length, 5);
     assert.equal(loaded.recentEvents[0]?.kind, 'protection_stopped');
 
+
     // Clean report check
     const cleanReport = buildHealthReport(loaded, second.getEvents());
     assert.equal(cleanReport.verdict, 'clean');
     assert.equal(cleanReport.localFindings.length, 0);
     assert.ok(cleanReport.passedChecks.length >= 6);
     assert.match(cleanReport.externalFactorsNote, /Stripe/);
+  });
+});
+
+test('returns the retained monitoring log beyond the recent event window', async () => {
+  await withTempDir(async (stateDir) => {
+    const records = Array.from({ length: 35 }, (_, index) => ({
+      id: String(index),
+      at: new Date(Date.UTC(2026, 11, 1, 12, index)).toISOString(),
+      level: index === 0 ? 'risk' : 'info',
+      kind: index === 0 ? 'direct_bypass' : 'note',
+      title: index === 0 ? 'Direct connection' : 'Info',
+      detail: index === 0 ? '192.0.2.100:443' : '',
+    }));
+    await writeFile(path.join(stateDir, 'session-monitor.jsonl'), records.map((event) => JSON.stringify(event)).join('\n') + '\n{');
+    const monitor = createSessionMonitor({ stateDir, intervalMs: 0, maxEvents: 30 });
+
+    assert.equal((await monitor.load()).recentEvents.length, 30);
+    const history = await monitor.getEventHistory();
+    assert.equal(history.length, 35);
+    assert.equal(history[0].id, '34');
+    assert.deepEqual(history.at(-1), records[0]);
   });
 });
 

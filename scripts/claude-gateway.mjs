@@ -144,7 +144,7 @@ function isLoopbackHost(hostname) {
   return bare === "localhost" || bare === "::1" || (isIP(bare) === 4 && bare.startsWith("127."));
 }
 
-export function createGateway({ upstreamBase = "https://api.anthropic.com", profileFile = defaultProfile, stateDir = defaultStateDir, collect = collectNetworkDiagnostics, cacheMs = 15000, updates = createUpdateChecker(), subscriptions = createSubscriptionLoader(), authToken = null, allowedOrigin = null, isTunReady = () => false, canForwardDirect = null, selectProxy = null } = {}) {
+export function createGateway({ upstreamBase = "https://api.anthropic.com", profileFile = defaultProfile, stateDir = defaultStateDir, collect = collectNetworkDiagnostics, cacheMs = 15000, updates = createUpdateChecker(), subscriptions = createSubscriptionLoader(), authToken = null, allowedOrigin = null, isTunReady = () => false, canForwardDirect = isTunReady, selectProxy = null } = {}) {
   const upstream = new URL(upstreamBase);
   if (!["http:", "https:"].includes(upstream.protocol) || upstream.username || upstream.password || upstream.search || upstream.hash) throw new Error("CHECKCC_UPSTREAM 必须是无凭证、无查询参数的 HTTP(S) 地址。");
   const probeTargets = new Map();
@@ -184,6 +184,14 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
     }
     return pendingDiagnostics.get(key);
   };
+  const directRequests = new Set();
+  const directBlockedMessage = "虚拟网卡（TUN）未就绪，已拒绝直连转发。";
+  const isDirectRoute = (target, route) => !route.proxy && !isLoopbackHost(target.hostname);
+  const directBlocked = (target, route) => isDirectRoute(target, route) && !canForwardDirect?.();
+  const rejectDirect = response => sendJson(response, 503, {
+    code: "TUN_NOT_READY",
+    error: directBlockedMessage,
+  });
   let lastClues = null;
   const server = http.createServer(async (request, response) => {
     try {
@@ -296,9 +304,14 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
           return cachedSelected;
         };
         const route = status.state === "unavailable" ? null : requestTransport(upstream, selectOnce);
+        const blockedRoute = route && directBlocked(upstream, route);
         const report = {
           version: 1, networkMode: "external-proxy", upstream: upstream.href, platform: process.platform, profile, profileError, rewrites,
-          transport: !route ? "unavailable" : route.proxy ? "node-native-proxy" : "node-native-direct", proxy: route?.info ?? { mode: "unavailable", source: status.source, address: null, detail: status.detail }, proxyEnvironmentDetected: Boolean(process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY || process.env.https_proxy || process.env.http_proxy || process.env.all_proxy),
+          transport: !route || blockedRoute ? "unavailable" : route.proxy ? "node-native-proxy" : "node-native-direct",
+          proxy: !route || blockedRoute
+            ? { mode: "unavailable", source: status.source, address: null, detail: blockedRoute ? directBlockedMessage : status.detail }
+            : route.info,
+          proxyEnvironmentDetected: Boolean(process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY || process.env.https_proxy || process.env.http_proxy || process.env.all_proxy),
           previewHeaders: safeHeaders(buildHeaders({}, profile, cloaked.enabled)), lastRequest, lastFailure, clues: lastClues,
           // 声明面自洽情况：只报事实，不参与打分；矛盾时用户能直接看见是哪一项。
           headerAlignment: lastRequest ? headerConsistency(lastRequest.headers) : null,
@@ -309,6 +322,7 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
           const signalId = new URL(rawPath, "http://localhost").searchParams.get("signal");
           if (signalId && !/^[a-zA-Z][a-zA-Z0-9]{0,63}$/.test(signalId)) return sendJson(response, 400, { error: "无效检测项。" });
           if (!route) return sendJson(response, 502, { error: status.detail });
+          if (blockedRoute) return rejectDirect(response);
           const diagnosticProxy = selectOnce();
           Object.assign(report, signalId ? await collect(upstream, { signalId, proxy: diagnosticProxy }) : await networkDiagnostics(diagnosticProxy, diagnosticProxy?.url.href ?? "system-route"));
           // 出口 IP 历史：只记录观测，不参与打分；变化次数由界面展示。
@@ -354,11 +368,37 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
       let transport;
       try { transport = requestTransport(target, select); }
       catch (error) { return sendJson(response, 502, { error: error.message }); }
-      const directDisallowed = () => !isSimulation && !transport.proxy && !isLoopbackHost(target.hostname) && typeof canForwardDirect === "function" && !canForwardDirect();
-      if (directDisallowed()) {
-        return sendJson(response, 503, { error: "虚拟网卡（TUN）未就绪，已拒绝直连转发。" });
-      }
+      const direct = !isSimulation && isDirectRoute(target, transport);
+      const directDisallowed = () => direct && !canForwardDirect?.();
+      if (directDisallowed()) return rejectDirect(response);
       if (!isSimulation && profile && cloaked.enabled) rewrites += 1;
+
+      const forward = () => {
+        const proxy = transportRequest(target, { method: request.method, headers: outbound, signal: AbortSignal.timeout(120000), ...(direct ? { agent: false } : {}) }, (upstreamResponse) => {
+          record.status = upstreamResponse.statusCode ?? null;
+          record.elapsedMs = Date.now() - started;
+          record.tls = target.protocol === "https:" ? { authorized: upstreamResponse.socket.authorized === true, protocol: upstreamResponse.socket.getProtocol?.() ?? null } : null;
+          if (isClaudeRequest) { lastRequest = record; lastFailure = null; lastClues = extractClientClues(request.headers); }
+          const responseHeaders = { ...upstreamResponse.headers };
+          const hopHeaders = String(responseHeaders.connection ?? "").toLowerCase().split(",").map((key) => key.trim());
+          for (const key of ["transfer-encoding", "connection", "keep-alive", "upgrade", "proxy-authenticate", "proxy-authorization", "te", "trailer", ...hopHeaders]) delete responseHeaders[key];
+          response.writeHead(upstreamResponse.statusCode || 502, responseHeaders);
+          upstreamResponse.on("error", () => response.destroy());
+          upstreamResponse.pipe(response);
+        }, transport.proxy);
+        if (direct) {
+          directRequests.add(proxy);
+          proxy.once("close", () => directRequests.delete(proxy));
+        }
+        request.on("aborted", () => proxy.destroy());
+        response.on("close", () => { if (!response.writableEnded) proxy.destroy(); });
+        proxy.on("error", (error) => {
+          if (isClaudeRequest) lastFailure = { at: new Date().toISOString(), error: error.code ?? "UPSTREAM_ERROR" };
+          if (!response.headersSent) sendJson(response, 502, { error: `网关无法连接上游：${error.code ?? "UPSTREAM_ERROR"}` });
+          else response.destroy();
+        });
+        return proxy;
+      };
 
       const contentType = String(request.headers["content-type"] ?? "").toLowerCase();
       const contentEncoding = String(request.headers["content-encoding"] ?? "").trim();
@@ -442,68 +482,34 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
         } else {
           if (directDisallowed()) {
             request.off('error', swallowPrePipeError);
-            return sendJson(response, 503, { error: "虚拟网卡（TUN）未就绪，已拒绝直连转发。" });
+            return rejectDirect(response);
           }
           // 超过 32MB 上限时流式续传，不阻断正常请求。
-          const prefix = Buffer.concat(chunks);
-          const proxy = transportRequest(target, { method: request.method, headers: outbound, signal: AbortSignal.timeout(120000) }, (upstreamResponse) => {
-            record.status = upstreamResponse.statusCode ?? null;
-            record.elapsedMs = Date.now() - started;
-            record.tls = target.protocol === "https:" ? { authorized: upstreamResponse.socket.authorized === true, protocol: upstreamResponse.socket.getProtocol?.() ?? null } : null;
-            if (isClaudeRequest) { lastRequest = record; lastFailure = null; lastClues = extractClientClues(request.headers); }
-            const responseHeaders = { ...upstreamResponse.headers };
-            const hopHeaders = String(responseHeaders.connection ?? "").toLowerCase().split(",").map((key) => key.trim());
-            for (const key of ["transfer-encoding", "connection", "keep-alive", "upgrade", "proxy-authenticate", "proxy-authorization", "te", "trailer", ...hopHeaders]) delete responseHeaders[key];
-            response.writeHead(upstreamResponse.statusCode || 502, responseHeaders);
-            upstreamResponse.on("error", () => response.destroy());
-            upstreamResponse.pipe(response);
-          }, transport.proxy);
-          proxy.on("error", (error) => {
-            if (isClaudeRequest) lastFailure = { at: new Date().toISOString(), error: error.code ?? "UPSTREAM_ERROR" };
-            if (!response.headersSent) sendJson(response, 502, { error: `网关无法连接上游：${error.code ?? "UPSTREAM_ERROR"}` });
-            else response.destroy();
-          });
-          proxy.write(prefix);
+          const proxy = forward();
+          proxy.write(Buffer.concat(chunks));
           request.pipe(proxy);
           request.off('error', swallowPrePipeError);
-          request.on("aborted", () => proxy.destroy());
-          response.on("close", () => { if (!response.writableEnded) proxy.destroy(); });
           return;
         }
       }
 
-      if (directDisallowed()) {
-        return sendJson(response, 503, { error: "虚拟网卡（TUN）未就绪，已拒绝直连转发。" });
-      }
-      const proxy = transportRequest(target, { method: request.method, headers: outbound, signal: AbortSignal.timeout(120000) }, (upstreamResponse) => {
-        record.status = upstreamResponse.statusCode ?? null;
-        record.elapsedMs = Date.now() - started;
-        record.tls = target.protocol === "https:" ? { authorized: upstreamResponse.socket.authorized === true, protocol: upstreamResponse.socket.getProtocol?.() ?? null } : null;
-        if (isClaudeRequest) { lastRequest = record; lastFailure = null; lastClues = extractClientClues(request.headers); }
-        const responseHeaders = { ...upstreamResponse.headers };
-        const hopHeaders = String(responseHeaders.connection ?? "").toLowerCase().split(",").map((key) => key.trim());
-        for (const key of ["transfer-encoding", "connection", "keep-alive", "upgrade", "proxy-authenticate", "proxy-authorization", "te", "trailer", ...hopHeaders]) delete responseHeaders[key];
-        response.writeHead(upstreamResponse.statusCode || 502, responseHeaders);
-        upstreamResponse.on("error", () => response.destroy());
-        upstreamResponse.pipe(response);
-      }, transport.proxy);
-      proxy.on("error", (error) => {
-        if (isClaudeRequest) lastFailure = { at: new Date().toISOString(), error: error.code ?? "UPSTREAM_ERROR" };
-        if (!response.headersSent) sendJson(response, 502, { error: `网关无法连接上游：${error.code ?? "UPSTREAM_ERROR"}` });
-        else response.destroy();
-      });
+      if (directDisallowed()) return rejectDirect(response);
+      const proxy = forward();
       if (bufferedBody !== null) {
         proxy.end(bufferedBody);
       } else {
         request.pipe(proxy);
       }
-      request.on("aborted", () => proxy.destroy());
-      response.on("close", () => { if (!response.writableEnded) proxy.destroy(); });
     } catch {
       if (!response.headersSent) sendJson(response, 500, { error: "网关诊断或转发失败，请稍后重试。" });
       else response.destroy();
     }
   });
+  server.dropDirectConnections = () => {
+    for (const request of directRequests) {
+      request.destroy(Object.assign(new Error("TUN route lost"), { code: "TUN_NOT_READY" }));
+    }
+  };
   server.on("close", () => simulation.dispose());
   return server;
 }
