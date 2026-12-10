@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { appendFile, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { homedir, networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -124,6 +124,8 @@ function isSuspiciousUdpLocalAddress(rawIp) {
   return true;
 }
 
+const TUN_INTERFACE_PATTERN = /\b(?:wintun|u?tun\d*|mihomo|flclash|clash|sing-box|meta\s+tunnel)\b/i;
+
 function isTunLocalIp(ip) {
   if (typeof ip !== 'string') return false;
   const trimmed = ip.trim();
@@ -134,22 +136,44 @@ function isTunLocalIp(ip) {
   return a === 198 && (b === 18 || b === 19);
 }
 
+function collectActiveTunLocalIps(listInterfaces = networkInterfaces) {
+  const ips = new Set();
+  try {
+    const interfaces = listInterfaces?.() ?? {};
+    for (const [name, entries] of Object.entries(interfaces)) {
+      if (!TUN_INTERFACE_PATTERN.test(name)) continue;
+      for (const entry of entries ?? []) {
+        if (!entry || entry.internal || !entry.address) continue;
+        if (entry.family === 'IPv4' || entry.family === 4) {
+          ips.add(String(entry.address).trim());
+        }
+      }
+    }
+  } catch {
+    // 网卡枚举失败时回退仅按 198.18.0.0/15 判断
+  }
+  return ips;
+}
+
 /**
  * Layer 2: Detect active claude.exe sockets bypassing TUN/local proxy (Windows).
  * Flags TCP connections directly to public IPs (outside 198.18.0.0/15 TUN Fake-IP & local/RFC1918)
- * excluding sockets whose local address belongs to the TUN adapter (198.18.0.0/15),
- * and UDP endpoints bound to non-loopback, non-198.18.0.1, non-wildcard local IPs.
+ * excluding sockets whose local address belongs to the TUN adapter (198.18.0.0/15 or active TUN NIC IP),
+ * and UDP endpoints bound to non-loopback, non-TUN, non-wildcard local IPs.
  */
 export async function detectBypassSockets({
   platform = process.platform,
   run = defaultRun,
+  listInterfaces = networkInterfaces,
 } = {}) {
   if (platform !== 'win32') return [];
   try {
+    const activeTunIps = collectActiveTunLocalIps(listInterfaces);
     const psScript = [
       '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
       '$ErrorActionPreference = "SilentlyContinue"',
       '$pids = @(Get-Process -Name "claude" | Select-Object -ExpandProperty Id)',
+      'try { $cliPids = @(Get-CimInstance Win32_Process -Filter "Name=\'node.exe\' OR Name=\'bun.exe\'" | Where-Object { $_.CommandLine -and ($_.CommandLine -match \'@anthropic-ai[\\\\/]claude-code|claude-code[\\\\/]cli|[\\\\/]claude\\.js\\b\') } | Select-Object -ExpandProperty ProcessId); if ($cliPids.Count -gt 0) { $pids = @($pids + $cliPids | Sort-Object -Unique) } } catch {}',
       'if ($pids.Count -eq 0) { "[]"; exit 0 }',
       '$tcp = @(Get-NetTCPConnection -OwningProcess $pids | Where-Object { $_.State -ne "Listen" -and $_.State -ne "Bound" } | ForEach-Object { @{ proto = "TCP"; local = "$($_.LocalAddress):$($_.LocalPort)"; localIp = $_.LocalAddress; remote = $_.RemoteAddress; port = $_.RemotePort; pid = $_.OwningProcess } })',
       '$udp = @(Get-NetUDPEndpoint -OwningProcess $pids | ForEach-Object { @{ proto = "UDP"; local = "$($_.LocalAddress):$($_.LocalPort)"; localIp = $_.LocalAddress; port = $_.LocalPort; pid = $_.OwningProcess } })',
@@ -168,8 +192,8 @@ export async function detectBypassSockets({
         const port = Number(row?.port) || 0;
         const localIp = safeString(row?.localIp, 128) || '';
         if (!remote || port <= 0 || !isPublicIpAddress(remote)) continue;
-        // 本端地址属于 TUN 虚拟网卡网段（如 198.18.0.1）说明该连接经由 TUN 转发，并非直连绕行。
-        if (isTunLocalIp(localIp)) continue;
+        // 本端地址属于 TUN 虚拟网卡网段（如 198.18.0.1 或当前活跃 TUN 网卡 IP）说明该连接经由 TUN 转发，并非直连绕行。
+        if (isTunLocalIp(localIp) || activeTunIps.has(localIp)) continue;
         const local = safeString(row?.local, 128) || '';
         findings.push({
           type: 'direct_bypass',
@@ -178,13 +202,13 @@ export async function detectBypassSockets({
           remote,
           port,
           process: 'claude.exe',
-          detail: `claude.exe 直接连接公网地址 ${remote}:${port}（未经过 198.18.0.0/15 TUN Fake-IP 或本机代理）`,
+          detail: `claude.exe (${local || localIp}) 直接连接公网地址 ${remote}:${port}（未经过 TUN 虚拟网卡或本机代理）`,
         });
       } else if (proto === 'UDP') {
         const localIp = safeString(row?.localIp, 128) || '';
         const local = safeString(row?.local, 128) || localIp;
         const port = Number(row?.port) || 0;
-        if (!isSuspiciousUdpLocalAddress(localIp)) continue;
+        if (!isSuspiciousUdpLocalAddress(localIp) || activeTunIps.has(localIp)) continue;
         findings.push({
           type: 'direct_bypass',
           proto: 'UDP',

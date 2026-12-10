@@ -397,6 +397,24 @@ test('detectBypassSockets flags public TCP & non-TUN UDP binds while ignoring Fa
   // Non-Windows or command failure gracefully returns []
   assert.deepEqual(await detectBypassSockets({ platform: 'linux' }), []);
   assert.deepEqual(await detectBypassSockets({ platform: 'win32', run: async () => { throw new Error('boom'); } }), []);
+
+  // Active non-198.18 TUN interface (e.g. sing-box 172.19.0.1) should not be misclassified as direct bypass
+  const non198Result = await detectBypassSockets({
+    platform: 'win32',
+    listInterfaces: () => ({
+      'sing-tun': [{ address: '172.19.0.1', family: 'IPv4', internal: false }],
+      WLAN: [{ address: '192.168.1.50', family: 'IPv4', internal: false }],
+    }),
+    run: async () => ({
+      stdout: JSON.stringify([
+        { proto: 'TCP', local: '172.19.0.1:54325', localIp: '172.19.0.1', remote: '160.79.104.10', port: 443, pid: 1002 },
+        { proto: 'UDP', local: '172.19.0.1:60004', localIp: '172.19.0.1', port: 60004, pid: 1002 },
+        { proto: 'TCP', local: '192.168.1.50:54326', localIp: '192.168.1.50', remote: '160.79.104.10', port: 443, pid: 1002 },
+      ]),
+    }),
+  });
+  assert.equal(non198Result.length, 1);
+  assert.equal(non198Result[0].local, '192.168.1.50:54326');
 });
 
 test('parseWindowsFirewallDrops parses SEND DROP lines for UDP 443 and TCP 443/80 with sinceMs filtering', async () => {

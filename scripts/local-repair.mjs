@@ -1,12 +1,9 @@
 // Local companion. System writes require an authenticated, explicit UI request.
 import http from "node:http";
-import { execFile } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, rename, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
-const execFileAsync = promisify(execFile);
 import { createProtectionService } from "./protection-service.mjs";
 import { EnvironmentRuntime, validatePolicy } from "./environment-runtime.mjs";
 import { BrowserCloakController } from "./browser-cloak.mjs";
@@ -42,6 +39,7 @@ import { createWindowsTun } from "./windows-tun.mjs";
 import { createMacTun } from "./macos-tun.mjs";
 import { GUARD_SITE_PRESETS, readGuardSitesSync, saveGuardSites } from "./guard-sites.mjs";
 import { detectUnmanagedClaudeDesktop, createUnmanagedClaudeStatusReader } from "./unmanaged-claude-detector.mjs";
+import { listMacClaudeDesktopPids, stopClaudeDesktopProcesses } from "./claude-desktop-processes.mjs";
 import { createSessionMonitor, countClaudeInstances, detectBypassSockets, detectEnvironmentConflicts, checkRiskDomainRouting, inspectClaudeIdentities, inspectClaudeHistory, inspectBootWakeRisks } from "./session-monitor.mjs";
 import { isHostingExit } from "../src/detection/exit-quality.mjs";
 
@@ -100,6 +98,8 @@ const clipboardScrubber = createClipboardAutoScrubber({ stateDir });
 const desktopLauncher = new DesktopLauncher({ stateDir, resolveProxy: selectProxy, reuseExistingProfile: true });
 let changing = false;
 let protectionChanging = 0;
+let desktopChanging = false;
+let stopDesktop = stopClaudeDesktopProcesses;
 let closing = false;
 let closePending = null;
 let initializing = true;
@@ -159,10 +159,10 @@ const browserCloak = new BrowserCloakController(environmentRuntime, { gatewayUrl
 let timezoneReader = readSystemTimezone;
 const currentZone = () => timezoneReader();
 const timezoneStatus = createTimezoneStatusReader(currentZone);
-const unmanagedClaudeStatus = createUnmanagedClaudeStatusReader(() => detectUnmanagedClaudeDesktop({
-  stateDir,
-  managedPids: desktopLauncher.child?.pid ? [desktopLauncher.child.pid] : [],
-}));
+const claudeProcessStatus = createUnmanagedClaudeStatusReader(async () => {
+  if (process.platform === "darwin") return { desktopRunning: (await listMacClaudeDesktopPids()).length > 0 };
+  return detectUnmanagedClaudeDesktop({ stateDir, managedPids: desktopLauncher.child?.pid ? [desktopLauncher.child.pid] : [] });
+});
 const setZone = async zone => {
   if (process.platform === "darwin") {
     const current = await currentZone();
@@ -284,7 +284,7 @@ async function closeRuntime({ reusable = false } = {}) {
   closing = true;
   protection.cancelActiveWork();
   const pending = (async () => {
-    while (changing || protectionChanging) await new Promise(resolve => setTimeout(resolve, 100));
+    while (changing || protectionChanging || desktopChanging) await new Promise(resolve => setTimeout(resolve, 100));
     const issues = [];
     const attempt = async operation => { try { return await operation(); } catch (error) { issues.push(error.message); } };
     await attempt(() => browserCloak.close());
@@ -337,22 +337,37 @@ async function handleRequest(req, res) {
     catch (error) { return send(500, { error: error.message }); }
   }
   if (req.url === "/claude-desktop") {
-    if (req.method === "GET") return send(200, desktopLauncher.snapshot());
+    if (req.method === "GET") {
+      const processes = await claudeProcessStatus.read();
+      const status = desktopLauncher.snapshot();
+      return send(200, { ...status, desktopRunning: status.state === "running" || Boolean(processes.desktopRunning) });
+    }
     if (req.method !== "POST") return send(405, { error: "仅支持 GET/POST。" });
     if (!authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效，请重新连接本机服务。" });
     if (!req.headers["content-type"]?.startsWith("application/json")) return send(415, { error: "必须使用 JSON。" });
-    if (changing || protectionChanging) return send(409, { error: "保护配置正在更新，请稍后启动 Claude。" });
     const operation = await parseBody(req).catch(() => null);
+    if (closing || desktopChanging) return send(409, { error: "Claude 桌面端正在切换状态，请稍候。" });
+    if (operation?.action === "stop") {
+      desktopChanging = true;
+      try {
+        try { await stopDesktop(); }
+        finally { await desktopLauncher.stop(); }
+        return send(200, { ...desktopLauncher.snapshot(), desktopRunning: false });
+      } catch (error) { return send(400, { error: error.message }); }
+      finally { claudeProcessStatus.invalidate(); desktopChanging = false; }
+    }
+    if (changing || protectionChanging) return send(409, { error: "保护配置正在更新，请稍后启动 Claude。" });
     if (process.platform === "darwin" && operation?.action !== "open") return send(409, { error: "Mac 客户端仅支持显式普通打开，不支持托管启动。" });
     const protectionState = protection.report();
     if (!protectionState.enabled || !["active", "partial"].includes(protectionState.phase)) return send(409, { error: "请先开启保护，再启动 Claude。" });
     changing = true;
+    desktopChanging = true;
     try {
       if (tun && (await tun.refresh()).state !== 'ready') return send(409, { error: '请先开启虚拟网卡并确认路由，再启动 Claude。' });
       const body = operation;
       if (!body || (process.platform === "darwin" ? body.action !== "open" : body.action !== "launch")) return send(400, { error: "无效启动操作。" });
       if (process.platform === "win32" && body.action === "launch") {
-        const unmanaged = await unmanagedClaudeStatus.read({ force: true }).catch(() => null);
+        const unmanaged = await claudeProcessStatus.read({ force: true }).catch(() => null);
         if (unmanaged?.detected && !body.forceRestart) {
           return send(409, {
             code: "UNMANAGED_CLAUDE_RUNNING",
@@ -361,10 +376,9 @@ async function handleRequest(req, res) {
           });
         }
         if (unmanaged?.detected && body.forceRestart) {
-          // 优雅关闭已有非受管 Claude Desktop（排除 claude-code 嵌入式子进程）
-          const stopScript = '$ErrorActionPreference="SilentlyContinue"; Get-CimInstance Win32_Process -Filter "Name=\'claude.exe\'" | Where-Object { $_.ExecutablePath -notmatch "claude-code" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }';
-          await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", stopScript], { windowsHide: true, timeout: 8000 }).catch(() => {});
-          await new Promise((resolve) => setTimeout(resolve, 600));
+          await stopDesktop();
+          await desktopLauncher.stop();
+          claudeProcessStatus.invalidate();
         }
       }
       const activeProfile = await getActiveProfile(stateDir).catch(() => null);
@@ -375,11 +389,17 @@ async function handleRequest(req, res) {
         ...(activeProfile && !activeProfile.builtin && activeProfile.claudeConfigDir ? { claudeConfigDir: activeProfile.claudeConfigDir } : {}),
         ...(activeProfile?.proxyUrl ? { proxy: resolveProfileProxy(activeProfile, selectProxy()) } : {}),
       };
+      if (process.platform === "win32" && tun) {
+        await localGuard.syncQuicGuard({
+          tunOnly: true,
+          canUnblock: () => tun.status().state === "ready" && protection.report().enabled,
+        });
+      }
       const launched = await desktopLauncher.launch(desktopTarget);
-      unmanagedClaudeStatus.invalidate();
+      claudeProcessStatus.invalidate();
       return send(200, launched);
     } catch (error) { return send(400, { error: error.message }); }
-    finally { changing = false; }
+    finally { desktopChanging = false; changing = false; }
   }
   if (req.url === "/protection" || req.url === "/protection?powerOnly=1") {
     if (req.method === "GET") {
@@ -388,7 +408,7 @@ async function handleRequest(req, res) {
         return send(200, { enabled: Boolean(report.enabled), desiredEnabled: Boolean(report.desiredEnabled) });
       }
       if (timezoneSupported(process.platform)) Object.assign(report, changing || protectionChanging ? timezoneStatus.invalidate() : timezoneStatus());
-      if (process.platform === "win32") report.unmanagedClaudeDesktop = await unmanagedClaudeStatus.read();
+      if (process.platform === "win32") report.unmanagedClaudeDesktop = await claudeProcessStatus.read();
       return send(200, report);
     }
     if (req.method !== "POST") return send(405, { error: "仅支持 GET/POST。" });
@@ -466,7 +486,7 @@ async function handleRequest(req, res) {
       const browsers = await detectInstalledBrowsers();
       const active = pickBrowser(browsers, preference);
       if (protection.report().enabled && (!tun || tun.status().state === "ready")) {
-        await localGuard?.syncQuicGuard?.({ canUnblock: () => !tun || tun.status().state === "ready" }).catch(() => {});
+        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: () => !tun || tun.status().state === "ready" }).catch(() => {});
       }
       return send(200, { browsers, ...preference, active: active ? { id: active.id, name: active.name, path: active.path } : null });
     } catch (error) { return send(500, { error: error.message }); }
@@ -481,7 +501,7 @@ async function handleRequest(req, res) {
       const browsers = await detectInstalledBrowsers();
       const active = pickBrowser(browsers, preference);
       if (protection.report().enabled && (!tun || tun.status().state === "ready")) {
-        await localGuard?.syncQuicGuard?.({ canUnblock: () => !tun || tun.status().state === "ready" }).catch(() => {});
+        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: () => !tun || tun.status().state === "ready" }).catch(() => {});
       }
       return send(200, { browsers, ...preference, active: active ? { id: active.id, name: active.name, path: active.path } : null });
     } catch (error) { return send(400, { error: error.message }); }
@@ -536,7 +556,7 @@ async function handleRequest(req, res) {
         }
       }
       if (firewallChanged && process.platform === 'win32' && protection.report().enabled && (!tun || tun.status().state === 'ready')) {
-        await localGuard?.syncQuicGuard?.({ canUnblock: () => !tun || tun.status().state === 'ready' }).catch(() => {});
+        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: () => !tun || tun.status().state === 'ready' }).catch(() => {});
       }
       return send(200, payload());
     } catch (error) { return send(400, { error: error.message }); }
@@ -995,7 +1015,8 @@ const server = http.createServer((req, res) => {
 server.requestTimeout = 120000;
 server.headersTimeout = 10000;
 server.on("error", (error) => { if (error.code !== "EADDRINUSE") console.error(`[repair] ${error.code}: ${error.message}`); });
-export async function startRepairHelper(listenPort = port, { readTimezone = readSystemTimezone, createGuard = createLocalGuard, createTun = createPlatformTun, authToken = null, allowedOrigin = null, requireAuthToken = false } = {}) {
+export async function startRepairHelper(listenPort = port, { readTimezone = readSystemTimezone, createGuard = createLocalGuard, createTun = createPlatformTun, stopDesktopProcesses = stopClaudeDesktopProcesses, authToken = null, allowedOrigin = null, requireAuthToken = false } = {}) {
+  stopDesktop = stopDesktopProcesses;
   if (typeof authToken === "string" && /^[a-f0-9]{64}$/.test(authToken)) {
     secret = authToken;
   }
@@ -1058,7 +1079,7 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
         }
       }
       const unmanagedDesktop = process.platform === "win32"
-        ? await unmanagedClaudeStatus.read().catch(() => null)
+      ? await claudeProcessStatus.read().catch(() => null)
         : null;
       const webResult = browserCloak?.report?.results?.find(item => item.target === "web");
       const webPages = (webResult?.pages && webResult.pages > 0)
@@ -1078,6 +1099,9 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
         ? await detectBypassSockets({ platform: process.platform }).catch(() => [])
         : [];
       const tunState = tun?.status?.().state ?? "unknown";
+      if (bypassEvents.length > 0 && tun && tunState !== "ready") {
+        void protection?.remediateDirectBypass?.(bypassEvents)?.catch?.(() => {});
+      }
       if (cachedSampleConflicts.tunState !== tunState || now - cachedSampleConflicts.at >= 120_000) {
         cachedSampleConflicts = {
           at: now,
@@ -1117,7 +1141,7 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
       if (legacy.applied) throw new Error('旧版代理联动尚未恢复，请先使用旧版应用恢复原始代理配置，再启动当前版本。');
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
     await new Promise((resolve, reject) => { server.once("error", reject); server.listen(listenPort, "127.0.0.1", resolve); });
-    unmanagedClaudeStatus.invalidate();
+    claudeProcessStatus.invalidate();
     await sessionMonitor.load().catch(() => {});
     await clipboardScrubber.load().catch(() => {});
     server.once('close', () => clipboardScrubber.stop());

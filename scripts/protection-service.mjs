@@ -73,6 +73,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   let browserIssues = [];
   let guardError = null;
   let guardPending = true;
+  let guardArmed = false;
   let engagePromise = null;
   let tunnelCheck;
   let tunnelRecoveryVersion;
@@ -84,15 +85,27 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     const networkLabel = platform === 'win32' ? ' Windows 网络状态' : '系统网络状态';
     if (state !== 'ready') throw new Error(state === 'error' ? `无法确认虚拟网卡路由，请检查${networkLabel}${error ? `（${error}）` : ''}。` : '请先在代理客户端开启虚拟网卡并启用自动路由。');
   };
+  let guardEpoch = 0;
   const releaseGuard = async (options) => {
+    guardEpoch++;
+    guardArmed = false;
     try { await localGuard?.release(options); guardError = null; }
     catch (error) { throw new Error('本地防误连放行失败：' + error.message, { cause: error }); }
   };
-  const engageGuard = () => {
+  const engageGuard = (options) => {
     if (engagePromise) return engagePromise;
     guardPending = true;
+    const epoch = ++guardEpoch;
+    const callerCanEngage = typeof options?.canEngage === 'function' ? options.canEngage : () => true;
+    const nextOptions = options
+      ? { ...options, canEngage: () => epoch === guardEpoch && callerCanEngage() }
+      : { canEngage: () => epoch === guardEpoch };
     engagePromise = (async () => {
-      try { await localGuard?.engage(); guardError = null; }
+      try {
+        await localGuard?.engage(nextOptions);
+        if (nextOptions.canEngage()) guardArmed = true;
+        guardError = null;
+      }
       catch (error) { guardError = error.message; throw error; }
       finally { guardPending = false; engagePromise = null; }
     })();
@@ -103,7 +116,10 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     stateDir, canTest,
     tunStatus: tun && (() => ({ ...tun.status(), guardError, guardPending })),
     beforeActivate: async () => {
-      if (tun) await requireTun();
+      if (tun) {
+        if (platform === 'win32' && !guardArmed) await engageGuard();
+        await requireTun();
+      }
       else await releaseGuard({ blockQuic: platform === 'win32' });
     },
     afterApply: async ({ signal } = {}) => {
@@ -113,6 +129,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       await releaseGuard({
         canUnblock: () => tunReady() && !signal?.aborted,
         blockQuic: platform === 'win32',
+        tunOnly: platform === 'win32',
       });
     },
     beforeRestore: async ({ shutdown = false }) => {
@@ -250,9 +267,9 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     },
   });
   session.armGuard = () => session.serialize(engageGuard);
-  const engageGuardSafely = async (scene) => {
+  const engageGuardSafely = async (scene, options) => {
     try {
-      await engageGuard();
+      await engageGuard(options);
       return { ok: true, error: null };
     } catch (error) {
       const reason = error?.message || String(error || '未知错误');
@@ -262,24 +279,51 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       return { ok: false, error: reason };
     }
   };
-  const handleTunMissing = async () => {
-    if (!session.state.enabled) return;
-    const engagedPromise = engageGuardSafely('虚拟网卡掉线');
-    const blocked = localGuard?.blockProxy?.();
-    if (!session.desiredEnabled) {
-      await Promise.all([engagedPromise, blocked]);
-      return;
+  let lastBypassRemediationAt = 0;
+  session.remediateDirectBypass = async (findings = []) => {
+    if (stopped || !Array.isArray(findings) || findings.length === 0) return { ok: false, skipped: true };
+    if (tun && tunReady()) return { ok: false, skipped: true };
+    const now = Date.now();
+    if (now - lastBypassRemediationAt < 15_000) return { ok: false, skipped: true };
+    lastBypassRemediationAt = now;
+    const canStillRemediate = () => !stopped && !(tun && tunReady()) && !session.state.enabled;
+    const [engaged] = await Promise.all([
+      engageGuardSafely('检测到绕过直连', { preferCachedTargets: false, canEngage: canStillRemediate }),
+      canStillRemediate() ? localGuard?.blockProxy?.() : Promise.resolve(),
+    ]);
+    if (engaged.ok && canStillRemediate()) {
+      const first = findings[0];
+      const target = first?.remote ? `${first.remote}${first.port ? `:${first.port}` : ''}` : '公网地址';
+      session.event(`检测到 Claude 绕过代理直连（${target}），已重新合闸，并尝试断开现有连接`);
     }
-    const [engaged] = await Promise.all([engagedPromise, blocked]);
-    const notice = engaged.ok
-      ? '虚拟网卡路由不可用，已停止放行，等待路由恢复'
-      : `虚拟网卡路由不可用，但防误连合闸失败（${engaged.error}），请立即检查权限或安全软件 hosts 保护`;
-    session.event(notice);
-    void sessionMonitor?.notifyTunDropped?.(`${notice}。`)?.catch?.(() => {});
-    const suspended = session.stop({ preserveIntent: true });
-    // 之后的手动关闭、重启或退出会让本次自动恢复失效。
-    tunnelRecoveryVersion = session.intentVersion;
-    await suspended;
+    return engaged;
+  };
+  const isProtectionActiveOrStarting = () => session.state.enabled || session.state.phase === 'starting';
+  let tunLoss = null;
+  const handleTunMissing = () => {
+    if (tunLoss) return tunLoss;
+    if (!isProtectionActiveOrStarting()) return;
+    const version = session.intentVersion;
+    const sameIntent = () => !stopped && session.intentVersion === version;
+    tunLoss = (async () => {
+      const engagedPromise = engageGuardSafely('虚拟网卡掉线', { canEngage: () => sameIntent() && !tunReady() });
+      const blocked = localGuard?.blockProxy?.();
+      const browserCut = session.state.enabled
+        ? Promise.resolve(browserCloak?.close?.()).catch(() => {}).then(() => runtime?.close?.()).catch(() => {})
+        : Promise.resolve();
+      const [engaged] = await Promise.all([engagedPromise, blocked, browserCut]);
+      // 已执行阻断的会话需要完整恢复，即使 TUN 在等待期间已经重新就绪。
+      if (!sameIntent() || !session.desiredEnabled || !session.state.enabled) return;
+      const notice = engaged.ok
+        ? '虚拟网卡路由中断，已停止放行，等待重新核验'
+        : `虚拟网卡路由中断，但防误连合闸失败（${engaged.error}），请立即检查权限或安全软件 hosts 保护`;
+      session.event(notice);
+      void sessionMonitor?.notifyTunDropped?.(`${notice}。`)?.catch?.(() => {});
+      const suspended = session.stop({ preserveIntent: true });
+      tunnelRecoveryVersion = session.intentVersion;
+      await suspended;
+    })().finally(() => { tunLoss = null; });
+    return tunLoss;
   };
   let stopped = false;
   let tunnelRecheckPending = false;
@@ -288,10 +332,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     // 单次探测超时或抖动 (state === 'error') 不中断保护连接。
     if (stopped) return;
     if (state === 'missing') {
-      if (session.state.enabled) {
-        void engageGuardSafely('虚拟网卡实时监听');
-        void localGuard?.blockProxy?.();
-      }
+      void handleTunMissing()?.catch(() => {});
       void session.checkTun(recoveryRunner).catch(() => {});
     } else if (state === 'ready' && (tunnelCheck || (tunnelRecoveryVersion === session.intentVersion && session.desiredEnabled))) {
       void session.checkTun(recoveryRunner).catch(() => {});
@@ -315,6 +356,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     }
     tunnelCheck = (async () => {
       await tun.refresh();
+      if (tunLoss) await tunLoss;
       const { state } = tun.status();
       if (state === 'missing') {
         await handleTunMissing();

@@ -129,11 +129,23 @@ export class DesktopLauncher {
       throw error;
     }
   }
-  async close() {
-    this.closed = true;
+  async stop() {
     await this.pending?.catch(() => {});
     await stopManagedProcess(this.child);
-    await this.localeProfile.restore();
-    await this.relay?.close();
+    try { await this.localeProfile.restore(); }
+    finally {
+      await this.relay?.close();
+      this.child = null;
+      this.relay = null;
+      this.gatewayUrl = null;
+      this.startedAt = null;
+      this.state = 'idle';
+      this.error = null;
+    }
+    return this.snapshot();
+  }
+  close() {
+    this.closed = true;
+    return this.stop();
   }
 }

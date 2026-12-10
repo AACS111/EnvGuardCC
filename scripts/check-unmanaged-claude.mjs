@@ -33,6 +33,7 @@ test('inspectClaudeProcesses detects unmanaged Claude Desktop and --lang=zh-CN f
   );
 
   assert.equal(result.detected, true);
+  assert.equal(result.desktopRunning, true);
   assert.equal(result.hasZhCnLang, true);
   assert.equal(result.count, 1);
   assert.deepEqual(result.pids, [1001]);
@@ -82,6 +83,7 @@ test('inspectClaudeProcesses does not false-positive on EGCC-managed desktop or 
   );
 
   assert.equal(result.detected, false);
+  assert.equal(result.desktopRunning, true);
   assert.equal(result.count, 0);
   assert.deepEqual(result.pids, []);
   assert.equal(result.message, null);
@@ -109,6 +111,7 @@ test('inspectClaudeProcesses ignores Claude Code CLI binaries named claude.exe',
   );
 
   assert.equal(result.detected, false);
+  assert.equal(result.desktopRunning, false);
   assert.equal(result.count, 0);
 });
 

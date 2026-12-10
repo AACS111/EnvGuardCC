@@ -5,8 +5,9 @@
 
 import http from 'node:http';
 import { execFile } from 'node:child_process';
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -53,8 +54,8 @@ function sanitizePrograms(list) {
     : [];
 }
 
-export function buildFirewallOnlyScript({ action, programs = [], quicPrograms = [], blockStunDnsUdp = true, blockIpv6 = true }) {
-  return ['$ErrorActionPreference = "Stop"', ...buildWindowsFirewallRules({ action, programs, quicPrograms, blockStunDnsUdp, blockIpv6 })].join('\r\n') + '\r\n';
+export function buildFirewallOnlyScript({ action, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true }) {
+  return ['$ErrorActionPreference = "Stop"', ...buildWindowsFirewallRules({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6 })].join('\r\n') + '\r\n';
 }
 
 function isProcessAlive(pid) {
@@ -92,12 +93,13 @@ export function createGuardWorkerServer({
   parentPid = null,
   readText = (file) => readFile(file, 'utf8'),
   writeText = (file, content) => writeFile(file, content, 'utf8'),
-  runFirewall = async ({ action, programs, quicPrograms = [], blockStunDnsUdp = true, blockIpv6 = true }) => {
+  runFirewall = async ({ action, programs, quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true }) => {
     const psExe = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
-    const script = buildFirewallOnlyScript({ action, programs, quicPrograms, blockStunDnsUdp, blockIpv6 });
-    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    const script = buildFirewallOnlyScript({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6 });
+    const scriptPath = path.join(tmpdir(), `envguard-worker-fw-${randomUUID()}.ps1`);
+    await writeFile(scriptPath, '\ufeff' + script, 'utf8');
     try {
-      await execFileAsync(psExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+      await execFileAsync(psExe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
         windowsHide: true,
         timeout: 30000,
       });
@@ -106,6 +108,8 @@ export function createGuardWorkerServer({
         actionLabel: '更新 Windows 防火墙规则',
         timeoutMessage: '更新 Windows 防火墙规则超时，请重试。',
       }));
+    } finally {
+      await rm(scriptPath, { force: true }).catch(() => {});
     }
   },
   isParentAlive = isProcessAlive,
@@ -130,7 +134,7 @@ export function createGuardWorkerServer({
     return next;
   };
 
-  async function applyOperation({ action, hostsContent, programs = [], quicPrograms = [], blockStunDnsUdp = true, blockIpv6 = true }) {
+  async function applyOperation({ action, hostsContent, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true }) {
     if (action !== 'engage' && action !== 'release') {
       throw new Error('不支持的防误连操作。');
     }
@@ -139,6 +143,21 @@ export function createGuardWorkerServer({
     }
     const safePrograms = sanitizePrograms(programs);
     const safeQuicPrograms = sanitizePrograms(quicPrograms);
+    const safeTunPrograms = tunPrograms === null ? null : sanitizePrograms(tunPrograms);
+    if (tunPrograms !== null && (action !== 'release' || !Array.isArray(tunPrograms) || safeTunPrograms.length !== tunPrograms.length)) {
+      throw new Error('TUN 防误连程序列表无效。');
+    }
+
+    const applyFirewall = () => runFirewall({
+      action,
+      programs: action === 'engage' ? safePrograms : [],
+      quicPrograms: action === 'release' ? safeQuicPrograms : [],
+      ...(safeTunPrograms === null ? {} : { tunPrograms: safeTunPrograms }),
+      blockStunDnsUdp: blockStunDnsUdp !== false,
+      blockIpv6: blockIpv6 !== false,
+    });
+    // Keep the hosts block if the route cannot be verified or WFP rejects the policy.
+    if (safeTunPrograms !== null) await applyFirewall();
 
     let nextHostsContent;
     let existingHosts = '';
@@ -169,13 +188,7 @@ export function createGuardWorkerServer({
     }
 
     // 即使 hosts 被安全软件（如火绒）锁定，也必须继续下发 Windows 防火墙规则，不能连带跳过网络层阻断。
-    await runFirewall({
-      action,
-      programs: action === 'engage' ? safePrograms : [],
-      quicPrograms: action === 'release' ? safeQuicPrograms : [],
-      blockStunDnsUdp: blockStunDnsUdp !== false,
-      blockIpv6: blockIpv6 !== false,
-    });
+    if (safeTunPrograms === null) await applyFirewall();
 
     if (hostsError) {
       throw new Error(`Windows 防火墙规则已生效，但写入 hosts 失败（可能被安全软件锁定）：${hostsError?.message || hostsError}`);

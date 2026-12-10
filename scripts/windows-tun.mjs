@@ -6,8 +6,8 @@ import { promisify } from 'node:util';
 import { windowsSystemExecutable } from './windows-timezone.mjs';
 
 const runCommand = promisify(execFile);
-const PROBE_TARGETS = ['1.1.1.1', '208.67.222.222'];
-const TUN_PATTERN = /\b(?:wintun|u?tun\d*|mihomo|flclash|clash|sing-box|meta\s+tunnel)\b/i;
+export const PROBE_TARGETS = Object.freeze(['1.1.1.1', '208.67.222.222']);
+export const TUN_PATTERN = /\b(?:wintun|u?tun\d*|mihomo|flclash|clash|sing-box|meta\s+tunnel)\b/i;
 const UNREACHABLE_CODES = new Set(['ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL', 'WSAENETUNREACH', 'WSAEHOSTUNREACH']);
 const COMMAND_TIMEOUT_MS = 8000;
 const ADAPTER_CACHE_TTL_MS = 60_000;
@@ -66,8 +66,12 @@ function formatTunError(error) {
   return detail || String(error);
 }
 
+function isTunAdapterNameOrDesc(adapter) {
+  return Boolean(adapter) && TUN_PATTERN.test(`${adapter.name ?? ''} ${adapter.description ?? ''}`);
+}
+
 function isTunAdapter(adapter) {
-  return adapter?.up === true && TUN_PATTERN.test(`${adapter.name ?? ''} ${adapter.description ?? ''}`);
+  return adapter?.up === true && isTunAdapterNameOrDesc(adapter);
 }
 
 function ipv4ToInt(ip) {
@@ -255,6 +259,23 @@ export async function readWindowsTunRoutes({
   const matched = routeIps.map((ip) => activeByIp.get(ip) ?? null);
   if (matched.every((iface) => iface && isTunAdapter(iface))) return true;
 
+  // Fast-path on TUN drop: only short-circuit when routeIps fell back to a definitely
+  // non-TUN physical adapter already cached (within TTL). Never short-circuit if a cached
+  // TUN adapter was previously down (up: false) and is now reported up by os.networkInterfaces().
+  if (adapterCache && (now() - adapterCache.updatedAt) < ADAPTER_CACHE_TTL_MS) {
+    let anyKnownNonTun = false;
+    for (let i = 0; i < routeIps.length; i++) {
+      const ip = routeIps[i];
+      const iface = matched[i];
+      const cached = adapterCache.byIp?.get(ip) ?? (iface ? adapterCache.byName?.get(iface.name) : null);
+      if (cached && (!iface || cached.name === iface.name) && !isTunAdapterNameOrDesc(cached)) {
+        anyKnownNonTun = true;
+        break;
+      }
+    }
+    if (anyKnownNonTun) return false;
+  }
+
   const adapters = await getAdapters({ signature, run: exec, env, timeoutMs, adapterCache, now });
   return routeIps.every((ip, index) => {
     const iface = matched[index];
@@ -338,19 +359,28 @@ function hasKnownTunInterface(interfaces, adapterCache) {
   return false;
 }
 
-function classifyFastRouteIps(routeIps, interfaces, adapterCache) {
+function classifyFastRouteIps(routeIps, interfaces, adapterCache, now = Date.now) {
   if (!Array.isArray(routeIps) || routeIps.length !== PROBE_TARGETS.length || routeIps.some((ip) => !ip || ip === '0.0.0.0')) {
     return 'missing';
   }
   const { activeByIp, internalIps } = activeIpv4Interfaces(interfaces);
   if (routeIps.some((ip) => internalIps.has(ip))) return 'missing';
+  const cacheFresh = Boolean(adapterCache && (now() - adapterCache.updatedAt) < ADAPTER_CACHE_TTL_MS);
   let needsMetadata = false;
   for (const ip of routeIps) {
     const iface = activeByIp.get(ip) ?? null;
     if (iface && isTunAdapter(iface)) continue;
-    const cached = adapterCache?.byIp?.get(ip) ?? (iface ? adapterCache?.byName?.get(iface.name) : null);
-    if (cached) {
+    const cached = cacheFresh
+      ? (adapterCache?.byIp?.get(ip) ?? (iface ? adapterCache?.byName?.get(iface.name) : null))
+      : null;
+    if (cached && (!iface || cached.name === iface.name)) {
       if (isTunAdapter(iface ? { ...cached, up: cached.up && iface.up } : cached)) continue;
+      // If a TUN adapter was cached as down (up: false) but is now up in os.networkInterfaces(),
+      // force a metadata refresh rather than locking state to 'missing'.
+      if (isTunAdapterNameOrDesc(cached) && iface?.up === true) {
+        needsMetadata = true;
+        continue;
+      }
       return 'missing';
     }
     needsMetadata = true;
@@ -493,7 +523,7 @@ export function createWindowsTun({
     watchStopped = false;
     const unsubscribe = typeof onStateChange === 'function' ? subscribe(onStateChange) : null;
     const baseMs = Number.isFinite(intervalMs) && intervalMs >= 10 ? intervalMs : 250;
-    const idleMs = baseMs >= 200 ? Math.max(baseMs, 1000) : baseMs;
+    const idleMs = baseMs >= 200 ? Math.max(baseMs, 350) : baseMs;
     let lastObservedState = state;
     let stableTicks = 0;
     const scheduleNext = () => {
