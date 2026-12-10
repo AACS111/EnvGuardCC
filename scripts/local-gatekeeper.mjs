@@ -348,8 +348,8 @@ export function createLocalGatekeeper({
     const existingBackup = readGatekeeperBackupSync(stateDir);
     const snapshot = existingBackup?.original ?? readWindowsSystemProxySnapshot({ run });
     // 只有原本启用了系统代理（例如 FlClash 系统代理）或配置了自定义上游代理时才接管系统代理
-    const upstream = getUpstream();
-    if (!snapshot.proxyEnable && !upstream) return false;
+    const upstreamResult = getUpstream();
+    if (!snapshot.proxyEnable && (!upstreamResult.ok || !upstreamResult.upstream)) return false;
     // 防自环：若 snapshot 本身指向当前门卫且无有效原备份，拒绝把自身写入 original，但仍启用死端口漂移监测
     const snapshotTarget = parseLoopbackProxyTarget(snapshot.proxyServer);
     if (!existingBackup && snapshotTarget && snapshotTarget.port === listenPort) {

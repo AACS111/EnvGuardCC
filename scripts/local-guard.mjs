@@ -638,7 +638,7 @@ export function createWindowsGuardWorkerClient({
     return starting;
   }
 
-  async function apply({ action, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true, hostsContent }) {
+  async function apply({ action, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true, hostsContent, lockOnExit }) {
     if (await isElevated()) {
       const script = buildWindowsFirewallScript({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsPath, hostsContent });
       await runWindowsGuardScriptDirect(script, { exec });
@@ -650,7 +650,16 @@ export function createWindowsGuardWorkerClient({
       method: 'POST',
       urlPath: '/apply',
       headers: { 'X-EnvGuard-Worker-Token': current.token },
-      body: { action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsContent },
+      body: {
+        action,
+        programs,
+        quicPrograms,
+        tunPrograms,
+        blockStunDnsUdp,
+        blockIpv6,
+        hostsContent,
+        ...(typeof lockOnExit === 'boolean' ? { lockOnExit } : {}),
+      },
       timeoutMs: 45000,
     });
     if (!response.ok) {
@@ -877,7 +886,7 @@ export function createLocalGuard({
       return;
     }
     if (workerClient) {
-      await workerClient.apply({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsContent });
+      await workerClient.apply({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsContent, lockOnExit });
       windowsEverApplied = true;
       return;
     }

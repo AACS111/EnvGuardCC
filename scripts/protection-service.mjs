@@ -52,7 +52,7 @@ export function targetFromExit(exit) {
   };
 }
 
-export function createProtectionService({ stateDir, runtime, browserCloak, currentZone, setZone, restoreTimezone, canTest, detectExit, localGuard, tun, claudeLocaleSettings, sessionMonitor, platform = process.platform, authToken = null, defaultOrigin = null, gatewayRequest } = {}) {
+export function createProtectionService({ stateDir, runtime, browserCloak, currentZone, setZone, restoreTimezone, canTest, detectExit, localGuard, tun, claudeLocaleSettings, sessionMonitor, platform = process.platform, authToken = null, defaultOrigin = null, gatewayRequest, onTunDropped = null } = {}) {
   const resolveOrigin = (explicitOrigin) => {
     if (explicitOrigin) return explicitOrigin;
     if (typeof defaultOrigin === 'function') return defaultOrigin() || 'http://localhost:3000';
@@ -359,7 +359,12 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       const browserCut = session.state.enabled
         ? Promise.resolve(browserCloak?.close?.()).catch(() => {}).then(() => runtime?.close?.()).catch(() => {})
         : Promise.resolve();
-      const [engaged] = await Promise.all([engagedPromise, blocked, browserCut]);
+      const [engaged] = await Promise.all([
+        engagedPromise,
+        blocked,
+        browserCut,
+        Promise.resolve(onTunDropped?.()).catch(() => {}),
+      ]);
       // 已执行阻断的会话需要完整恢复，即使 TUN 在等待期间已经重新就绪。
       if (!sameIntent() || !session.desiredEnabled || !session.state.enabled) return;
       const notice = engaged.ok

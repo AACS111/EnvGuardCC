@@ -96,7 +96,7 @@ async function verifyProfileBoundExit(profile, { existingExit = null } = {}) {
 const legacyClaudeProxy = createClaudeProxySettings({ stateDir });
 const claudeLocaleSettings = createClaudeLocaleSettings({ stateDir });
 const clipboardScrubber = createClipboardAutoScrubber({ stateDir });
-const desktopLauncher = new DesktopLauncher({ stateDir, resolveProxy: selectProxy, reuseExistingProfile: true });
+const desktopLauncher = new DesktopLauncher({ stateDir, resolveProxy: selectProxy, allowDirect: () => !tun || isTunReady(), reuseExistingProfile: true });
 let changing = false;
 let protectionChanging = 0;
 let desktopChanging = false;
@@ -1139,7 +1139,7 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
       };
     },
   });
-  protection = createProtectionService({ stateDir, runtime: environmentRuntime, browserCloak, currentZone, setZone, restoreTimezone: process.platform === "darwin" ? restoreSavedTimezone : undefined, canTest: () => !changing && !protectionChanging && !closing, detectExit: sampleExit, localGuard, tun, claudeLocaleSettings, sessionMonitor, authToken: strictTokenMode ? secret : null, defaultOrigin: allowedOrigin });
+  protection = createProtectionService({ stateDir, runtime: environmentRuntime, browserCloak, currentZone, setZone, restoreTimezone: process.platform === "darwin" ? restoreSavedTimezone : undefined, canTest: () => !changing && !protectionChanging && !closing, detectExit: sampleExit, localGuard, tun, claudeLocaleSettings, sessionMonitor, authToken: strictTokenMode ? secret : null, defaultOrigin: allowedOrigin, onTunDropped: () => desktopLauncher.dropDirectConnections?.() });
   timezoneReader = readTimezone;
   try {
     // Never silently abandon an active routing configuration from an older version.
@@ -1182,7 +1182,7 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
     if (!protection.report().enabled) await claudeLocaleSettings.restore();
     await desktopLauncher.localeProfile.restore();
     initializing = false;
-    return { server, url: `http://127.0.0.1:${server.address().port}`, closeRuntime, isTunReady };
+    return { server, url: `http://127.0.0.1:${server.address().port}`, closeRuntime, isTunReady, canForwardDirect: () => !tun || isTunReady() };
   } catch (error) {
     if (error.code !== "EADDRINUSE") {
       if (server.listening && initializing) await new Promise(resolve => server.close(resolve));

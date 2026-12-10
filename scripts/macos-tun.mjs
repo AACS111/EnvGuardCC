@@ -23,6 +23,7 @@ export async function readMacTunRoutes({ run = runCommand } = {}) {
     if (!/^utun\d+$/.test(name ?? '') || !flags.includes('UP') || flags.some(flag => ['REJECT', 'BLACKHOLE'].includes(flag))) return false;
     interfaces.add(name);
   }
+  if (interfaces.size !== 1) return false;
   for (const name of interfaces) {
     const { stdout } = await run('/sbin/ifconfig', [name], { encoding: 'utf8', timeout: 4000 });
     const flags = stdout.match(new RegExp(`^${name}: flags=[0-9a-f]+<([^>]+)>`, 'im'))?.[1].split(',') ?? [];

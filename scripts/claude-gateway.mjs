@@ -1,5 +1,6 @@
 // Claude API gateway and diagnostics use the same native Node HTTP(S) route.
 import http from "node:http";
+import { isIP } from "node:net";
 import { probeLiveGateway, PROBE_SIGNAL_IDS } from "./gateway-message-probe.mjs";
 import { requestTransport, selectedProxy, proxyStatus } from "./gateway-proxy.mjs";
 import { createSimulationRunner } from "./simulation-runner.mjs";
@@ -138,7 +139,12 @@ function sendJson(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
-export function createGateway({ upstreamBase = "https://api.anthropic.com", profileFile = defaultProfile, stateDir = defaultStateDir, collect = collectNetworkDiagnostics, cacheMs = 15000, updates = createUpdateChecker(), subscriptions = createSubscriptionLoader(), authToken = null, allowedOrigin = null, isTunReady = () => false } = {}) {
+function isLoopbackHost(hostname) {
+  const bare = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  return bare === "localhost" || bare === "::1" || (isIP(bare) === 4 && bare.startsWith("127."));
+}
+
+export function createGateway({ upstreamBase = "https://api.anthropic.com", profileFile = defaultProfile, stateDir = defaultStateDir, collect = collectNetworkDiagnostics, cacheMs = 15000, updates = createUpdateChecker(), subscriptions = createSubscriptionLoader(), authToken = null, allowedOrigin = null, isTunReady = () => false, canForwardDirect = null, selectProxy = null } = {}) {
   const upstream = new URL(upstreamBase);
   if (!["http:", "https:"].includes(upstream.protocol) || upstream.username || upstream.password || upstream.search || upstream.hash) throw new Error("CHECKCC_UPSTREAM 必须是无凭证、无查询参数的 HTTP(S) 地址。");
   const probeTargets = new Map();
@@ -155,7 +161,7 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
     lastScrubbedAt: null,
     lastRemoved: [],
   };
-  const select = () => selectedProxy({ stateDir, tunReady: Boolean(isTunReady?.()) });
+  const select = typeof selectProxy === "function" ? selectProxy : () => selectedProxy({ stateDir, tunReady: Boolean(isTunReady?.()) });
   const originAllowed = (origin) => {
     if (!origin) return true;
     if (typeof allowedOrigin === "function") return origin === allowedOrigin();
@@ -348,6 +354,10 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
       let transport;
       try { transport = requestTransport(target, select); }
       catch (error) { return sendJson(response, 502, { error: error.message }); }
+      const directDisallowed = () => !isSimulation && !transport.proxy && !isLoopbackHost(target.hostname) && typeof canForwardDirect === "function" && !canForwardDirect();
+      if (directDisallowed()) {
+        return sendJson(response, 503, { error: "虚拟网卡（TUN）未就绪，已拒绝直连转发。" });
+      }
       if (!isSimulation && profile && cloaked.enabled) rewrites += 1;
 
       const contentType = String(request.headers["content-type"] ?? "").toLowerCase();
@@ -430,6 +440,10 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
             bufferedBody = rawBody;
           }
         } else {
+          if (directDisallowed()) {
+            request.off('error', swallowPrePipeError);
+            return sendJson(response, 503, { error: "虚拟网卡（TUN）未就绪，已拒绝直连转发。" });
+          }
           // 超过 32MB 上限时流式续传，不阻断正常请求。
           const prefix = Buffer.concat(chunks);
           const proxy = transportRequest(target, { method: request.method, headers: outbound, signal: AbortSignal.timeout(120000) }, (upstreamResponse) => {
@@ -458,6 +472,9 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
         }
       }
 
+      if (directDisallowed()) {
+        return sendJson(response, 503, { error: "虚拟网卡（TUN）未就绪，已拒绝直连转发。" });
+      }
       const proxy = transportRequest(target, { method: request.method, headers: outbound, signal: AbortSignal.timeout(120000) }, (upstreamResponse) => {
         record.status = upstreamResponse.statusCode ?? null;
         record.elapsedMs = Date.now() - started;

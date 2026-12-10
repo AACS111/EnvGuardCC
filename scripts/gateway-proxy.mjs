@@ -131,7 +131,8 @@ export function proxyStatus({ env = process.env, stateDir, tunReady = false } = 
 }
 
 function loopback(hostname) {
-  return hostname === "localhost" || hostname === "::1" || hostname === "[::1]" || /^127\./.test(hostname);
+  const bare = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  return bare === "localhost" || bare === "::1" || (isIP(bare) === 4 && bare.startsWith("127."));
 }
 
 export function proxyInfo(url, proxyOverride) {

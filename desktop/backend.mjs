@@ -275,10 +275,12 @@ try {
   settings = await store.load();
   const { createGateway } = await import('../scripts/claude-gateway.mjs');
   let tunReadyFn = () => false;
+  let canForwardDirectFn = () => true;
   gateway = createGateway({
     authToken,
     allowedOrigin: () => origin,
     isTunReady: () => tunReadyFn(),
+    canForwardDirect: () => canForwardDirectFn(),
   });
   await new Promise((resolve, reject) => { gateway.once('error', reject); gateway.listen(devURL ? 3010 : 0, '127.0.0.1', resolve); });
   process.env.CHECKCC_GATEWAY_URL = `http://127.0.0.1:${gateway.address().port}`;
@@ -290,6 +292,7 @@ try {
   });
   if (!helper.server) { helper = null; throw new Error('本机助手端口已被占用，请先退出旧服务。'); }
   if (typeof helper.isTunReady === 'function') tunReadyFn = helper.isTunReady;
+  if (typeof helper.canForwardDirect === 'function') canForwardDirectFn = helper.canForwardDirect;
   const ports = { helper: helper.server.address().port, gateway: gateway.address().port };
   if (!devURL) {
     site = await startSite(path.join(root, 'out'), ports, sitePort).catch(async error => {

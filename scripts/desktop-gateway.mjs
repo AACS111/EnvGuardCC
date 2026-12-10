@@ -112,11 +112,12 @@ function destination(raw, tunnel) {
 }
 
 // Desktop HTTPS is tunneled intact. No certificates, cookies, or message bodies are inspected.
-export function createDesktopGateway({ proxy = null, lookup = dnsLookup } = {}) {
+export function createDesktopGateway({ proxy = null, lookup = dnsLookup, allowDirect = null } = {}) {
   const sockets = new Set();
   const pending = new Set();
   const stats = { requests: 0, tunnels: 0, failed: 0, lastConnection: null };
   let closed = false;
+  const directAllowed = () => typeof allowDirect !== 'function' || Boolean(allowDirect());
   const track = socket => {
     sockets.add(socket);
     socket.on('error', () => {});
@@ -134,6 +135,12 @@ export function createDesktopGateway({ proxy = null, lookup = dnsLookup } = {}) 
     try { url = destination(request.url, false); } catch { response.writeHead(400); response.end(); return; }
     const startForward = (resolvedAddress = null) => {
       if (closed || request.destroyed || response.destroyed) return;
+      if (!proxy && !directAllowed()) {
+        record(url, 'failed', 'TUN_NOT_READY');
+        if (!response.headersSent) response.writeHead(503);
+        response.end();
+        return;
+      }
       const requestUrl = resolvedAddress ? new URL(url.href) : url;
       if (resolvedAddress) {
         requestUrl.hostname = net.isIPv6(resolvedAddress) ? `[${resolvedAddress}]` : resolvedAddress;
@@ -151,33 +158,22 @@ export function createDesktopGateway({ proxy = null, lookup = dnsLookup } = {}) 
       forwarded.on('error', error => { record(url, 'failed', error.code ?? 'NETWORK_ERROR'); if (!response.headersSent) response.writeHead(502); response.end(); });
       request.pipe(forwarded);
     };
+    if (proxy) {
+      startForward();
+      return;
+    }
+    if (!directAllowed()) {
+      record(url, 'failed', 'TUN_NOT_READY');
+      if (!response.headersSent) response.writeHead(503);
+      response.end();
+      return;
+    }
     const bareHost = url.hostname.replace(/^\[|\]$/g, '');
     if (net.isIP(bareHost)) {
-      startForward(proxy ? null : bareHost);
+      startForward(bareHost);
       return;
     }
     request.pause();
-    if (proxy) {
-      // Proxy mode intentionally preserves the original hostname on local DNS failure/timeout
-      // so upstream remote DNS & TLS SNI keep working; local lookup is best-effort defense.
-      void resolveHostAddresses(bareHost, lookup, 1500).then(
-        addresses => {
-          if (closed || request.destroyed || response.destroyed) return;
-          if (addresses.some(isLoopbackOrUnspecifiedHost)) {
-            record(url, 'failed', 'LOOPBACK_BLOCKED');
-            if (!response.headersSent) response.writeHead(400);
-            response.end();
-            return;
-          }
-          startForward();
-        },
-        () => {
-          if (closed || request.destroyed || response.destroyed) return;
-          startForward();
-        },
-      );
-      return;
-    }
     void resolveHostAddresses(bareHost, lookup, 8000).then(
       addresses => {
         if (closed || request.destroyed || response.destroyed) return;
@@ -209,7 +205,11 @@ export function createDesktopGateway({ proxy = null, lookup = dnsLookup } = {}) 
       if (finished) return;
       finished = true; clearTimeout(timer); record(url, 'failed', code);
       outgoing?.destroy(); tunnel?.destroy();
-      const status = code === 'LOOPBACK_BLOCKED' ? '400 Bad Request' : '502 Bad Gateway';
+      const status = code === 'LOOPBACK_BLOCKED'
+        ? '400 Bad Request'
+        : code === 'TUN_NOT_READY'
+          ? '503 Service Unavailable'
+          : '502 Bad Gateway';
       if (!client.destroyed) client.end(`HTTP/1.1 ${status}\r\n\r\n`);
     };
     const connected = socket => {
@@ -225,6 +225,7 @@ export function createDesktopGateway({ proxy = null, lookup = dnsLookup } = {}) 
     const targetHost = url.hostname.replace(/^\[|\]$/g, '');
     const targetPort = Number(url.port || 80);
     if (!proxy) {
+      if (!directAllowed()) { fail('TUN_NOT_READY'); return; }
       const connectResolved = async () => {
         const hostToDial = net.isIP(targetHost) ? targetHost : (await resolveHostAddresses(targetHost, lookup, 8000).then(addrs => {
           if (addrs.some(isLoopbackOrUnspecifiedHost)) {
@@ -233,6 +234,9 @@ export function createDesktopGateway({ proxy = null, lookup = dnsLookup } = {}) 
           return addrs[0];
         }));
         if (client.destroyed || closed) return;
+        if (!directAllowed()) {
+          throw Object.assign(new Error('虚拟网卡（TUN）未就绪，已拒绝直连。'), { code: 'TUN_NOT_READY' });
+        }
         const sock = net.connect({ host: hostToDial, port: targetPort });
         tunnel = sock;
         sock.once('error', error => fail(error.code ?? 'CONNECT_FAILED'));
@@ -271,25 +275,15 @@ export function createDesktopGateway({ proxy = null, lookup = dnsLookup } = {}) 
         outgoing.end();
       }
     };
-    if (net.isIP(targetHost)) {
-      dialThroughProxy();
-    } else {
-      // Proxy mode keeps remote DNS & TLS SNI on the upstream proxy when local lookup fails.
-      void (async () => {
-        let blocked = false;
-        try {
-          const addrs = await resolveHostAddresses(targetHost, lookup, 1500);
-          if (addrs.some(isLoopbackOrUnspecifiedHost)) blocked = true;
-        } catch {}
-        if (client.destroyed || closed) return;
-        if (blocked) { fail('LOOPBACK_BLOCKED'); return; }
-        dialThroughProxy();
-      })();
-    }
+    dialThroughProxy();
   });
   return {
     server,
     snapshot: () => structuredClone({ ...stats, mode: proxy ? 'proxy' : 'direct', upstream: proxy ? proxyAddress(proxy.url) : null }),
+    dropActiveConnections() {
+      for (const request of pending) request.destroy();
+      for (const socket of sockets) socket.destroy();
+    },
     async close() {
       closed = true;
       for (const request of pending) request.destroy();

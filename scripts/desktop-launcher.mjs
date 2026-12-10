@@ -24,18 +24,24 @@ export async function resolveExistingWindowsDesktopProfile({ env = process.env, 
 }
 
 export class DesktopLauncher {
-  constructor({ stateDir, findExecutable = findDesktop, startProcess = spawn, resolveProxy = selectedProxy, platform = process.platform, openApplication = promisify(execFile), reuseExistingProfile = false, resolveExistingProfile = resolveExistingWindowsDesktopProfile } = {}) {
+  constructor({ stateDir, findExecutable = findDesktop, startProcess = spawn, resolveProxy = selectedProxy, allowDirect = null, platform = process.platform, openApplication = promisify(execFile), reuseExistingProfile = false, resolveExistingProfile = resolveExistingWindowsDesktopProfile } = {}) {
     this.stateDir = stateDir;
     this.platform = platform;
     this.openApplication = openApplication;
     this.findExecutable = findExecutable;
     this.startProcess = startProcess;
     this.resolveProxy = resolveProxy;
+    this.allowDirect = allowDirect;
     this.reuseExistingProfile = reuseExistingProfile;
     this.resolveExistingProfile = resolveExistingProfile;
     this.state = 'idle';
     this.error = null;
     this.localeProfile = new DesktopLocale(stateDir);
+  }
+  dropDirectConnections() {
+    if (this.relay?.snapshot?.().mode === 'direct') {
+      this.relay.dropActiveConnections?.();
+    }
   }
   snapshot() {
     return { version: 1, mode: this.platform === 'darwin' ? 'standard' : 'managed', detail: this.platform === 'darwin' ? '普通打开请求不代表独立资料、网关转发或接口保护已验证。' : null, state: this.state, pid: this.child?.pid ?? null, startedAt: this.startedAt ?? null, error: this.error, locale: this.localeProfile.locale ?? null, gateway: this.relay ? { url: this.gatewayUrl, ...this.relay.snapshot() } : null };
@@ -93,7 +99,7 @@ export class DesktopLauncher {
         }
         await this.localeProfile.apply(locale);
       }
-      relay = createDesktopGateway({ proxy: target.proxy !== undefined ? target.proxy : this.resolveProxy() });
+      relay = createDesktopGateway({ proxy: target.proxy !== undefined ? target.proxy : this.resolveProxy(), allowDirect: this.allowDirect });
       await new Promise((resolve, reject) => { relay.server.once('error', reject); relay.server.listen(0, '127.0.0.1', resolve); });
       this.relay = relay;
       this.gatewayUrl = `http://127.0.0.1:${relay.server.address().port}`;

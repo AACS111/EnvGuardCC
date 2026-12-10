@@ -86,6 +86,7 @@ export function createGuardWorkerServer({
   token,
   hostsPath,
   parentPid = null,
+  lockOnExit = false,
   readText = (file) => readFile(file, 'utf8'),
   writeText = (file, content) => writeFile(file, content, 'utf8'),
   runFirewall = async ({ action, programs, quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true }) => {
@@ -111,6 +112,12 @@ export function createGuardWorkerServer({
   let busy = Promise.resolve();
   let closing = false;
   let parentTimer = null;
+  let keepLockedOnParentExit = lockOnExit === true;
+  let lastAction = null;
+  let lastKnownPrograms = [];
+  let lastKnownDomains = [];
+  let lastBlockStunDnsUdp = true;
+  let lastBlockIpv6 = true;
 
   const serialize = (task) => {
     const next = busy.then(task, task);
@@ -118,7 +125,7 @@ export function createGuardWorkerServer({
     return next;
   };
 
-  async function applyOperation({ action, hostsContent, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true }) {
+  async function applyOperation({ action, hostsContent, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true, lockOnExit: nextLockOnExit }) {
     if (action !== 'engage' && action !== 'release') {
       throw new Error('不支持的防误连操作。');
     }
@@ -131,6 +138,17 @@ export function createGuardWorkerServer({
     if (tunPrograms !== null && (action !== 'release' || !Array.isArray(tunPrograms) || safeTunPrograms.length !== tunPrograms.length)) {
       throw new Error('TUN 防误连程序列表无效。');
     }
+    if (typeof nextLockOnExit === 'boolean') {
+      keepLockedOnParentExit = nextLockOnExit;
+    }
+    const trackedPrograms = action === 'engage'
+      ? safePrograms
+      : (Array.isArray(safeTunPrograms) && safeTunPrograms.length > 0 ? safeTunPrograms : safeQuicPrograms);
+    if (trackedPrograms.length > 0) {
+      lastKnownPrograms = trackedPrograms;
+    }
+    lastBlockStunDnsUdp = blockStunDnsUdp !== false;
+    lastBlockIpv6 = blockIpv6 !== false;
 
     const applyFirewall = () => runFirewall({
       action,
@@ -158,6 +176,7 @@ export function createGuardWorkerServer({
         if (!domains || domains.length === 0) {
           throw new Error('hosts 内容缺少合法的 EnvGuardCC 受管区块。');
         }
+        lastKnownDomains = domains;
         nextHostsContent = applyHostsBlock(existingHosts, domains);
       } else {
         nextHostsContent = stripHostsBlock(existingHosts);
@@ -173,9 +192,38 @@ export function createGuardWorkerServer({
 
     // 即使 hosts 被安全软件（如火绒）锁定，也必须继续下发 Windows 防火墙规则，不能连带跳过网络层阻断。
     if (safeTunPrograms === null) await applyFirewall();
+    lastAction = action;
 
     if (hostsError) {
       throw new Error(`Windows 防火墙规则已生效，但写入 hosts 失败（可能被安全软件锁定）：${hostsError?.message || hostsError}`);
+    }
+  }
+
+  async function engageOnParentCrash() {
+    if (lastAction === 'engage') return;
+    try {
+      let existing = '';
+      try {
+        existing = await readText(hostsPath);
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
+      if (!hasHostsBlock(existing)) {
+        await writeText(hostsPath, applyHostsBlock(existing, lastKnownDomains.length ? lastKnownDomains : undefined));
+      }
+    } catch {
+      // hosts 写入失败时仍继续下发防火墙全阻断规则
+    }
+    try {
+      await runFirewall({
+        action: 'engage',
+        programs: lastKnownPrograms,
+        quicPrograms: [],
+        blockStunDnsUdp: lastBlockStunDnsUdp,
+        blockIpv6: lastBlockIpv6,
+      });
+    } catch {
+      // 忽略异常确保工作进程能完成退出
     }
   }
 
@@ -277,7 +325,7 @@ export function createGuardWorkerServer({
       if (!isParentAlive(parentPid)) {
         closing = true;
         stopParentWatch();
-        void serialize(() => releaseAllSafe()).finally(() => {
+        void serialize(() => (keepLockedOnParentExit ? engageOnParentCrash() : releaseAllSafe())).finally(() => {
           server.closeAllConnections?.();
           server.close(() => {
             onShutdown?.();

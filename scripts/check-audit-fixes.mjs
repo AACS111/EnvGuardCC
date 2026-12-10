@@ -16,8 +16,12 @@ import {
   buildWindowsFirewallRules,
   buildWindowsFirewallScript,
   createLocalGuard,
+  hasHostsBlock,
 } from './local-guard.mjs';
 import { createGuardWorkerServer, isAllowedWorkerInfoFile } from './local-guard-worker.mjs';
+import { proxyInfo } from './gateway-proxy.mjs';
+import { readMacTunRoutes } from './macos-tun.mjs';
+import { validateClashTargetGroup } from '../src/detection/clash-override.mjs';
 import { collectNegativeProbes, parseStunMappedAddress } from './gateway-diagnostics.mjs';
 import { createSessionMonitor, detectBypassSockets } from './session-monitor.mjs';
 import { ProtectionSession } from './protection-session.mjs';
@@ -782,19 +786,40 @@ test('Round-3 回归: desktop-gateway IPv6/0.x/CONNECT 重绑定拦截、gatekee
   assert.match(String(await connectReply), /400 Bad Request/);
   connectSock.destroy();
 
-  // 2. Proxy mode CONNECT DNS rebinding veto
+  // 2. Proxy mode must NOT call local lookup (zero local DNS leak) while still blocking literal loopback
+  let proxyLookupCalls = 0;
+  let proxyDialed = false;
+  const fakeUpstreamProxy = http.createServer((_req, res) => { proxyDialed = true; res.end('ok'); });
+  fakeUpstreamProxy.on('connect', (_req, clientSock) => {
+    proxyDialed = true;
+    clientSock.end('HTTP/1.1 200 Connection Established\r\n\r\n');
+  });
+  await new Promise((resolve) => fakeUpstreamProxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => { fakeUpstreamProxy.closeAllConnections?.(); return new Promise((resolve) => fakeUpstreamProxy.close(resolve)); });
   const dgProxy = createDesktopGateway({
-    proxy: { url: new URL(`http://127.0.0.1:${victim.address().port}`) },
-    lookup: async () => [{ address: '0:0:0:0:0:ffff:127.0.0.1', family: 6 }],
+    proxy: { url: new URL(`http://127.0.0.1:${fakeUpstreamProxy.address().port}`) },
+    lookup: async () => {
+      proxyLookupCalls++;
+      return [{ address: '0:0:0:0:0:ffff:127.0.0.1', family: 6 }];
+    },
   });
   await new Promise((resolve) => dgProxy.server.listen(0, '127.0.0.1', resolve));
   t.after(() => dgProxy.close());
-  const proxyConnectSock = netMod.connect(dgProxy.server.address().port, '127.0.0.1');
-  await new Promise((resolve) => proxyConnectSock.once('connect', resolve));
-  const proxyConnectReply = new Promise((resolve) => proxyConnectSock.once('data', resolve));
-  proxyConnectSock.write(`CONNECT rebind.example.test:${victim.address().port} HTTP/1.1\r\nHost: rebind.example.test:${victim.address().port}\r\n\r\n`);
-  assert.match(String(await proxyConnectReply), /400 Bad Request/);
-  proxyConnectSock.destroy();
+  const proxyDomainSock = netMod.connect(dgProxy.server.address().port, '127.0.0.1');
+  await new Promise((resolve) => proxyDomainSock.once('connect', resolve));
+  const proxyDomainReply = new Promise((resolve) => proxyDomainSock.once('data', resolve));
+  proxyDomainSock.write('CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n');
+  assert.match(String(await proxyDomainReply), /200 Connection Established/);
+  proxyDomainSock.destroy();
+  assert.equal(proxyLookupCalls, 0);
+  assert.equal(proxyDialed, true);
+
+  const proxyLiteralSock = netMod.connect(dgProxy.server.address().port, '127.0.0.1');
+  await new Promise((resolve) => proxyLiteralSock.once('connect', resolve));
+  const proxyLiteralReply = new Promise((resolve) => proxyLiteralSock.once('data', resolve));
+  proxyLiteralSock.write(`CONNECT 127.0.0.1:${victim.address().port} HTTP/1.1\r\nHost: 127.0.0.1:${victim.address().port}\r\n\r\n`);
+  assert.match(String(await proxyLiteralReply), /400 Bad Request/);
+  proxyLiteralSock.destroy();
   assert.equal(reachedVictim, false);
 
   // 3. local-gatekeeper fails closed (502) when resolveUpstream throws
@@ -921,4 +946,156 @@ test('Round-3 回归: desktop-gateway IPv6/0.x/CONNECT 重绑定拦截、gatekee
 
   const dbg = new DebugConnection(() => {}, () => {});
   assert.doesNotThrow(() => dbg.receive('null'));
+});
+
+test('Round-4 回归: 直连中继/网关在 TUN 非就绪时 fail-closed、Worker 崩溃保锁、gateway-proxy/macos-tun/clash-override 防绕行', async (t) => {
+  const netMod = await import('node:net');
+
+  // 1. desktop-gateway allowDirect=false fails closed (503) without lookup, and dropActiveConnections severs open direct sockets
+  let directAllowed = false;
+  let lookupCalls = 0;
+  const echoServer = netMod.createServer((sock) => { sock.on('data', (d) => sock.write(d)); });
+  await new Promise((resolve) => echoServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => { echoServer.closeAllConnections?.(); return new Promise((resolve) => echoServer.close(resolve)); });
+
+  const dgClosed = createDesktopGateway({
+    proxy: null,
+    allowDirect: () => directAllowed,
+    lookup: async () => { lookupCalls++; return [{ address: '93.184.216.34', family: 4 }]; },
+  });
+  await new Promise((resolve) => dgClosed.server.listen(0, '127.0.0.1', resolve));
+  t.after(() => dgClosed.close());
+
+  const httpDenied = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: dgClosed.server.address().port,
+      method: 'GET',
+      path: 'http://example.com/blocked',
+    }, (res) => { res.resume(); resolve(res.statusCode); });
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(httpDenied, 503);
+  assert.equal(dgClosed.snapshot().lastConnection?.error, 'TUN_NOT_READY');
+
+  const connDeniedSock = netMod.connect(dgClosed.server.address().port, '127.0.0.1');
+  await new Promise((resolve) => connDeniedSock.once('connect', resolve));
+  const connDeniedReply = new Promise((resolve) => connDeniedSock.once('data', resolve));
+  connDeniedSock.write('CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n');
+  assert.match(String(await connDeniedReply), /503 Service Unavailable/);
+  connDeniedSock.destroy();
+  assert.equal(lookupCalls, 0);
+
+  // Open direct socket via public-simulated lookup then dropActiveConnections()
+  const dgLive = createDesktopGateway({
+    proxy: null,
+    allowDirect: () => true,
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+  });
+  // Inject local connect override isn't needed if we verify dropActiveConnections on an active proxy-free/localhost-free connect or verify server.connections -> test with fakeUpstream over direct lookup? Wait: loopback is vetoed, so test dropActiveConnections directly on an accepted HTTP idle socket!
+  await new Promise((resolve) => dgLive.server.listen(0, '127.0.0.1', resolve));
+  t.after(() => dgLive.close());
+  const idleSock = netMod.connect(dgLive.server.address().port, '127.0.0.1');
+  await new Promise((resolve) => idleSock.once('connect', resolve));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const idleClosed = new Promise((resolve) => idleSock.once('close', () => resolve(true)));
+  dgLive.dropActiveConnections();
+  assert.equal(await idleClosed, true);
+
+  // 2. claude-gateway canForwardDirect=false returns 503 for non-loopback upstream when no proxy is active
+  const gwDir = await mkdtemp(path.join(tmpdir(), 'egcc-cgw-tun-deny-'));
+  t.after(() => rm(gwDir, { recursive: true, force: true }));
+  const profileFile = path.join(gwDir, 'region-profile.json');
+  await writeFile(profileFile, JSON.stringify({ updatedAt: new Date().toISOString(), target: { language: 'en-US', locale: 'en-US' } }));
+  const cgw = createGateway({
+    upstreamBase: 'https://example.invalid',
+    stateDir: gwDir,
+    profileFile,
+    isTunReady: () => false,
+    selectProxy: () => null,
+    canForwardDirect: () => false,
+  });
+  await new Promise((resolve) => cgw.listen(0, '127.0.0.1', resolve));
+  t.after(() => { cgw.closeAllConnections?.(); return new Promise((resolve) => cgw.close(resolve)); });
+  const cgwRes = await fetch(`http://127.0.0.1:${cgw.address().port}/v1/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'claude-sonnet', messages: [] }),
+  });
+  assert.equal(cgwRes.status, 503);
+
+  // 3. local-guard-worker lockOnExit=true re-engages hosts + firewall on parent crash instead of releasing
+  const wkDir = await mkdtemp(path.join(tmpdir(), 'egcc-wk-crash-lock-'));
+  t.after(() => rm(wkDir, { recursive: true, force: true }));
+  const wkHosts = path.join(wkDir, 'hosts');
+  await writeFile(wkHosts, '127.0.0.1 localhost\n', 'utf8');
+  const wkToken = randomBytes(32).toString('hex');
+  let wkParentAlive = true;
+  let wkShutdownDone = false;
+  const wkActions = [];
+  const worker = createGuardWorkerServer({
+    token: wkToken,
+    hostsPath: wkHosts,
+    parentPid: 888888,
+    isParentAlive: () => wkParentAlive,
+    pollIntervalMs: 25,
+    runFirewall: async (opts) => { wkActions.push(opts); },
+    onShutdown: () => { wkShutdownDone = true; },
+  });
+  const { port: wkPort } = await worker.listen(0);
+  t.after(() => worker.close().catch(() => {}));
+  const engageApply = await fetch(`http://127.0.0.1:${wkPort}/apply`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-EnvGuard-Worker-Token': wkToken },
+    body: JSON.stringify({
+      action: 'engage',
+      programs: ['C:\\Apps\\Claude.exe'],
+      lockOnExit: true,
+      hostsContent: applyHostsBlock('127.0.0.1 localhost\n', ['claude.ai']),
+    }),
+  });
+  assert.equal(engageApply.status, 200);
+  const releaseApply = await fetch(`http://127.0.0.1:${wkPort}/apply`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-EnvGuard-Worker-Token': wkToken },
+    body: JSON.stringify({
+      action: 'release',
+      tunPrograms: ['C:\\Apps\\Claude.exe'],
+      lockOnExit: true,
+      hostsContent: '127.0.0.1 localhost\n',
+    }),
+  });
+  assert.equal(releaseApply.status, 200);
+  assert.equal(hasHostsBlock(await readFile(wkHosts, 'utf8')), false);
+
+  wkParentAlive = false;
+  const wkDeadline = Date.now() + 2000;
+  while (!wkShutdownDone && Date.now() < wkDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(wkShutdownDone, true);
+  assert.equal(wkActions.at(-1)?.action, 'engage');
+  assert.deepEqual(wkActions.at(-1)?.programs, ['C:\\Apps\\Claude.exe']);
+  assert.equal(hasHostsBlock(await readFile(wkHosts, 'utf8')), true);
+
+  // 4. gateway-proxy loopback check does not treat 127.example.com as loopback
+  const fakeProxy = { url: new URL('http://127.0.0.1:7890'), source: 'custom' };
+  assert.equal(proxyInfo(new URL('https://127.example.com/v1/messages'), fakeProxy).mode, 'http-connect');
+  assert.equal(proxyInfo(new URL('http://127.0.0.1:3010/test'), fakeProxy).mode, 'direct');
+
+  // 5. macos-tun rejects split utun interfaces across probe targets
+  const splitMacReady = await readMacTunRoutes({
+    run: async (_cmd, args) => {
+      if (args.includes('1.1.1.1')) return { stdout: 'interface: utun3\nflags: <UP,DONE,STATIC>\n' };
+      if (args.includes('208.67.222.222')) return { stdout: 'interface: utun4\nflags: <UP,DONE,STATIC>\n' };
+      return { stdout: 'utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500\n' };
+    },
+  });
+  assert.equal(splitMacReady, false);
+
+  // 6. clash-override rejects DIRECT / REJECT as targetGroup
+  assert.equal(validateClashTargetGroup('DIRECT').valid, false);
+  assert.equal(validateClashTargetGroup('reject').valid, false);
+  assert.equal(validateClashTargetGroup('DIRECT', { locale: 'en' }).valid, false);
 });

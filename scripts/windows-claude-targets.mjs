@@ -29,6 +29,7 @@ export async function windowsClaudeTargets({ env = process.env, home = homedir()
   const candidates = [
     env.CHECKCC_DESKTOP_PATH,
     path.join(local, 'AnthropicClaude', 'Claude.exe'),
+    path.join(local, 'AnthropicClaude', 'Update.exe'),
     path.join(local, 'Programs', 'Claude', 'Claude.exe'),
     path.join(local, 'Programs', 'claude-code', 'claude.exe'),
     path.join(local, 'claude-code', 'claude.exe'),
