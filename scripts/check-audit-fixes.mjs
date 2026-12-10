@@ -264,7 +264,8 @@ test('Round-2 回归: buildWindowsFirewallScript 在 engage 清理 WFP 且相同
     hostsContent: '127.0.0.1 localhost\n',
   });
   assert.ok(script.includes('$egccSame'));
-  assert.ok(script.includes('Get-FileHash -LiteralPath $hostsPath -Algorithm SHA256'));
+  assert.ok(script.includes('[System.Security.Cryptography.SHA256]::Create()'));
+  assert.ok(script.includes('$egccSha.ComputeHash([System.IO.File]::ReadAllBytes($hostsPath))'));
   assert.ok(script.includes('if (-not $egccSame) { [System.IO.File]::WriteAllBytes'));
 
   const launcher = buildVerifiedElevatedLauncher('C:\\temp\\test.ps1', 'A'.repeat(64));
