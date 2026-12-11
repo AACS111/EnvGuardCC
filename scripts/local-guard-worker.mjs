@@ -5,7 +5,7 @@
 
 import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { applyHostsBlock, buildWindowsFirewallRules, GUARD_END_MARKER, GUARD_START_MARKER, stripHostsBlock, hasHostsBlock, runPowerShellScriptViaStdin } from './local-guard.mjs';
@@ -15,6 +15,7 @@ const MAX_BODY_BYTES = 512 * 1024;
 const PARENT_POLL_MS = 2000;
 const DEFAULT_WINDOWS_HOSTS_PATH = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts');
 const SAFE_INFO_FILE_PATTERN = /^guard-worker-[a-f0-9-]+\.info\.json$/i;
+const SAFE_SERVICE_SESSION_PATTERN = /^S-1-\d+(?:-\d+)+\.json$/i;
 const SAFE_DOMAIN_PATTERN = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i;
 
 function extractValidatedGuardDomains(hostsContent) {
@@ -36,11 +37,18 @@ function extractValidatedGuardDomains(hostsContent) {
   return [...domains];
 }
 
-export function isAllowedWorkerInfoFile(configPath, infoFile) {
+export function isAllowedWorkerInfoFile(configPath, infoFile, { serviceMode = false } = {}) {
   if (typeof configPath !== 'string' || typeof infoFile !== 'string' || !infoFile) return false;
   const resolvedConfigDir = path.resolve(path.dirname(configPath));
   const resolvedInfo = path.resolve(infoFile);
-  return path.dirname(resolvedInfo) === resolvedConfigDir && SAFE_INFO_FILE_PATTERN.test(path.basename(resolvedInfo));
+  if (path.dirname(resolvedInfo) === resolvedConfigDir && SAFE_INFO_FILE_PATTERN.test(path.basename(resolvedInfo))) {
+    return true;
+  }
+  if (serviceMode && path.basename(resolvedConfigDir).toLowerCase() === 'runtime') {
+    const expectedSessionsDir = path.resolve(resolvedConfigDir, '..', 'sessions');
+    return path.dirname(resolvedInfo) === expectedSessionsDir && SAFE_SERVICE_SESSION_PATTERN.test(path.basename(resolvedInfo));
+  }
+  return false;
 }
 
 function sanitizePrograms(list) {
@@ -87,6 +95,10 @@ export function createGuardWorkerServer({
   hostsPath,
   parentPid = null,
   lockOnExit = false,
+  serviceMode = false,
+  appVersion = null,
+  bundleSha256 = null,
+  ownerSid = null,
   readText = (file) => readFile(file, 'utf8'),
   writeText = (file, content) => writeFile(file, content, 'utf8'),
   runFirewall = async ({ action, programs, quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true }) => {
@@ -112,6 +124,8 @@ export function createGuardWorkerServer({
   let busy = Promise.resolve();
   let closing = false;
   let parentTimer = null;
+  let currentParentPid = Number.isInteger(parentPid) && parentPid > 0 ? parentPid : null;
+  let clientEpoch = currentParentPid ? 1 : 0;
   let keepLockedOnParentExit = lockOnExit === true;
   let lastAction = null;
   let lastKnownPrograms = [];
@@ -263,7 +277,67 @@ export function createGuardWorkerServer({
     }
 
     if (req.method === 'GET' && req.url === '/health') {
-      return send(200, { ok: true, pid: process.pid });
+      return send(200, {
+        ok: true,
+        pid: process.pid,
+        service: serviceMode === true,
+        ...(appVersion ? { appVersion } : {}),
+        ...(bundleSha256 ? { bundleSha256 } : {}),
+        ...(ownerSid ? { ownerSid } : {}),
+      });
+    }
+
+    if (serviceMode && req.method === 'POST' && req.url === '/client-attach') {
+      if (closing) return send(503, { error: '工作进程正在关闭。' });
+      try {
+        const body = await readJsonBody(req);
+        if (!Number.isInteger(body?.parentPid) || body.parentPid <= 0) {
+          return send(400, { error: '无效的客户端进程标识。' });
+        }
+        clientEpoch += 1;
+        currentParentPid = body.parentPid;
+        const attachEpoch = clientEpoch;
+        let superseded = false;
+        await serialize(() => {
+          if (attachEpoch !== clientEpoch) {
+            superseded = true;
+            return;
+          }
+          currentParentPid = body.parentPid;
+          if (typeof body.lockOnExit === 'boolean') {
+            keepLockedOnParentExit = body.lockOnExit;
+          }
+          startParentWatch();
+        });
+        if (superseded) {
+          return send(409, { error: '已有更新的客户端会话接管。' });
+        }
+        return send(200, { ok: true, pid: process.pid });
+      } catch (error) {
+        return send(400, { error: error?.message || '无法绑定客户端会话。' });
+      }
+    }
+
+    if (serviceMode && req.method === 'POST' && req.url === '/client-detach') {
+      if (closing) return send(503, { error: '工作进程正在关闭。' });
+      try {
+        const body = await readJsonBody(req);
+        const detachPid = body?.parentPid;
+        if (!Number.isInteger(detachPid) || detachPid <= 0) {
+          return send(400, { error: '服务模式下解绑必须提供有效 parentPid。' });
+        }
+        await serialize(async () => {
+          if (currentParentPid === null || detachPid !== currentParentPid) return;
+          clientEpoch += 1;
+          currentParentPid = null;
+          if (body?.release === true) {
+            await releaseAllSafe();
+          }
+        });
+        return send(200, { ok: true });
+      } catch (error) {
+        return send(400, { error: error?.message || '无法解绑客户端会话。' });
+      }
     }
 
     if (req.method === 'GET' && req.url?.startsWith('/firewall-drops')) {
@@ -301,6 +375,26 @@ export function createGuardWorkerServer({
     }
 
     if (req.method === 'POST' && req.url === '/shutdown') {
+      if (serviceMode) {
+        try {
+          const body = await readJsonBody(req);
+          const detachPid = body?.parentPid;
+          if (!Number.isInteger(detachPid) || detachPid <= 0) {
+            return send(400, { error: '服务模式下退出必须提供有效 parentPid。' });
+          }
+          await serialize(async () => {
+            if (currentParentPid === null || detachPid !== currentParentPid) return;
+            clientEpoch += 1;
+            currentParentPid = null;
+            if (body.release === true) {
+              await releaseAllSafe();
+            }
+          });
+          return send(200, { ok: true });
+        } catch (error) {
+          return send(400, { error: error?.message || '无法处理客户端退出请求。' });
+        }
+      }
       closing = true;
       try {
         const body = await readJsonBody(req).catch(() => ({}));
@@ -331,10 +425,22 @@ export function createGuardWorkerServer({
   }
 
   function startParentWatch() {
-    if (!Number.isInteger(parentPid) || parentPid <= 0 || parentTimer) return;
+    if (!Number.isInteger(currentParentPid) || currentParentPid <= 0 || parentTimer) return;
     parentTimer = setInterval(() => {
       if (closing) return;
-      if (!isParentAlive(parentPid)) {
+      const watchedPid = currentParentPid;
+      const watchedEpoch = clientEpoch;
+      if (!Number.isInteger(watchedPid) || watchedPid <= 0) return;
+      if (!isParentAlive(watchedPid)) {
+        if (serviceMode) {
+          if (watchedEpoch !== clientEpoch) return;
+          currentParentPid = null;
+          void serialize(() => {
+            if (watchedEpoch !== clientEpoch) return;
+            return keepLockedOnParentExit ? engageOnParentCrash() : releaseAllSafe();
+          });
+          return;
+        }
         closing = true;
         stopParentWatch();
         void serialize(() => (keepLockedOnParentExit ? engageOnParentCrash() : releaseAllSafe())).finally(() => {
@@ -378,20 +484,43 @@ async function runCli() {
   await rm(configPath, { force: true }).catch(() => {});
   const config = JSON.parse(raw);
   const { token, parentPid, infoFile } = config;
+  const serviceMode = config.serviceMode === true;
+  const appVersion = typeof config.appVersion === 'string' && config.appVersion.trim() ? config.appVersion.trim() : null;
+  const bundleSha256 = typeof config.bundleSha256 === 'string' && /^[a-f0-9]{64}$/i.test(config.bundleSha256)
+    ? config.bundleSha256.toLowerCase()
+    : null;
+  const ownerSid = typeof config.ownerSid === 'string' && /^S-1-\d+(?:-\d+)+$/.test(config.ownerSid)
+    ? config.ownerSid
+    : null;
   // 提权工作进程固定操作 Windows 系统 hosts，绝不信任非提权配置文件传入的任意路径。
   const worker = createGuardWorkerServer({
     token,
     hostsPath: DEFAULT_WINDOWS_HOSTS_PATH,
     parentPid,
+    serviceMode,
+    appVersion,
+    bundleSha256,
+    ownerSid,
     onShutdown: () => process.exit(0),
   });
   const { port } = await worker.listen(0);
   if (infoFile) {
-    if (!isAllowedWorkerInfoFile(configPath, infoFile)) {
+    if (!isAllowedWorkerInfoFile(configPath, infoFile, { serviceMode })) {
       await worker.close();
       throw new Error('非法的 infoFile 路径，已拒绝写入。');
     }
-    await writeFile(infoFile, JSON.stringify({ port, pid: process.pid }), { mode: 0o600 });
+    const payload = JSON.stringify({
+      port,
+      pid: process.pid,
+      ...(serviceMode ? { token, appVersion, bundleSha256, ownerSid } : {}),
+    });
+    const temporary = `${infoFile}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      await writeFile(temporary, payload, { mode: 0o600 });
+      await rename(temporary, infoFile);
+    } finally {
+      await rm(temporary, { force: true }).catch(() => {});
+    }
   }
   const shutdownNow = () => {
     void worker.close().finally(() => process.exit(0));

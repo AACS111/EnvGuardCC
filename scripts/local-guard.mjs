@@ -5,7 +5,7 @@
 import http from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -15,6 +15,7 @@ import { windowsClaudeTargets } from './windows-claude-targets.mjs';
 import { windowsSystemExecutable } from './windows-timezone.mjs';
 import { DEFAULT_GUARD_SITES, readGuardSitesSync, resolveGuardHostsDomains } from './guard-sites.mjs';
 import { applyHostsGuardWithService } from './timezone-service.mjs';
+import { createWindowsGuardServiceClient } from './windows-guard-service.mjs';
 import { detectInstalledBrowsers, loadBrowserPreference, pickBrowser } from './browser-catalog.mjs';
 import { readWindowsFirewallDrops } from './session-monitor.mjs';
 import { PROBE_TARGETS, TUN_PATTERN } from './windows-tun.mjs';
@@ -387,17 +388,25 @@ export async function runPowerShellScriptViaStdin(
   });
 }
 
-async function isWindowsElevated(exec = execFileAsync) {
+async function checkWindowsElevationState(exec = execFileAsync) {
   try {
     const { stdout } = await exec(
       windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe'),
       ['-NoProfile', '-NonInteractive', '-Command', '([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)'],
       { windowsHide: true, timeout: 8000 }
     );
-    return stdout.trim().toLowerCase() === 'true';
+    const text = String(stdout ?? '').trim().toLowerCase();
+    if (text === 'true') return { elevated: true, verified: true };
+    if (text === 'false') return { elevated: false, verified: true };
+    return { elevated: false, verified: false };
   } catch {
-    return false;
+    return { elevated: false, verified: false };
   }
+}
+
+async function isWindowsElevated(exec = execFileAsync) {
+  const result = await checkWindowsElevationState(exec);
+  return result.elevated;
 }
 
 async function runWindowsGuardScriptDirect(scriptContent, { exec = execFileAsync } = {}) {
@@ -427,7 +436,7 @@ async function runWindowsGuardScriptDirect(scriptContent, { exec = execFileAsync
   }
 }
 
-function loopbackRequest({ port, method = 'GET', urlPath, headers = {}, body = null, timeoutMs = 15000 }) {
+export function loopbackRequest({ port, method = 'GET', urlPath, headers = {}, body = null, timeoutMs = 15000 }) {
   return new Promise((resolve, reject) => {
     const payload = body === null ? null : Buffer.from(JSON.stringify(body), 'utf8');
     const req = http.request(
@@ -517,41 +526,122 @@ export function formatPowerShellExecError(error, {
   return `${actionLabel}失败。`;
 }
 
+function hasWindowsDotNetCompiler(env = process.env) {
+  const root = env.SystemRoot || env.windir || 'C:\\Windows';
+  return existsSync(path.win32.join(root, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'))
+    || existsSync(path.win32.join(root, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'));
+}
+
+function isUacFailureMessage(message) {
+  return /已取消管理员授权|等待管理员授权.*超时|ENVGUARD_UAC_CANCELLED|1223/i.test(String(message || ''));
+}
+
 export function createWindowsGuardWorkerClient({
   stateDir,
   hostsPath,
   nodePath = process.execPath,
   workerScript = WORKER_SCRIPT,
   exec = execFileAsync,
-  checkElevated = () => isWindowsElevated(exec),
+  checkElevated = null,
   requestImpl = loopbackRequest,
   parentPid = process.pid,
+  serviceClient = undefined,
 } = {}) {
   let session = null;
-  let starting = null;
+  let sessionQueue = Promise.resolve();
   let elevatedCached = null;
+  let authBlockedError = null;
+  let authBlockedAt = 0;
+  let serviceFallbackToSession = false;
+  const AUTH_COOLDOWN_MS = 120_000;
+  const runSerializedSession = (task) => {
+    const next = sessionQueue.then(task, task);
+    sessionQueue = next.catch(() => {});
+    return next;
+  };
+  const resolvedServiceClient = serviceClient !== undefined
+    ? serviceClient
+    : (process.platform === 'win32' && exec === execFileAsync && requestImpl === loopbackRequest && checkElevated === null
+      ? createWindowsGuardServiceClient({ nodePath })
+      : null);
 
-  async function isElevated() {
-    if (elevatedCached === null) {
-      elevatedCached = await checkElevated();
-    }
-    return elevatedCached;
+  function resetAuthorization() {
+    authBlockedError = null;
+    authBlockedAt = 0;
   }
 
-  async function ping(current) {
-    if (!current) return false;
-    try {
-      const response = await requestImpl({
-        port: current.port,
-        method: 'GET',
-        urlPath: '/health',
-        headers: { 'X-EnvGuard-Worker-Token': current.token },
-        timeoutMs: 1500,
-      });
-      return response.ok;
-    } catch {
+  function isAuthCooldownActive() {
+    if (!authBlockedError) return false;
+    if (Date.now() - authBlockedAt >= AUTH_COOLDOWN_MS) {
+      authBlockedError = null;
+      authBlockedAt = 0;
       return false;
     }
+    return true;
+  }
+
+  function recordAuthFailure(error) {
+    const message = error?.message || String(error || '');
+    if (isUacFailureMessage(message)) {
+      authBlockedError = message;
+      authBlockedAt = Date.now();
+    }
+  }
+
+  async function isElevated() {
+    if (elevatedCached !== null) return elevatedCached;
+    if (typeof checkElevated === 'function') {
+      const result = await checkElevated();
+      if (typeof result === 'boolean') {
+        if (result) elevatedCached = true;
+        return result;
+      }
+      if (result?.verified) elevatedCached = Boolean(result.elevated);
+      return Boolean(result?.elevated);
+    }
+    const result = await checkWindowsElevationState(exec);
+    if (result.verified) {
+      elevatedCached = result.elevated;
+    }
+    return result.elevated;
+  }
+
+  async function ping(current, { retries = 3, timeoutMs = 3000 } = {}) {
+    if (!current) return false;
+    for (let attempt = 0; attempt < retries; attempt += 1) {
+      try {
+        const response = await requestImpl({
+          port: current.port,
+          method: 'GET',
+          urlPath: '/health',
+          headers: { 'X-EnvGuard-Worker-Token': current.token },
+          timeoutMs,
+        });
+        if (response.ok) {
+          if (current.service) {
+            const h = response.json;
+            const runtimeMatches = h?.service === true
+              && h?.appVersion === current.appVersion
+              && h?.bundleSha256 === current.bundleSha256
+              && h?.ownerSid === current.ownerSid;
+            if (!runtimeMatches) {
+              console.error(`[local-guard] cached service runtime mismatch (${h?.appVersion ?? 'unknown'} vs ${current.appVersion ?? 'unknown'})`);
+              return false;
+            }
+          }
+          if (attempt > 0) {
+            console.error(`[local-guard] worker health check recovered on retry ${attempt + 1}/${retries}`);
+          }
+          return true;
+        }
+      } catch {
+        // 瞬时超时/忙碌时重试，避免休眠唤醒或短时负载触发重弹 UAC
+      }
+      if (attempt + 1 < retries) {
+        await new Promise((resolve) => setTimeout(resolve, requestImpl === loopbackRequest ? 150 : 25));
+      }
+    }
+    return false;
   }
 
   async function spawnWorker() {
@@ -600,13 +690,15 @@ export function createWindowsGuardWorkerClient({
     } catch (error) {
       await rm(configPath, { force: true }).catch(() => {});
       await rm(infoFile, { force: true }).catch(() => {});
-      throw new Error(formatPowerShellExecError(error, {
+      const err = new Error(formatPowerShellExecError(error, {
         actionLabel: '启动本地防误连提权服务',
         timeoutMessage: '等待管理员授权超时，本地防误连规则暂未生效；确认授权或开启保护后将自动重试。',
       }));
+      recordAuthFailure(err);
+      throw err;
     }
 
-    const deadline = Date.now() + 15000;
+    const deadline = Date.now() + 30000;
     try {
       while (Date.now() < deadline) {
         try {
@@ -614,7 +706,8 @@ export function createWindowsGuardWorkerClient({
           const info = JSON.parse(raw);
           if (Number.isInteger(info?.port) && info.port > 0) {
             const candidate = { port: info.port, pid: info.pid, token };
-            if (await ping(candidate)) {
+            if (await ping(candidate, { retries: 1, timeoutMs: 1500 })) {
+              resetAuthorization();
               session = candidate;
               return candidate;
             }
@@ -631,24 +724,108 @@ export function createWindowsGuardWorkerClient({
     }
   }
 
-  async function ensureSession() {
-    if (session && await ping(session)) return session;
-    session = null;
-    if (!starting) {
-      starting = spawnWorker().finally(() => {
-        starting = null;
-      });
+  async function attachPersistentSession(candidate, lockOnExitValue) {
+    const res = await requestImpl({
+      port: candidate.port,
+      method: 'POST',
+      urlPath: '/client-attach',
+      headers: { 'X-EnvGuard-Worker-Token': candidate.token },
+      body: {
+        parentPid,
+        ...(typeof lockOnExitValue === 'boolean' ? { lockOnExit: lockOnExitValue } : {}),
+      },
+      timeoutMs: 4000,
+    });
+    if (!res?.ok) {
+      throw new Error(res?.json?.error || `绑定持久化防误连服务失败（HTTP ${res?.status ?? 0}）`);
     }
-    return starting;
+    resetAuthorization();
+    session = { ...candidate, service: true };
+    return session;
   }
 
-  async function apply({ action, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true, hostsContent, lockOnExit }) {
+  async function ensureSession({ interactive = true, lockOnExit } = {}) {
+    return runSerializedSession(async () => {
+      if (interactive) resetAuthorization();
+      if (session) {
+        let valid = await ping(session);
+        if (valid && session.service && resolvedServiceClient) {
+          // 即使磁盘被原地更新，也必须复核应用版本/文件摘要与当前清单一致，绝不静默复用旧会话。
+          const probe = await resolvedServiceClient.connectIfReady().catch(() => null);
+          if (!probe?.session || probe.session.token !== session.token) {
+            valid = false;
+          }
+        }
+        if (valid) return session;
+      }
+      const stale = session;
+      session = null;
+      if (stale && !stale.service) {
+        void requestImpl({
+          port: stale.port,
+          method: 'POST',
+          urlPath: '/shutdown',
+          headers: { 'X-EnvGuard-Worker-Token': stale.token },
+          body: { release: false },
+          timeoutMs: 3000,
+        }).catch(() => {});
+      }
+      let installPromptAttempted = false;
+      if (resolvedServiceClient) {
+        const probe = await resolvedServiceClient.connectIfReady().catch(() => null);
+        if (probe?.session) {
+          try {
+            return await attachPersistentSession(probe.session, lockOnExit);
+          } catch {
+            // 若通道瞬时断开则进入下方安装/降级分支
+          }
+        }
+        const svcState = probe?.status?.state;
+        if (svcState === 'updateRequired') {
+          console.error(`[local-guard] persistent service requires re-authorization (${probe.status.installedVersion ?? 'unknown'} -> ${probe.status.currentVersion ?? 'unknown'})`);
+        }
+        if (svcState === 'updateRequired' || (svcState === 'notInstalled' && !serviceFallbackToSession && hasWindowsDotNetCompiler())) {
+          if (!interactive && isAuthCooldownActive()) {
+            console.error('[local-guard] skipping background UAC service authorization during cooldown');
+            throw new Error(authBlockedError);
+          }
+          installPromptAttempted = true;
+          try {
+            await resolvedServiceClient.install();
+            const refreshed = await resolvedServiceClient.connectIfReady().catch(() => null);
+            if (refreshed?.session) {
+              return await attachPersistentSession(refreshed.session, lockOnExit);
+            }
+          } catch (error) {
+            recordAuthFailure(error);
+            if (isUacFailureMessage(error?.message) || !interactive) {
+              throw error;
+            }
+            console.error(`[local-guard] persistent service setup unavailable (${error?.message || error}), falling back to session worker`);
+            if (svcState === 'notInstalled') {
+              serviceFallbackToSession = true;
+            }
+          }
+        }
+      }
+      if (installPromptAttempted && !interactive) {
+        throw new Error('持久化防误连服务安装未就绪，后台操作已跳过重复授权提示。');
+      }
+      if (!interactive && isAuthCooldownActive()) {
+        console.error('[local-guard] skipping background session UAC prompt during cooldown');
+        throw new Error(authBlockedError);
+      }
+      return spawnWorker();
+    });
+  }
+
+  async function apply({ action, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true, hostsContent, lockOnExit, interactive = true }) {
     if (await isElevated()) {
       const script = buildWindowsFirewallScript({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsPath, hostsContent });
       await runWindowsGuardScriptDirect(script, { exec });
       return;
     }
-    const current = await ensureSession();
+    const current = await ensureSession({ interactive, lockOnExit });
     const response = await requestImpl({
       port: current.port,
       method: 'POST',
@@ -688,21 +865,23 @@ export function createWindowsGuardWorkerClient({
   }
 
   async function shutdown({ release = false } = {}) {
-    const current = session;
-    session = null;
-    if (!current) return;
-    try {
-      await requestImpl({
-        port: current.port,
-        method: 'POST',
-        urlPath: '/shutdown',
-        headers: { 'X-EnvGuard-Worker-Token': current.token },
-        body: { release },
-        timeoutMs: 10000,
-      });
-    } catch {
-      // 工作进程已退出或不可达
-    }
+    return runSerializedSession(async () => {
+      const current = session;
+      session = null;
+      if (!current) return;
+      try {
+        await requestImpl({
+          port: current.port,
+          method: 'POST',
+          urlPath: current.service ? '/client-detach' : '/shutdown',
+          headers: { 'X-EnvGuard-Worker-Token': current.token },
+          body: current.service ? { parentPid, release } : { release },
+          timeoutMs: 10000,
+        });
+      } catch {
+        // 工作进程或系统服务已退出/不可达
+      }
+    });
   }
 
   async function readFirewallDrops(sinceMs = 0) {
@@ -726,19 +905,96 @@ export function createWindowsGuardWorkerClient({
     return readWindowsFirewallDrops({ platform: 'win32', sinceMs: safeSince }).catch(() => []);
   }
 
+  async function getServiceStatus() {
+    if (!resolvedServiceClient) {
+      return {
+        supported: false,
+        state: 'unsupported',
+        installedVersion: null,
+        currentVersion: null,
+        bundleMatches: false,
+        serviceRunning: false,
+        detail: '当前环境未启用持久化服务客户端。',
+      };
+    }
+    return resolvedServiceClient.status();
+  }
+
+  async function installService({ lockOnExit } = {}) {
+    if (!resolvedServiceClient) {
+      throw new Error('当前平台不支持持久化防误连系统服务。');
+    }
+    return runSerializedSession(async () => {
+      resetAuthorization();
+      const previous = session;
+      try {
+        const report = await resolvedServiceClient.install();
+        const probe = await resolvedServiceClient.connectIfReady().catch(() => null);
+        if (probe?.session) {
+          await attachPersistentSession(probe.session, lockOnExit).catch(() => {});
+          if (previous && !previous.service) {
+            await requestImpl({
+              port: previous.port,
+              method: 'POST',
+              urlPath: '/shutdown',
+              headers: { 'X-EnvGuard-Worker-Token': previous.token },
+              body: { release: false },
+              timeoutMs: 3000,
+            }).catch(() => {});
+          }
+        }
+        return report;
+      } catch (error) {
+        recordAuthFailure(error);
+        throw error;
+      }
+    });
+  }
+
+  async function uninstallService() {
+    if (!resolvedServiceClient) return getServiceStatus();
+    return runSerializedSession(async () => {
+      const current = session;
+      session = null;
+      if (current?.service) {
+        await requestImpl({
+          port: current.port,
+          method: 'POST',
+          urlPath: '/client-detach',
+          headers: { 'X-EnvGuard-Worker-Token': current.token },
+          body: { parentPid, release: false },
+          timeoutMs: 5000,
+        }).catch(() => {});
+      }
+      try {
+        return await resolvedServiceClient.uninstall();
+      } catch (error) {
+        recordAuthFailure(error);
+        throw error;
+      }
+    });
+  }
+
   return {
     apply,
     syncExitLock,
     shutdown,
     readFirewallDrops,
+    resetAuthorization,
+    getServiceStatus,
+    installService,
+    uninstallService,
     hasSession: () => Boolean(session),
   };
 }
 
 export function buildVerifiedElevatedLauncher(scriptPath, expectedHash) {
+  const pathB64 = Buffer.from(String(scriptPath ?? ''), 'utf8').toString('base64');
   const inner = [
     '$ErrorActionPreference = "Stop"',
-    `$p = ${psSingleQuote(scriptPath)}`,
+    '[Console]::InputEncoding = [System.Text.Encoding]::UTF8',
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    `$p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${pathB64}'))`,
     '$b = [System.IO.File]::ReadAllBytes($p)',
     '$sha = [System.Security.Cryptography.SHA256]::Create()',
     'try { $h = ([System.BitConverter]::ToString($sha.ComputeHash($b)) -replace "-", "").ToUpperInvariant() } finally { $sha.Dispose() }',
@@ -764,16 +1020,26 @@ export function buildVerifiedElevatedLauncher(scriptPath, expectedHash) {
   ].join('\n');
 }
 
-async function runWindowsGuardScript(scriptContent, { exec = execFileAsync } = {}) {
+export async function runWindowsElevatedScript(
+  scriptContent,
+  {
+    exec = execFileAsync,
+    actionLabel = '执行本地防误连系统操作',
+    timeoutMessage = '等待管理员授权或执行防误连脚本超时，本地防误连规则暂未生效。',
+  } = {},
+) {
   if (exec === execFileAsync && await isWindowsElevated(exec)) {
     await runPowerShellScriptViaStdin(scriptContent, {
-      timeout: 30000,
-      actionLabel: '执行本地防误连系统操作',
-      timeoutMessage: '执行本地防误连系统操作超时，请重试。',
+      timeout: 45000,
+      actionLabel,
+      timeoutMessage,
     });
     return;
   }
-  const scriptBytes = Buffer.from('\ufeff' + scriptContent, 'utf8');
+  const utf8Payload = /^\[Console\]::OutputEncoding/m.test(String(scriptContent ?? ''))
+    ? String(scriptContent ?? '')
+    : `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n${String(scriptContent ?? '')}`;
+  const scriptBytes = Buffer.from('\ufeff' + utf8Payload, 'utf8');
   const expectedHash = createHash('sha256').update(scriptBytes).digest('hex').toUpperCase();
   const scriptPath = path.join(tmpdir(), `envguard-local-guard-${randomUUID()}.ps1`);
   await writeFile(scriptPath, scriptBytes);
@@ -782,7 +1048,7 @@ async function runWindowsGuardScript(scriptContent, { exec = execFileAsync } = {
     if (await isWindowsElevated(exec)) {
       await exec(psExe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
         windowsHide: true,
-        timeout: 30000,
+        timeout: 45000,
       });
       return;
     }
@@ -793,12 +1059,16 @@ async function runWindowsGuardScript(scriptContent, { exec = execFileAsync } = {
     });
   } catch (error) {
     throw new Error(formatPowerShellExecError(error, {
-      actionLabel: '执行本地防误连系统操作',
-      timeoutMessage: '等待管理员授权或执行防误连脚本超时，本地防误连规则暂未生效。',
+      actionLabel,
+      timeoutMessage,
     }));
   } finally {
     await rm(scriptPath, { force: true }).catch(() => {});
   }
+}
+
+async function runWindowsGuardScript(scriptContent, { exec = execFileAsync } = {}) {
+  return runWindowsElevatedScript(scriptContent, { exec });
 }
 
 async function writeHostsPosix(hostsPath, content) {
@@ -890,7 +1160,7 @@ export function createLocalGuard({
     return normalizeProgramList(candidates, platform);
   }
 
-  async function applyWindowsGuard({ action, programs = [], quicPrograms = [], tunPrograms = null, hostsContent }) {
+  async function applyWindowsGuard({ action, programs = [], quicPrograms = [], tunPrograms = null, hostsContent, interactive = true }) {
     if (runWindowsScript) {
       const script = buildWindowsFirewallScript({
         action,
@@ -907,7 +1177,7 @@ export function createLocalGuard({
       return;
     }
     if (workerClient) {
-      await workerClient.apply({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsContent, lockOnExit });
+      await workerClient.apply({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsContent, lockOnExit, interactive });
       windowsEverApplied = true;
       return;
     }
@@ -962,7 +1232,7 @@ export function createLocalGuard({
 
   function engage(options) { return serializeGuard(() => engageGuard(options)); }
 
-  async function engageGuard({ preferCachedTargets = true, canEngage = () => true } = {}) {
+  async function engageGuard({ preferCachedTargets = true, canEngage = () => true, interactive = true } = {}) {
     if (!canEngage()) return await inspect();
     if (gatekeeper) {
       await gatekeeper.setBlocked(true);
@@ -979,6 +1249,7 @@ export function createLocalGuard({
             programs,
             quicPrograms: [],
             hostsContent: nextHosts,
+            interactive,
           });
         } catch (error) {
           if (/防火墙规则已生效/.test(String(error?.message || ''))) {
@@ -1010,7 +1281,7 @@ export function createLocalGuard({
 
   function release(options) { return serializeGuard(() => releaseGuard(options)); }
 
-  async function releaseGuard({ quiet = false, force = false, canUnblock = () => true, blockQuic = false, tunOnly = false } = {}) {
+  async function releaseGuard({ quiet = false, force = false, canUnblock = () => true, blockQuic = false, tunOnly = false, interactive = true } = {}) {
     const assertCanUnblock = () => {
       if (!canUnblock()) throw new Error('虚拟网卡状态已变化，请重新检测后再启动保护。');
     };
@@ -1044,6 +1315,7 @@ export function createLocalGuard({
             quicPrograms,
             tunPrograms: tunOnly ? claudePrograms : null,
             hostsContent: nextHosts,
+            interactive,
           });
         } catch (error) {
           if (/防火墙规则已生效/.test(String(error?.message || ''))) {
@@ -1155,10 +1427,37 @@ export function createLocalGuard({
     inspect,
     engage,
     release,
-    syncQuicGuard: ({ canUnblock = () => true, tunOnly = false } = {}) => release({ force: true, canUnblock, blockQuic: true, tunOnly }),
+    syncQuicGuard: ({ canUnblock = () => true, tunOnly = false, interactive = true } = {}) => release({ force: true, canUnblock, blockQuic: true, tunOnly, interactive }),
     blockProxy: () => gatekeeper?.setBlocked(true),
     readFirewallDrops,
     shutdown,
+    resetAuthorization: () => workerClient?.resetAuthorization?.(),
+    getServiceStatus: async () => (workerClient?.getServiceStatus
+      ? workerClient.getServiceStatus()
+      : {
+          supported: false,
+          state: 'unsupported',
+          installedVersion: null,
+          currentVersion: null,
+          bundleMatches: false,
+          serviceRunning: false,
+          detail: '当前平台或测试模式未使用 Windows 持久化防误连服务。',
+        }),
+    installService: () => serializeGuard(() => {
+      if (!workerClient?.installService) throw new Error('当前环境不支持安装 Windows 持久化防误连服务。');
+      return workerClient.installService({ lockOnExit });
+    }),
+    uninstallService: () => serializeGuard(async () => (workerClient?.uninstallService
+      ? workerClient.uninstallService()
+      : {
+          supported: false,
+          state: 'unsupported',
+          installedVersion: null,
+          currentVersion: null,
+          bundleMatches: false,
+          serviceRunning: false,
+          detail: '当前环境不支持卸载 Windows 持久化防误连服务。',
+        })),
     getLockOnExit: () => lockOnExit,
     setLockOnExit,
     getBlockIpv6: () => blockIpv6,

@@ -8,6 +8,7 @@ import { ClashOverrideSettings } from './ClashOverrideSettings';
 import { DesktopSettingsFields } from './DesktopSettingsFields';
 import { ExitPolicySettings } from './ExitPolicySettings';
 import { ExternalProxyPanel } from './ExternalProxyPanel';
+import { GuardServiceSettings } from './GuardServiceSettings';
 import { GuardSitesSettings } from './GuardSitesSettings';
 import { WorkspaceIcon, type WorkspaceIconName } from './WorkspaceIcon';
 import { isDialogBackdropEvent } from './RepairDialog';
@@ -100,6 +101,7 @@ export function WorkspaceSettingsDialog({ locale, onClose, report, connected, bu
       <div ref={bodyRef} className="repair-dialog__body workspace-settings__body">
         <div id="settings-panel-guard" role="tabpanel" aria-labelledby="settings-tab-guard" className="workspace-settings__panel" hidden={settingsTab !== 'guard'}>
           <GuardSitesSettings locale={locale} connected={connected} busy={busy} />
+          <GuardServiceSettings locale={locale} connected={connected} busy={busy} />
           <AutoMetadataScrubSettings locale={locale} connected={connected} />
           <section className="workspace-settings-group"><h3>{text('自动检测', 'Automatic checks')}</h3><p>{text('定期检查当前环境，保留最新检测结果。', 'Check the current environment periodically and keep the latest results.')}</p>
             <dl className="workspace-fields">

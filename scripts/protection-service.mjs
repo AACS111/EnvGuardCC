@@ -335,8 +335,8 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     if (now - lastBypassRemediationAt < 15_000) return { ok: false, skipped: true };
     lastBypassRemediationAt = now;
     const canStillRemediate = () => !stopped && !(tun && tunReady()) && !session.state.enabled;
-    const [engaged] = await Promise.all([
-      engageGuardSafely('检测到绕过直连', { preferCachedTargets: false, canEngage: canStillRemediate }),
+      const [engaged] = await Promise.all([
+      engageGuardSafely('检测到绕过直连', { preferCachedTargets: false, canEngage: canStillRemediate, interactive: false }),
       canStillRemediate() ? localGuard?.blockProxy?.() : Promise.resolve(),
     ]);
     if (engaged.ok && !engaged.skipped && canStillRemediate()) {
@@ -355,7 +355,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     const version = session.intentVersion;
     const sameIntent = () => !stopped && session.intentVersion === version;
     tunLoss = (async () => {
-      const engagedPromise = engageGuardSafely('虚拟网卡掉线', { canEngage: () => sameIntent() && !tunReady() });
+      const engagedPromise = engageGuardSafely('虚拟网卡掉线', { canEngage: () => sameIntent() && !tunReady(), interactive: false });
       const blocked = localGuard?.blockProxy?.();
       const browserCut = session.state.enabled
         ? Promise.resolve(browserCloak?.close?.()).catch(() => {}).then(() => runtime?.close?.()).catch(() => {})
@@ -451,7 +451,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       tunnelRecoveryVersion = session.intentVersion;
     }
     const [engaged] = await Promise.all([
-      engageGuardSafely('系统休眠'),
+      engageGuardSafely('系统休眠', { interactive: false }),
       localGuard?.blockProxy?.(),
     ]);
     if (engaged.ok) {
@@ -467,7 +467,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     // 唤醒先锁门禁：无论休眠前是否成功合闸，唤醒瞬间先强制锁定本地防误连与代理阻断，
     // 待 TUN 路由与出口锚定复检通过后再放行，避免唤醒瞬间长连接直连漏流。
     const [engaged] = await Promise.all([
-      engageGuardSafely('系统唤醒'),
+      engageGuardSafely('系统唤醒', { interactive: false }),
       localGuard?.blockProxy?.(),
     ]);
     if (engaged.ok) {
@@ -497,7 +497,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     session.event(`出口硬熔断：${reason}`);
     await recordExitCircuitBreak(stateDir, evaluation || { violation: 'drift', reason }).catch(() => {});
     const tasks = [
-      engageGuardSafely('出口硬熔断'),
+      engageGuardSafely('出口硬熔断', { interactive: false }),
       localGuard?.blockProxy?.(),
       sessionMonitor?.recordCircuitBreak?.(evaluation || { violation: 'drift', reason })?.catch?.(() => {}),
     ];
