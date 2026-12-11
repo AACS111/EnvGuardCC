@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile, chmod } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { createGateway, setCloak } from './claude-gateway.mjs';
 import { createDesktopGateway } from './desktop-gateway.mjs';
 import { DesktopLocale } from './desktop-locale.mjs';
+import { createClaudeLocaleSettings } from './claude-locale-settings.mjs';
 import { loadAccountProfiles, resolveProfileProxy } from './account-profiles.mjs';
 import { createLocalGatekeeper } from './local-gatekeeper.mjs';
 import {
@@ -16,9 +17,11 @@ import {
   buildWindowsFirewallRules,
   buildWindowsFirewallScript,
   createLocalGuard,
+  createWindowsGuardWorkerClient,
   hasHostsBlock,
+  runPowerShellScriptViaStdin,
 } from './local-guard.mjs';
-import { createGuardWorkerServer, isAllowedWorkerInfoFile } from './local-guard-worker.mjs';
+import { createGuardWorkerServer, isAllowedWorkerInfoFile, writeHostsFile } from './local-guard-worker.mjs';
 import { proxyInfo } from './gateway-proxy.mjs';
 import { readMacTunRoutes } from './macos-tun.mjs';
 import { validateClashTargetGroup } from '../src/detection/clash-override.mjs';
@@ -266,7 +269,8 @@ test('Round-2 回归: buildWindowsFirewallScript 在 engage 清理 WFP 且相同
   assert.ok(script.includes('$egccSame'));
   assert.ok(script.includes('[System.Security.Cryptography.SHA256]::Create()'));
   assert.ok(script.includes('$egccSha.ComputeHash([System.IO.File]::ReadAllBytes($hostsPath))'));
-  assert.ok(script.includes('if (-not $egccSame) { [System.IO.File]::WriteAllBytes'));
+  assert.ok(script.includes('[System.IO.File]::SetAttributes($hostsPath'));
+  assert.ok(script.includes('[System.IO.File]::WriteAllBytes($hostsPath, $bytes)'));
 
   const launcher = buildVerifiedElevatedLauncher('C:\\temp\\test.ps1', 'A'.repeat(64));
   const m = /-EncodedCommand','([A-Za-z0-9+/=]+)'/.exec(launcher);
@@ -1099,4 +1103,90 @@ test('Round-4 回归: 直连中继/网关在 TUN 非就绪时 fail-closed、Work
   assert.equal(validateClashTargetGroup('DIRECT').valid, false);
   assert.equal(validateClashTargetGroup('reject').valid, false);
   assert.equal(validateClashTargetGroup('DIRECT', { locale: 'en' }).valid, false);
+});
+
+test('Round-5 回归: Windows ReadOnly/Hidden hosts 与只读语言配置可正常覆写，worker 继承 lockOnExit 且 syncExitLock 清理失效会话', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'egcc-ro-hosts-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  if (process.platform === 'win32') {
+    const { execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    const execAsync = promisify(execFile);
+    const { windowsSystemExecutable } = await import('./windows-timezone.mjs');
+    const attribExe = windowsSystemExecutable('attrib.exe');
+
+    // 1a. writeHostsFile clears +r +h on Windows
+    const wkHosts = path.join(dir, 'hosts-worker');
+    await writeFile(wkHosts, '127.0.0.1 localhost\n', 'utf8');
+    await execAsync(attribExe, ['+r', '+h', wkHosts], { windowsHide: true });
+    await writeHostsFile(wkHosts, '127.0.0.1 localhost\n# updated\n');
+    assert.match(await readFile(wkHosts, 'utf8'), /# updated/);
+
+    // 1b. Generated PowerShell script clears ReadOnly/Hidden before WriteAllBytes (tested via real PS 5.1)
+    const psHosts = path.join(dir, 'hosts-ps');
+    await writeFile(psHosts, '127.0.0.1 localhost\n', 'utf8');
+    await execAsync(attribExe, ['+r', '+h', psHosts], { windowsHide: true });
+    const fullScript = buildWindowsFirewallScript({
+      action: 'release',
+      programs: [],
+      hostsPath: psHosts,
+      hostsContent: '127.0.0.1 localhost\n# ps-cleared\n',
+    });
+    const hostsBlockMatch = /(\$hostsPath =[\s\S]*?if \(\$egccHostsErr\) \{[^\r\n]*)/.exec(fullScript);
+    assert.ok(hostsBlockMatch);
+    const hostsOnlyScript = ['$ErrorActionPreference = "Stop"', hostsBlockMatch[1]].join('\r\n');
+    await runPowerShellScriptViaStdin(hostsOnlyScript);
+    assert.match(await readFile(psHosts, 'utf8'), /# ps-cleared/);
+  }
+
+  // 2. DesktopLocale & ClaudeLocaleSettings handle ReadOnly existing files on Windows (atomic rename after chmod)
+  const profDir = path.join(dir, 'desktop-prof');
+  const dl = new DesktopLocale(dir, { profileDir: profDir });
+  await dl.apply('en-US');
+  await chmod(path.join(profDir, 'config.json'), 0o444);
+  await chmod(path.join(profDir, 'Preferences'), 0o444);
+  await dl.apply('ja-JP');
+  assert.equal(JSON.parse(await readFile(path.join(profDir, 'config.json'), 'utf8')).locale, 'ja-JP');
+
+  const claudeCfg = path.join(dir, 'claude-cfg');
+  const cl = createClaudeLocaleSettings({ stateDir: dir, configDir: claudeCfg });
+  await cl.apply('en-US');
+  await chmod(path.join(claudeCfg, 'settings.json'), 0o444);
+  await cl.apply('ja-JP');
+  assert.equal(JSON.parse(await readFile(path.join(claudeCfg, 'settings.json'), 'utf8')).env.LANG, 'ja_JP.UTF-8');
+
+  // 3. createWindowsGuardWorkerClient syncs lockOnExit on spawn and clears dead sessions in syncExitLock
+  const workerDir = path.join(dir, 'worker-cli');
+  const workerHosts = path.join(dir, 'hosts-sync');
+  await writeFile(workerHosts, '127.0.0.1 localhost\n', 'utf8');
+  let alive = true;
+  let capturedConfig = null;
+  let exitLockCalls = 0;
+  const fakePort = 45678;
+  const client = createWindowsGuardWorkerClient({
+    stateDir: workerDir,
+    hostsPath: workerHosts,
+    getLockOnExit: () => true,
+    checkElevated: async () => false,
+    exec: async () => {
+      const cfgName = (await readdir(workerDir)).find((f) => f.endsWith('.config.json'));
+      const cfg = JSON.parse(await readFile(path.join(workerDir, cfgName), 'utf8'));
+      capturedConfig = cfg;
+      await writeFile(cfg.infoFile, JSON.stringify({ port: fakePort, pid: process.pid }), 'utf8');
+    },
+    requestImpl: async ({ urlPath }) => {
+      if (urlPath === '/health') return alive ? { ok: true } : { ok: false, status: 500 };
+      if (urlPath === '/exit-lock') { exitLockCalls++; return { ok: true }; }
+      if (urlPath === '/apply') return { ok: true };
+      return { ok: true };
+    },
+  });
+  await client.apply({ action: 'engage', programs: [], hostsContent: applyHostsBlock('') });
+  assert.equal(capturedConfig?.lockOnExit, true);
+  assert.equal(client.hasSession(), true);
+  alive = false;
+  await client.syncExitLock(false);
+  assert.equal(exitLockCalls, 0);
+  assert.equal(client.hasSession(), false);
 });

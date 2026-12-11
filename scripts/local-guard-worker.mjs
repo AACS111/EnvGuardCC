@@ -4,12 +4,36 @@
 // 同时监听父进程存活，父进程异常退出时自动清理 hosts 区块与防火墙规则并退出。
 
 import http from 'node:http';
+import { execFile } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { applyHostsBlock, buildWindowsFirewallRules, GUARD_END_MARKER, GUARD_START_MARKER, stripHostsBlock, hasHostsBlock, runPowerShellScriptViaStdin } from './local-guard.mjs';
 import { readWindowsFirewallDrops } from './session-monitor.mjs';
+import { windowsSystemExecutable } from './windows-timezone.mjs';
+
+const execFileAsync = promisify(execFile);
+
+export async function writeHostsFile(file, content, { platform = process.platform, exec = execFileAsync } = {}) {
+  if (platform === 'win32') {
+    await chmod(file, 0o666).catch(() => {});
+  }
+  try {
+    await writeFile(file, content, 'utf8');
+  } catch (error) {
+    if (platform === 'win32' && (error?.code === 'EPERM' || error?.code === 'EACCES')) {
+      await exec(windowsSystemExecutable('attrib.exe'), ['-r', '-h', '-s', file], {
+        windowsHide: true,
+        timeout: 5000,
+      }).catch(() => {});
+      await writeFile(file, content, 'utf8');
+      return;
+    }
+    throw error;
+  }
+}
 
 const MAX_BODY_BYTES = 512 * 1024;
 const PARENT_POLL_MS = 2000;
@@ -88,7 +112,7 @@ export function createGuardWorkerServer({
   parentPid = null,
   lockOnExit = false,
   readText = (file) => readFile(file, 'utf8'),
-  writeText = (file, content) => writeFile(file, content, 'utf8'),
+  writeText = (file, content) => writeHostsFile(file, content),
   runFirewall = async ({ action, programs, quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true }) => {
     const script = buildFirewallOnlyScript({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6 });
     await runPowerShellScriptViaStdin(script, {
@@ -383,6 +407,7 @@ async function runCli() {
     token,
     hostsPath: DEFAULT_WINDOWS_HOSTS_PATH,
     parentPid,
+    lockOnExit: config.lockOnExit === true,
     onShutdown: () => process.exit(0),
   });
   const { port } = await worker.listen(0);

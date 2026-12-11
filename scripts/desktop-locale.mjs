@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile, rename, rm, access } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, rename, rm, access, chmod } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { ClassicLevel } from 'classic-level';
@@ -32,8 +32,21 @@ async function readOptional(file) {
 async function save(file, value) {
   await mkdir(path.dirname(file), { recursive: true });
   const pending = `${file}.${randomUUID()}.tmp`;
-  try { await writeFile(pending, JSON.stringify(value, null, 2), { mode: 0o600 }); await rename(pending, file); }
-  finally { await rm(pending, { force: true }); }
+  try {
+    await writeFile(pending, JSON.stringify(value, null, 2), { mode: 0o600 });
+    try {
+      await rename(pending, file);
+    } catch (error) {
+      if (process.platform === 'win32' && (error?.code === 'EPERM' || error?.code === 'EACCES')) {
+        await chmod(file, 0o666).catch(() => {});
+        await rename(pending, file);
+      } else {
+        throw error;
+      }
+    }
+  } finally {
+    await rm(pending, { force: true });
+  }
 }
 export function desktopLocale(value) {
   const locale = Intl.getCanonicalLocales(value)[0];

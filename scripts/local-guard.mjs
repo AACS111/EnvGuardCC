@@ -309,7 +309,16 @@ export function buildWindowsFirewallScript({
     `      $egccSame = ($egccHash -eq '${expectedHostsHash}')`,
     '    } finally { $egccSha.Dispose() }',
     '  }',
-    '  if (-not $egccSame) { [System.IO.File]::WriteAllBytes($hostsPath, $bytes) }',
+    '  if (-not $egccSame) {',
+    '    if ([System.IO.File]::Exists($hostsPath)) {',
+    '      $egccAttr = [System.IO.File]::GetAttributes($hostsPath)',
+    '      $egccClear = [System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System',
+    '      if (($egccAttr -band $egccClear) -ne 0) {',
+    '        [System.IO.File]::SetAttributes($hostsPath, ($egccAttr -band (-bnot $egccClear)))',
+    '      }',
+    '    }',
+    '    [System.IO.File]::WriteAllBytes($hostsPath, $bytes)',
+    '  }',
     '} catch { $egccHostsErr = $_.Exception.Message }',
     ...(tunPrograms === null ? firewall : []),
     'if ($egccHostsErr) { throw "Windows 防火墙规则已生效，但写入 hosts 失败（可能被安全软件锁定）：$egccHostsErr" }',
@@ -526,6 +535,7 @@ export function createWindowsGuardWorkerClient({
   checkElevated = () => isWindowsElevated(exec),
   requestImpl = loopbackRequest,
   parentPid = process.pid,
+  getLockOnExit = () => false,
 } = {}) {
   let session = null;
   let starting = null;
@@ -561,7 +571,7 @@ export function createWindowsGuardWorkerClient({
     const token = randomBytes(32).toString('hex');
     const configPath = path.join(workDir, `guard-worker-${id}.config.json`);
     const infoFile = path.join(workDir, `guard-worker-${id}.info.json`);
-    await writeFile(configPath, JSON.stringify({ token, hostsPath, parentPid, infoFile }), { mode: 0o600 });
+    await writeFile(configPath, JSON.stringify({ token, hostsPath, parentPid, infoFile, lockOnExit: Boolean(getLockOnExit?.()) }), { mode: 0o600 });
 
     const psExe = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
     const resolvedNodePath = await realpath(nodePath).catch(() => nodePath);
@@ -673,7 +683,10 @@ export function createWindowsGuardWorkerClient({
 
   async function syncExitLock(lockOnExit) {
     const current = session;
-    if (!current) return;
+    if (!current || !(await ping(current))) {
+      if (session === current) session = null;
+      return;
+    }
     const response = await requestImpl({
       port: current.port,
       method: 'POST',
@@ -859,7 +872,7 @@ export function createLocalGuard({
     return next;
   };
   const workerClient = platform === 'win32' && !runWindowsScript
-    ? (windowsWorker ?? createWindowsGuardWorkerClient({ stateDir, hostsPath }))
+    ? (windowsWorker ?? createWindowsGuardWorkerClient({ stateDir, hostsPath, getLockOnExit: () => lockOnExit }))
     : null;
 
   async function resolveClaudePrograms({ preferCache = false, requireCurrent = false } = {}) {
