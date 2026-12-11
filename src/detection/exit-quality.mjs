@@ -28,10 +28,23 @@ const HOSTING_PATTERNS = [
   /bandwagon|bwh/i, /colocation|data ?cent(?:er|re)|hosting|vps/i,
 ];
 
+export function parseAsnNumber(raw) {
+  if (typeof raw === "number") {
+    return Number.isInteger(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const match = raw.trim().match(/^(?:AS)?(\d+)$/i);
+    if (!match) return null;
+    const parsed = Number.parseInt(match[1], 10);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
 /** 只看情报字段，不猜；字段缺失时返回 false，避免把住宅 IP 误报成机房。 */
 export function isHostingExit(info = {}) {
-  const asn = Number(info.asn);
-  if (Number.isInteger(asn) && HOSTING_ASNS.has(asn)) return true;
+  const asn = parseAsnNumber(info.asn);
+  if (asn !== null && HOSTING_ASNS.has(asn)) return true;
   const text = [info.org, info.isp, info.domain, info.asnOrg].filter((value) => typeof value === "string" && value).join(" ");
   if (!text) return false;
   return HOSTING_PATTERNS.some((pattern) => pattern.test(text));
@@ -40,7 +53,8 @@ export function isHostingExit(info = {}) {
 /** 给界面显示用的简短描述，例如 "Shenzhen Tencent Computer Systems…（AS132203）"。 */
 export function describeExit(info = {}) {
   const org = [info.org, info.isp, info.domain].find((value) => typeof value === "string" && value) ?? "";
-  const asn = info.asn ? `AS${info.asn}` : "";
+  const parsedAsn = parseAsnNumber(info.asn);
+  const asn = parsedAsn !== null ? `AS${parsedAsn}` : (typeof info.asn === "string" && info.asn.trim() ? info.asn.trim() : "");
   if (org && asn) return `${org}（${asn}）`;
   return org || asn;
 }

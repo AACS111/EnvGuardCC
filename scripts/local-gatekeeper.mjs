@@ -5,6 +5,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import tls from 'node:tls';
 import { execFileSync, spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -14,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { connectSocksProxy } from './socks-proxy.mjs';
 import { restoreFromBackupFile } from './gatekeeper-watchdog.mjs';
 import { DEFAULT_GUARD_SITES, readGuardSitesSync, resolveGuardSuffixes } from './guard-sites.mjs';
+import { windowsSystemExecutable } from './windows-timezone.mjs';
 
 const WIN_INET_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 const WATCHDOG_SCRIPT = fileURLToPath(new URL('./gatekeeper-watchdog.mjs', import.meta.url));
@@ -29,7 +31,7 @@ export function backupPathFor(stateDir) {
 
 export function isBlockedHost(hostname, suffixes = GATEKEEPER_BLOCK_SUFFIXES) {
   if (!hostname || typeof hostname !== 'string') return false;
-  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   return suffixes.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
 }
 
@@ -43,7 +45,8 @@ export function readGatekeeperBackupSync(stateDir) {
 }
 
 export function readWindowsSystemProxySnapshot({ run = execFileSync } = {}) {
-  const query = (name) => run('reg', ['query', WIN_INET_KEY, '/v', name], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
+  const regCmd = run === execFileSync ? windowsSystemExecutable('reg.exe') : 'reg';
+  const query = (name) => run(regCmd, ['query', WIN_INET_KEY, '/v', name], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
   let proxyEnable = false;
   let proxyServer = null;
   try {
@@ -60,8 +63,10 @@ export function readWindowsSystemProxySnapshot({ run = execFileSync } = {}) {
 }
 
 function setWindowsSystemProxy(hostPort, { run = execFileSync } = {}) {
-  run('reg', ['add', WIN_INET_KEY, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '1', '/f'], { windowsHide: true, timeout: 5000 });
-  run('reg', ['add', WIN_INET_KEY, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', hostPort, '/f'], { windowsHide: true, timeout: 5000 });
+  const regCmd = run === execFileSync ? windowsSystemExecutable('reg.exe') : 'reg';
+  const psCmd = run === execFileSync ? windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe') : 'powershell.exe';
+  run(regCmd, ['add', WIN_INET_KEY, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '1', '/f'], { windowsHide: true, timeout: 5000 });
+  run(regCmd, ['add', WIN_INET_KEY, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', hostPort, '/f'], { windowsHide: true, timeout: 5000 });
   const psScript = [
     '$sig = \'[DllImport("wininet.dll", SetLastError=true)] public static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);\';',
     '$t = Add-Type -MemberDefinition $sig -Name WinInetRefresh -Namespace EnvGuard -PassThru;',
@@ -69,7 +74,7 @@ function setWindowsSystemProxy(hostPort, { run = execFileSync } = {}) {
     '[void]$t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0);',
   ].join(' ');
   try {
-    run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], { windowsHide: true, timeout: 8000 });
+    run(psCmd, ['-NoProfile', '-NonInteractive', '-Command', psScript], { windowsHide: true, timeout: 8000 });
   } catch {
     // 忽略刷新提示失败
   }
@@ -142,8 +147,57 @@ function safeDecodeUriComponent(value) {
   try { return decodeURIComponent(value || ''); } catch { return value || ''; }
 }
 
-function connectViaHttpProxy(proxyUrl, targetHost, targetPort) {
+function parseIpv6Bytes(rawHost) {
+  const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  if (!host.includes(':')) return null;
+  const halves = host.split('::');
+  if (halves.length > 2) return null;
+  const parseSide = (part) => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const words = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (!token) return null;
+      if (token.includes('.')) {
+        if (i !== tokens.length - 1) return null;
+        const octets = token.split('.');
+        if (octets.length !== 4 || octets.some((o) => !/^\d{1,3}$/.test(o) || Number(o) > 255)) return null;
+        words.push((Number(octets[0]) << 8) | Number(octets[1]), (Number(octets[2]) << 8) | Number(octets[3]));
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+        words.push(Number.parseInt(token, 16));
+      }
+    }
+    return words;
+  };
+  const left = parseSide(halves[0]);
+  if (!left) return null;
+  let words;
+  if (halves.length === 1) {
+    if (left.length !== 8) return null;
+    words = left;
+  } else {
+    const right = parseSide(halves[1]);
+    if (!right) return null;
+    const fill = 8 - (left.length + right.length);
+    if (fill < 1) return null;
+    words = [...left, ...Array(fill).fill(0), ...right];
+  }
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 8; i++) {
+    bytes[i * 2] = (words[i] >> 8) & 0xff;
+    bytes[i * 2 + 1] = words[i] & 0xff;
+  }
+  return bytes;
+}
+
+function connectViaHttpProxy(proxyUrl, targetHost, targetPort, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(Object.assign(new Error('Upstream proxy CONNECT aborted'), { code: 'ABORT_ERR' }));
+  }
   return new Promise((resolve, reject) => {
+    let settled = false;
     const formattedHost = net.isIPv6(targetHost) && !targetHost.startsWith('[') ? `[${targetHost}]` : targetHost;
     const authority = `${formattedHost}:${targetPort}`;
     const headers = { Host: authority };
@@ -159,27 +213,85 @@ function connectViaHttpProxy(proxyUrl, targetHost, targetPort) {
       headers,
       agent: false,
     });
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const onAbort = () => {
+      const error = Object.assign(new Error('Upstream proxy CONNECT aborted'), { code: 'ABORT_ERR' });
+      req.destroy(error);
+      fail(error);
+    };
     req.setTimeout(10000, () => req.destroy(new Error('Upstream proxy CONNECT timed out')));
-    req.once('error', reject);
+    req.once('error', fail);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    req.once('response', (res) => {
+      res.resume();
+      fail(new Error(`Upstream proxy CONNECT HTTP ${res.statusCode}`));
+    });
     req.once('connect', (res, socket, head) => {
-      if (res.statusCode !== 200) {
+      if (settled) {
         socket.destroy();
-        reject(new Error(`Upstream proxy CONNECT HTTP ${res.statusCode}`));
         return;
       }
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        fail(new Error(`Upstream proxy CONNECT HTTP ${res.statusCode}`));
+        return;
+      }
+      settled = true;
+      cleanup();
       socket.setTimeout(0);
+      socket.on('error', () => {
+        socket.destroy();
+      });
       resolve({ socket, head });
     });
     req.end();
   });
 }
 
-function connectDirect(targetHost, targetPort) {
+function connectDirect(targetHost, targetPort, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(Object.assign(new Error('Direct connect aborted'), { code: 'ABORT_ERR' }));
+  }
   return new Promise((resolve, reject) => {
+    let settled = false;
     const socket = net.connect({ host: targetHost, port: targetPort });
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      socket.destroy();
+      reject(error);
+    };
+    const onAbort = () => fail(Object.assign(new Error('Direct connect aborted'), { code: 'ABORT_ERR' }));
     socket.setTimeout(10000, () => socket.destroy(new Error('Direct connect timed out')));
-    socket.once('error', reject);
+    socket.once('error', fail);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
     socket.once('connect', () => {
+      if (settled) {
+        socket.destroy();
+        return;
+      }
+      settled = true;
+      cleanup();
       socket.setTimeout(0);
       resolve({ socket, head: Buffer.alloc(0) });
     });
@@ -213,11 +325,34 @@ export function createLocalGatekeeper({
   let driftChecking = false;
   let lastDriftRepair = null;
 
+  const isLoopbackTargetHost = (rawHost) => {
+    const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0].replace(/\.+$/, '');
+    if (!host) return true;
+    if (host === 'localhost' || host.endsWith('.localhost')) return true;
+    if (net.isIP(host) === 4 && (host.startsWith('127.') || host.startsWith('0.'))) return true;
+    const v6 = parseIpv6Bytes(host);
+    if (!v6) return false;
+    const prefixZero10 = v6.slice(0, 10).every((b) => b === 0);
+    if (!prefixZero10) return false;
+    if (v6[10] === 0 && v6[11] === 0) {
+      if (v6[12] === 0 && v6[13] === 0 && v6[14] === 0 && (v6[15] === 0 || v6[15] === 1)) return true;
+      return v6[12] === 127 || v6[12] === 0;
+    }
+    if (v6[10] === 0xff && v6[11] === 0xff) {
+      return v6[12] === 127 || v6[12] === 0;
+    }
+    return false;
+  };
+
+  const isSelfTarget = (rawHost, rawPort) => {
+    if (!listenPort) return false;
+    return Number(rawPort) === listenPort && isLoopbackTargetHost(rawHost);
+  };
+
   const isSelfProxy = (proxyUrl) => {
     if (!proxyUrl || !listenPort) return false;
-    const host = proxyUrl.hostname;
     const port = Number(proxyUrl.port || (proxyUrl.protocol === 'https:' ? 443 : 80));
-    return (host === '127.0.0.1' || host === 'localhost') && port === listenPort;
+    return isSelfTarget(proxyUrl.hostname, port);
   };
 
   const getUpstream = () => {
@@ -238,6 +373,10 @@ export function createLocalGatekeeper({
         stdio: ['pipe', 'ignore', 'ignore'],
         windowsHide: true,
       });
+      child.on('error', () => {
+        if (watchdog === child) watchdog = null;
+      });
+      child.stdin?.on('error', () => {});
       child.unref();
       child.once('exit', () => {
         if (watchdog === child) watchdog = null;
@@ -410,6 +549,10 @@ export function createLocalGatekeeper({
       clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
       return;
     }
+    if (isSelfTarget(target.host, target.port)) {
+      clientSocket.end('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nForbidden target.');
+      return;
+    }
     if (blocked && isBlockedHost(target.host, resolveSuffixes())) {
       notifyBlocked({
         host: target.host,
@@ -422,7 +565,12 @@ export function createLocalGatekeeper({
       return;
     }
     tunnels.set(clientSocket, target.host);
-    clientSocket.once('close', () => tunnels.delete(clientSocket));
+    const dialAbort = new AbortController();
+    const onClientClose = () => {
+      tunnels.delete(clientSocket);
+      dialAbort.abort();
+    };
+    clientSocket.once('close', onClientClose);
     const upstreamResult = getUpstream();
     if (!upstreamResult.ok) {
       if (!clientSocket.destroyed) {
@@ -433,13 +581,14 @@ export function createLocalGatekeeper({
     const upstream = upstreamResult.upstream;
     const connectPromise = upstream
       ? (upstream.url.protocol === 'socks5:'
-        ? connectSocksProxy(upstream, target.host, target.port).then((socket) => ({ socket, head: Buffer.alloc(0) }))
-        : connectViaHttpProxy(upstream.url, target.host, target.port))
-      : connectDirect(target.host, target.port);
+        ? connectSocksProxy(upstream, target.host, target.port, dialAbort.signal).then((socket) => ({ socket, head: Buffer.alloc(0) }))
+        : connectViaHttpProxy(upstream.url, target.host, target.port, dialAbort.signal))
+      : connectDirect(target.host, target.port, dialAbort.signal);
 
     void connectPromise.then(({ socket: upstreamSocket, head: upstreamHead }) => {
-      if (clientSocket.destroyed) {
+      if (clientSocket.destroyed || upstreamSocket.destroyed) {
         upstreamSocket.destroy();
+        if (!clientSocket.destroyed) clientSocket.destroy();
         return;
       }
       upstreamSocket.on('error', () => clientSocket.destroy());
@@ -460,16 +609,26 @@ export function createLocalGatekeeper({
   function handleHttpRequest(req, res) {
     let targetUrl;
     try {
-      targetUrl = new URL(req.url.startsWith('http://') || req.url.startsWith('https://') ? req.url : `http://${req.headers.host}${req.url}`);
+      const isAbsolute = req.url.startsWith('http://') || req.url.startsWith('https://');
+      if (!isAbsolute && !req.headers.host) {
+        throw new Error('Missing Host header');
+      }
+      targetUrl = new URL(isAbsolute ? req.url : `http://${req.headers.host}${req.url}`);
     } catch {
       res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Bad Request');
       return;
     }
+    const targetPort = Number(targetUrl.port) || (targetUrl.protocol === 'https:' ? 443 : 80);
+    if (isSelfTarget(targetUrl.hostname, targetPort)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' });
+      res.end('Forbidden target.');
+      return;
+    }
     if (blocked && isBlockedHost(targetUrl.hostname, resolveSuffixes())) {
       notifyBlocked({
         host: targetUrl.hostname,
-        port: Number(targetUrl.port) || (targetUrl.protocol === 'https:' ? 443 : 80),
+        port: targetPort,
         method: req.method || 'GET',
         proto: 'TCP',
         reason: '本地门卫拦截（环境防护未开启或 TUN 未就绪）',
@@ -487,22 +646,64 @@ export function createLocalGatekeeper({
       return;
     }
     const upstream = upstreamResult.upstream;
+    const isAbsolute = req.url.startsWith('http://') || req.url.startsWith('https://');
     const headers = { ...req.headers };
     delete headers['proxy-connection'];
     delete headers['proxy-authorization'];
+    if (isAbsolute) {
+      headers.host = targetUrl.host;
+    }
+    const isHttps = targetUrl.protocol === 'https:';
     let proxyReq;
     if (upstream && upstream.url.protocol === 'socks5:') {
       const targetHost = targetUrl.hostname.replace(/^\[|\]$/g, '');
-      const targetPort = Number(targetUrl.port) || 80;
-      const agent = new http.Agent({ keepAlive: false });
+      const agent = new (isHttps ? https.Agent : http.Agent)({ keepAlive: false });
       const socksAbort = new AbortController();
-      agent.createConnection = (_opts, callback) => {
+      agent.createConnection = (opts, callback) => {
         void connectSocksProxy(upstream, targetHost, targetPort, socksAbort.signal).then(
-          (sock) => callback(null, sock),
+          (sock) => {
+            if (!isHttps) {
+              callback(null, sock);
+              return;
+            }
+            if (socksAbort.signal.aborted) {
+              sock.destroy();
+              callback(Object.assign(new Error('SOCKS5 TLS aborted'), { code: 'ABORT_ERR' }));
+              return;
+            }
+            let settled = false;
+            const tlsSocket = tls.connect({
+              ...opts,
+              socket: sock,
+              servername: net.isIP(targetHost) ? undefined : targetHost,
+              rejectUnauthorized: true,
+            });
+            const tlsTimer = setTimeout(() => {
+              finishTls(Object.assign(new Error('SOCKS5 TLS handshake timed out'), { code: 'PROXY_CONNECT_TIMEOUT' }));
+            }, 10000);
+            tlsTimer.unref?.();
+            const finishTls = (err, connectedSock) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(tlsTimer);
+              socksAbort.signal.removeEventListener('abort', onAbort);
+              if (err) {
+                tlsSocket.destroy();
+                sock.destroy();
+                callback(err);
+                return;
+              }
+              callback(null, connectedSock);
+            };
+            const onAbort = () => finishTls(Object.assign(new Error('SOCKS5 TLS aborted'), { code: 'ABORT_ERR' }));
+            socksAbort.signal.addEventListener('abort', onAbort, { once: true });
+            tlsSocket.once('error', (err) => finishTls(err));
+            tlsSocket.once('secureConnect', () => finishTls(null, tlsSocket));
+          },
           (err) => callback(err),
         );
       };
-      proxyReq = http.request({
+      proxyReq = (isHttps ? https : http).request({
         host: targetHost,
         port: targetPort,
         method: req.method,
@@ -536,9 +737,9 @@ export function createLocalGatekeeper({
         proxyRes.pipe(res);
       });
     } else {
-      proxyReq = http.request({
+      proxyReq = (isHttps ? https : http).request({
         host: targetUrl.hostname.replace(/^\[|\]$/g, ''),
-        port: Number(targetUrl.port) || 80,
+        port: targetPort,
         method: req.method,
         path: `${targetUrl.pathname}${targetUrl.search}`,
         headers,
@@ -554,7 +755,11 @@ export function createLocalGatekeeper({
       if (!res.writableEnded) proxyReq.destroy();
     });
     proxyReq.on('error', () => {
-      if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Bad Gateway');
     });
     req.pipe(proxyReq);
