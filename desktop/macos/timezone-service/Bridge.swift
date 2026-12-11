@@ -7,6 +7,19 @@ func output(_ state: String, _ detail: String, ok: Bool = true) {
     FileHandle.standardOutput.write(Data([10]))
 }
 
+private final class FinishGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+
+    func tryEnter() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished else { return false }
+        finished = true
+        return true
+    }
+}
+
 @main struct Bridge {
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
@@ -30,12 +43,21 @@ func output(_ state: String, _ detail: String, ok: Bool = true) {
         connection.remoteObjectInterface = NSXPCInterface(with: TimezoneServiceProtocol.self)
         connection.setCodeSigningRequirement(requirement)
         connection.resume()
+        let finishQueue = DispatchQueue(label: "timezone-bridge-finish")
+        let gate = FinishGate()
+        let finish: (String, String, Bool, Int32, Bool) -> Void = { state, detail, ok, exitCode, invalidate in
+            finishQueue.async {
+                guard gate.tryEnter() else { return }
+                output(state, detail, ok: ok)
+                if invalidate { connection.invalidate() }
+                exit(exitCode)
+            }
+        }
         let proxy = connection.remoteObjectProxyWithErrorHandler { _ in
-            output("updateRequired", "Service unavailable or this build needs administrator approval again", ok: false); exit(1)
+            finish("updateRequired", "Service unavailable or this build needs administrator approval again", false, 1, true)
         } as! TimezoneServiceProtocol
         let reply: (Bool, String) -> Void = { success, detail in
-            output(success ? (action == "uninstall" ? "notInstalled" : "ready") : "unavailable", detail, ok: success)
-            connection.invalidate(); exit(success ? 0 : 1)
+            finish(success ? (action == "uninstall" ? "notInstalled" : "ready") : "unavailable", detail, success, success ? 0 : 1, true)
         }
         switch action {
         case "status": proxy.ping(withReply: reply)
@@ -44,7 +66,7 @@ func output(_ state: String, _ detail: String, ok: Bool = true) {
         default: proxy.uninstall(withReply: reply)
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + 55) {
-            output("unavailable", "Timezone service did not respond", ok: false); exit(1)
+            finish("unavailable", "Timezone service did not respond", false, 1, true)
         }
         dispatchMain()
     }

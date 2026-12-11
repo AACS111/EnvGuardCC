@@ -7,15 +7,17 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, unlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { windowsSystemExecutable } from './windows-timezone.mjs';
 
 const WIN_INET_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 
 function registry(args, run, options = {}) {
   const settings = { windowsHide: true, timeout: 5000, ...options };
-  try { return run('reg', args, settings); }
+  const cmd = run === execFileSync ? windowsSystemExecutable('reg.exe') : 'reg';
+  try { return run(cmd, args, settings); }
   catch (error) {
     if (error.code !== 'ETIMEDOUT') throw error;
-    return run('reg', args, settings);
+    return run(cmd, args, settings);
   }
 }
 
@@ -37,7 +39,8 @@ export function restoreWindowsSystemProxy(snapshot, { run = execFileSync } = {})
     '[void]$t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0);',
   ].join(' ');
   try {
-    run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+    const psCmd = run === execFileSync ? windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe') : 'powershell.exe';
+    run(psCmd, ['-NoProfile', '-NonInteractive', '-Command', psScript], {
       windowsHide: true,
       timeout: 8000,
     });
@@ -77,16 +80,33 @@ export function restoreFromBackupFile(backupFile, { platform = process.platform,
   try {
     backup = JSON.parse(raw);
   } catch {
+    try { unlinkSync(backupFile); } catch {}
+    return { restored: false, reason: 'invalid_backup' };
+  }
+  if (!backup || typeof backup !== 'object' || Array.isArray(backup)
+    || !backup.original || typeof backup.original !== 'object' || Array.isArray(backup.original)) {
+    try { unlinkSync(backupFile); } catch {}
     return { restored: false, reason: 'invalid_backup' };
   }
   const targetPlatform = backup.platform || platform;
   let restored = true;
   if (targetPlatform === 'win32') {
-    const endpoint = backup.gatekeeperHostPort || new URL(backup.gatekeeperAddress).host;
+    let endpoint = typeof backup.gatekeeperHostPort === 'string' && backup.gatekeeperHostPort.trim()
+      ? backup.gatekeeperHostPort.trim()
+      : null;
+    if (!endpoint && typeof backup.gatekeeperAddress === 'string') {
+      try { endpoint = new URL(backup.gatekeeperAddress).host; } catch {}
+    }
+    if (!endpoint) {
+      try { unlinkSync(backupFile); } catch {}
+      return { restored: false, reason: 'invalid_backup' };
+    }
     const values = registry(['query', WIN_INET_KEY], run, { encoding: 'utf8' });
     const current = /^\s*ProxyServer\s+REG_SZ\s+([^\r\n]+)/im.exec(values)?.[1].trim();
-    // A user or proxy client may already have replaced EnvGuardCC's setting.
-    restored = current === endpoint;
+    const enableMatch = /^\s*ProxyEnable\s+REG_DWORD\s+(0x[0-9a-f]+|\d+)\b/im.exec(values);
+    const proxyEnabled = !enableMatch || Number(enableMatch[1]) !== 0;
+    // A user or proxy client may already have replaced or disabled EnvGuardCC's setting.
+    restored = proxyEnabled && current === endpoint;
     if (restored) restoreWindowsSystemProxy(backup.original, { run });
   } else if (targetPlatform === 'darwin') {
     restoreMacSystemProxy(backup.original, { run });
