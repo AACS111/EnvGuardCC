@@ -4,6 +4,15 @@ export const helperUrl = `http://127.0.0.1:${runtimePorts?.helper ?? 3001}`;
 
 export type HelperCapabilities = { timezoneRead: boolean; timezoneWrite: boolean; timezoneFormat: "iana" | "windows"; timezoneAuthorization: boolean; browserLaunch: boolean; desktopLaunch: boolean; desktopMode: "standard" | "managed"; desktopScripts: boolean; desktopReason: string };
 export type HelperSession = { capabilities?: HelperCapabilities; token: string; timezone: string; canRestore: boolean; platform: string; profile?: unknown };
+export type GuardServiceStatus = {
+  supported: boolean;
+  state: "ready" | "notInstalled" | "updateRequired" | "unavailable" | "unsupported";
+  installedVersion: string | null;
+  currentVersion: string | null;
+  bundleMatches: boolean;
+  serviceRunning: boolean;
+  detail: string;
+};
 export const gatewayUrl = `http://127.0.0.1:${runtimePorts?.gateway ?? 3010}`;
 
 export function getRuntimeToken(): string | undefined {
@@ -31,12 +40,21 @@ export async function helperRequest<T = HelperSession>(path: string, token?: str
       ...(body ? { "Content-Type": "application/json", "X-CheckCC-Token": effectiveToken ?? "" } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(body ? (path.startsWith("/timezone") ? 120000 : 45000) : 8000),
+    signal: AbortSignal.timeout(body ? (path.startsWith("/timezone") || path === "/guard-service" ? 120000 : 45000) : 8000),
     cache: "no-store",
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
   return result;
+}
+
+export async function guardServiceStatusRequest(): Promise<GuardServiceStatus> {
+  return helperRequest<GuardServiceStatus>("/guard-service");
+}
+
+export async function guardServiceActionRequest(action: "install" | "uninstall"): Promise<GuardServiceStatus> {
+  const token = getRuntimeToken() ?? (await helperRequest("/session?tokenOnly=1")).token;
+  return helperRequest<GuardServiceStatus>("/guard-service", token, { action });
 }
 
 export function browserSettingsAddress() {

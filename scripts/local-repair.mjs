@@ -451,6 +451,7 @@ async function handleRequest(req, res) {
       }
       if (body.action === 'restart' || body.action === 'stop') {
         resetTimezoneServiceAuthorization();
+        localGuard?.resetAuthorization?.();
         const handover = protectionChanging > 0;
         protectionChanging++;
         try {
@@ -465,7 +466,10 @@ async function handleRequest(req, res) {
       }
       if (!["start", "stop", "test", "resume"].includes(body.action)) return send(400, { error: "无效操作。" });
       if (protectionChanging) return send(409, { error: "配置正在执行，请稍后重试。" });
-      if (body.action === 'start' || body.action === 'stop') resetTimezoneServiceAuthorization();
+      if (body.action === 'start' || body.action === 'stop') {
+        resetTimezoneServiceAuthorization();
+        localGuard?.resetAuthorization?.();
+      }
       protectionChanging++;
       try {
         // Reserve explicit protection actions so background sync cannot starve them.
@@ -487,7 +491,7 @@ async function handleRequest(req, res) {
       const browsers = await detectInstalledBrowsers();
       const active = pickBrowser(browsers, preference);
       if (protection.report().enabled && (!tun || tun.status().state === "ready")) {
-        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: () => !tun || tun.status().state === "ready" }).catch(() => {});
+        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: () => !tun || tun.status().state === "ready", interactive: false }).catch(() => {});
       }
       return send(200, { browsers, ...preference, active: active ? { id: active.id, name: active.name, path: active.path } : null });
     } catch (error) { return send(500, { error: error.message }); }
@@ -502,7 +506,7 @@ async function handleRequest(req, res) {
       const browsers = await detectInstalledBrowsers();
       const active = pickBrowser(browsers, preference);
       if (protection.report().enabled && (!tun || tun.status().state === "ready")) {
-        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: () => !tun || tun.status().state === "ready" }).catch(() => {});
+        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: () => !tun || tun.status().state === "ready", interactive: false }).catch(() => {});
       }
       return send(200, { browsers, ...preference, active: active ? { id: active.id, name: active.name, path: active.path } : null });
     } catch (error) { return send(400, { error: error.message }); }
@@ -866,6 +870,33 @@ async function handleRequest(req, res) {
       catch (error) { return send(500, { error: error.message }); }
     }
     return send(405, { error: '本地防误连默认强制开启，不支持手动关闭。' });
+  }
+  if (req.url === '/guard-service') {
+    if (req.method === 'GET') {
+      try { return send(200, await localGuard.getServiceStatus()); }
+      catch (error) { return send(500, { error: error.message }); }
+    }
+    if (req.method !== 'POST') return send(405, { error: '仅支持 GET/POST。' });
+    if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
+    if (!req.headers['content-type']?.startsWith('application/json')) return send(415, { error: '必须使用 JSON。' });
+    if (changing || protectionChanging) return send(409, { error: '配置正在执行，请稍后重试。' });
+    changing = true;
+    try {
+      const body = await parseBody(req);
+      if (body?.action === 'install') {
+        localGuard?.resetAuthorization?.();
+        return send(200, await localGuard.installService());
+      }
+      if (body?.action === 'uninstall') {
+        return send(200, await localGuard.uninstallService());
+      }
+      return send(400, { error: '无效的服务操作。' });
+    } catch (error) {
+      if (error instanceof SyntaxError) return send(400, { error: '无效的 JSON 请求。' });
+      return send(400, { error: error.message });
+    } finally {
+      changing = false;
+    }
   }
   if (req.url === '/proxy') {
     const report = async () => {
