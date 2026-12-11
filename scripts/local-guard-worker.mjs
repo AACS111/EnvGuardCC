@@ -4,12 +4,65 @@
 // 同时监听父进程存活，父进程异常退出时自动清理 hosts 区块与防火墙规则并退出。
 
 import http from 'node:http';
+import { execFile } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { applyHostsBlock, buildWindowsFirewallRules, GUARD_END_MARKER, GUARD_START_MARKER, stripHostsBlock, hasHostsBlock, runPowerShellScriptViaStdin } from './local-guard.mjs';
 import { readWindowsFirewallDrops } from './session-monitor.mjs';
+import { windowsSystemExecutable } from './windows-timezone.mjs';
+
+const execFileAsync = promisify(execFile);
+
+async function clearWindowsHostsAttributes(file, exec = execFileAsync) {
+  let chmodOk = false;
+  let attribOk = false;
+  try {
+    await chmod(file, 0o666);
+    chmodOk = true;
+  } catch {}
+  try {
+    await exec(windowsSystemExecutable('attrib.exe'), ['-r', '-h', '-s', file], {
+      windowsHide: true,
+      timeout: 5000,
+    });
+    attribOk = true;
+  } catch {}
+  return { chmodOk, attribOk };
+}
+
+export async function writeHostsFile(file, content, { platform = process.platform, exec = execFileAsync, attributesOnly = false } = {}) {
+  if (attributesOnly) {
+    if (platform === 'win32') {
+      const { attribOk } = await clearWindowsHostsAttributes(file, exec);
+      const info = await stat(file).catch(() => null);
+      if (!attribOk || !info || (info.mode & 0o200) === 0) {
+        throw Object.assign(new Error(`无法清除或核验 ${file} 的只读/隐藏/系统属性，可能被安全软件锁定。`), { code: 'EACCES', isHostsError: true });
+      }
+    }
+    return;
+  }
+  try {
+    await writeFile(file, content, 'utf8');
+  } catch (error) {
+    if (platform === 'win32' && (error?.code === 'EPERM' || error?.code === 'EACCES')) {
+      const prevMode = await stat(file).then((s) => s.mode).catch(() => null);
+      await clearWindowsHostsAttributes(file, exec);
+      try {
+        await writeFile(file, content, 'utf8');
+        return;
+      } catch (retryError) {
+        if (prevMode !== null && (prevMode & 0o200) === 0) {
+          await chmod(file, prevMode).catch(() => {});
+        }
+        throw retryError;
+      }
+    }
+    throw error;
+  }
+}
 
 const MAX_BODY_BYTES = 512 * 1024;
 const PARENT_POLL_MS = 2000;
@@ -88,7 +141,7 @@ export function createGuardWorkerServer({
   parentPid = null,
   lockOnExit = false,
   readText = (file) => readFile(file, 'utf8'),
-  writeText = (file, content) => writeFile(file, content, 'utf8'),
+  writeText = (file, content, options) => writeHostsFile(file, content, options),
   runFirewall = async ({ action, programs, quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true }) => {
     const script = buildFirewallOnlyScript({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6 });
     await runPowerShellScriptViaStdin(script, {
@@ -125,12 +178,15 @@ export function createGuardWorkerServer({
     return next;
   };
 
-  async function applyOperation({ action, hostsContent, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true, lockOnExit: nextLockOnExit }) {
+  async function applyOperation({ action, hostsContent = null, hostsDomains = null, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true, lockOnExit: nextLockOnExit, forceHostsWrite = false }) {
     if (action !== 'engage' && action !== 'release') {
       throw new Error('不支持的防误连操作。');
     }
-    if (typeof hostsContent !== 'string' || Buffer.byteLength(hostsContent) > MAX_BODY_BYTES) {
+    if (hostsContent !== null && hostsContent !== undefined && (typeof hostsContent !== 'string' || Buffer.byteLength(hostsContent) > MAX_BODY_BYTES)) {
       throw new Error('hosts 内容无效或超出大小限制。');
+    }
+    if (hostsDomains !== null && hostsDomains !== undefined && (!Array.isArray(hostsDomains) || hostsDomains.some((d) => typeof d !== 'string' || !SAFE_DOMAIN_PATTERN.test(d)))) {
+      throw new Error('hosts 域名列表无效。');
     }
     const safePrograms = sanitizePrograms(programs);
     const safeQuicPrograms = sanitizePrograms(quicPrograms);
@@ -172,7 +228,9 @@ export function createGuardWorkerServer({
 
     if (!hostsError) {
       if (action === 'engage') {
-        const domains = extractValidatedGuardDomains(hostsContent);
+        const domains = Array.isArray(hostsDomains) && hostsDomains.length > 0
+          ? [...new Set(hostsDomains.map((d) => d.toLowerCase()))]
+          : extractValidatedGuardDomains(hostsContent);
         if (!domains || domains.length === 0) {
           throw new Error('hosts 内容缺少合法的 EnvGuardCC 受管区块。');
         }
@@ -187,6 +245,12 @@ export function createGuardWorkerServer({
         } catch (error) {
           hostsError = error;
         }
+      } else if (forceHostsWrite === true) {
+        try {
+          await writeText(hostsPath, nextHostsContent, { attributesOnly: true });
+        } catch (error) {
+          hostsError = error;
+        }
       }
     }
 
@@ -195,7 +259,17 @@ export function createGuardWorkerServer({
     lastAction = action;
 
     if (hostsError) {
-      throw new Error(`Windows 防火墙规则已生效，但写入 hosts 失败（可能被安全软件锁定）：${hostsError?.message || hostsError}`);
+      const errMsg = String(hostsError?.message || hostsError || '');
+      const isAccessErr = hostsError?.code === 'EACCES'
+        || hostsError?.code === 'EPERM'
+        || /拒绝访问|访问被拒绝|Access(?: is)? Denied|UnauthorizedAccessException/i.test(errMsg);
+      const prefix = isAccessErr
+        ? 'Windows 防火墙规则已生效，但写入 hosts 失败（可能被安全软件锁定或拒绝访问）：'
+        : 'Windows 防火墙规则已生效，但写入 hosts 失败：';
+      throw Object.assign(new Error(`${prefix}${errMsg}`), {
+        ...(hostsError?.code ? { code: hostsError.code } : {}),
+        isHostsError: true,
+      });
     }
   }
 
@@ -282,10 +356,14 @@ export function createGuardWorkerServer({
       try {
         const { lockOnExit } = await readJsonBody(req);
         if (typeof lockOnExit !== 'boolean') return send(400, { error: '退出锁定必须是布尔值。' });
-        await serialize(() => { keepLockedOnParentExit = lockOnExit; });
+        if (closing) return send(503, { error: '工作进程正在关闭。' });
+        await serialize(() => {
+          if (closing) throw Object.assign(new Error('工作进程正在关闭。'), { statusCode: 503 });
+          keepLockedOnParentExit = lockOnExit;
+        });
         return send(200, { ok: true });
       } catch (error) {
-        return send(400, { error: error?.message || '无法更新退出锁定。' });
+        return send(error?.statusCode === 503 ? 503 : 400, { error: error?.message || '无法更新退出锁定。' });
       }
     }
 
@@ -293,10 +371,18 @@ export function createGuardWorkerServer({
       if (closing) return send(503, { error: '工作进程正在关闭。' });
       try {
         const body = await readJsonBody(req);
-        await serialize(() => applyOperation(body));
+        if (closing) return send(503, { error: '工作进程正在关闭。' });
+        await serialize(() => {
+          if (closing) throw Object.assign(new Error('工作进程正在关闭。'), { statusCode: 503 });
+          return applyOperation(body);
+        });
         return send(200, { ok: true });
       } catch (error) {
-        return send(400, { error: error?.message || '执行防误连操作失败。' });
+        return send(error?.statusCode === 503 ? 503 : 400, {
+          error: error?.message || '执行防误连操作失败。',
+          ...(error?.code ? { code: error.code } : {}),
+          ...(error?.isHostsError ? { isHostsError: true } : {}),
+        });
       }
     }
 
@@ -306,6 +392,8 @@ export function createGuardWorkerServer({
         const body = await readJsonBody(req).catch(() => ({}));
         if (body.release === true) {
           await serialize(() => releaseAllSafe());
+        } else {
+          await busy;
         }
         send(200, { ok: true });
       } finally {
@@ -383,6 +471,7 @@ async function runCli() {
     token,
     hostsPath: DEFAULT_WINDOWS_HOSTS_PATH,
     parentPid,
+    lockOnExit: config.lockOnExit === true,
     onShutdown: () => process.exit(0),
   });
   const { port } = await worker.listen(0);

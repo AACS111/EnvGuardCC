@@ -6,7 +6,7 @@ import http from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,8 +31,43 @@ export const IPV6_FIREWALL_RULE_PREFIX = 'EnvGuardCC-Ipv6Guard-';
 export const STUN_DNS_UDP_PORTS = Object.freeze([53, 3478, 3479, 5349, 19302]);
 export const LEGACY_FIREWALL_GROUP = 'EnvGuardCC-Claude-Guard-*';
 
-const localHostsBlock = /^# >>> EnvGuardCC Local Guard START[ \t]*\r?\n(?:(?!^# [<>]{3} EnvGuardCC )[^\n]*\n)*^# <<< EnvGuardCC Local Guard END[ \t]*(?:\r?\n|$)/gm;
-const legacyHostsBlock = /^# >>> EnvGuardCC fail-closed \(([\w-]+)\) >>>[ \t]*\r?\n(?:(?!^# [<>]{3} EnvGuardCC )[^\n]*\n)*^# <<< EnvGuardCC fail-closed \(\1\) <<<[ \t]*(?:\r?\n|$)/gm;
+const localHostsBlockPattern = '^# >>> EnvGuardCC Local Guard START[ \\t]*\\r?\\n(?:(?!^# [<>]{3} EnvGuardCC )[^\\n]*\\n)*^# <<< EnvGuardCC Local Guard END[ \\t]*(?:\\r?\\n|$)';
+const legacyHostsBlockPattern = '^# >>> EnvGuardCC fail-closed \\(([\\w-]+)\\) >>>[ \\t]*\\r?\\n(?:(?!^# [<>]{3} EnvGuardCC )[^\\n]*\\n)*^# <<< EnvGuardCC fail-closed \\(\\1\\) <<<[ \\t]*(?:\\r?\\n|$)';
+const localHostsBlockTest = new RegExp(localHostsBlockPattern, 'm');
+const legacyHostsBlockTest = new RegExp(legacyHostsBlockPattern, 'm');
+
+function hasDanglingGuardEntry(content, domains = GUARD_DOMAINS) {
+  if (!content) return false;
+  const domainSet = new Set(Array.isArray(domains) ? domains.map((d) => String(d).toLowerCase()) : []);
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (
+      line.startsWith(GUARD_START_MARKER)
+      || line.startsWith(GUARD_END_MARKER)
+      || /^# [<>]{3} EnvGuardCC fail-closed \(/.test(line)
+    ) {
+      return true;
+    }
+    const stripped = line.replace(/\s+#.*$/, '').trim();
+    const m = /^(?:0\.0\.0\.0|::)\s+(\S+)$/.exec(stripped);
+    if (m && domainSet.has(m[1].toLowerCase())) return true;
+  }
+  return false;
+}
+
+function hasExpectedGuardEntries(content, domains = GUARD_DOMAINS) {
+  if (!content || !Array.isArray(domains) || domains.length === 0) return false;
+  const match = new RegExp(localHostsBlockPattern, 'm').exec(content);
+  if (!match) return false;
+  const entries = new Set();
+  for (const rawLine of match[0].split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const m = /^(?:0\.0\.0\.0|::)\s+(\S+)$/.exec(line);
+    if (m) entries.add(line);
+  }
+  return domains.every((d) => entries.has(`0.0.0.0 ${d}`) && entries.has(`:: ${d}`));
+}
 
 export const GUARD_DOMAINS = Object.freeze(resolveGuardHostsDomains(DEFAULT_GUARD_SITES));
 
@@ -55,7 +90,9 @@ export function renderHostsBlock(domains = GUARD_DOMAINS, eol = '\n') {
 }
 
 export function stripHostsBlock(content) {
-  return content.replace(localHostsBlock, '').replace(legacyHostsBlock, '');
+  return content
+    .replace(new RegExp(localHostsBlockPattern, 'gm'), '')
+    .replace(new RegExp(legacyHostsBlockPattern, 'gm'), '');
 }
 
 export function applyHostsBlock(content, domains = GUARD_DOMAINS) {
@@ -67,7 +104,14 @@ export function applyHostsBlock(content, domains = GUARD_DOMAINS) {
 }
 
 export function hasHostsBlock(content) {
-  return content.search(localHostsBlock) >= 0 || content.search(legacyHostsBlock) >= 0;
+  return localHostsBlockTest.test(content) || legacyHostsBlockTest.test(content);
+}
+
+function countHostsBlocks(content) {
+  if (!content) return 0;
+  const localMatches = content.match(new RegExp(localHostsBlockPattern, 'gm'))?.length ?? 0;
+  const legacyMatches = content.match(new RegExp(legacyHostsBlockPattern, 'gm'))?.length ?? 0;
+  return localMatches + legacyMatches;
 }
 
 const settingsFile = (stateDir) => path.join(stateDir, 'local-guard.json');
@@ -280,26 +324,16 @@ export function buildWindowsFirewallRules({
   return lines;
 }
 
-export function buildWindowsFirewallScript({
-  action,
-  programs = [],
-  quicPrograms = [],
-  tunPrograms = null,
-  blockStunDnsUdp = true,
-  blockIpv6 = true,
-  hostsPath,
-  hostsContent,
-}) {
-  const firewall = buildWindowsFirewallRules({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6 });
+export function buildWindowsHostsWriteLines({ hostsPath, hostsContent, forceHostsWrite = false, prefixLines = [], suffixLines = [], failBeforeSuffix = false }) {
   const hostsBytes = Buffer.from(hostsContent, 'utf8');
   const expectedHostsHash = createHash('sha256').update(hostsBytes).digest('hex').toUpperCase();
-  const lines = [
-    '$ErrorActionPreference = "Stop"',
-    ...(tunPrograms !== null ? firewall : []),
+  return [
+    ...prefixLines,
     `$hostsPath = ${psSingleQuote(hostsPath)}`,
     `$hostsB64 = ${psSingleQuote(hostsBytes.toString('base64'))}`,
     '$bytes = [Convert]::FromBase64String($hostsB64)',
     '$egccHostsErr = $null',
+    '$egccHostsAccessDenied = $false',
     'try {',
     '  $egccSame = $false',
     '  if ([System.IO.File]::Exists($hostsPath)) {',
@@ -309,11 +343,74 @@ export function buildWindowsFirewallScript({
     `      $egccSame = ($egccHash -eq '${expectedHostsHash}')`,
     '    } finally { $egccSha.Dispose() }',
     '  }',
-    '  if (-not $egccSame) { [System.IO.File]::WriteAllBytes($hostsPath, $bytes) }',
-    '} catch { $egccHostsErr = $_.Exception.Message }',
-    ...(tunPrograms === null ? firewall : []),
-    'if ($egccHostsErr) { throw "Windows 防火墙规则已生效，但写入 hosts 失败（可能被安全软件锁定）：$egccHostsErr" }',
+    `  $egccForceWrite = ${forceHostsWrite ? '$true' : '$false'}`,
+    '  if ((-not $egccSame) -or $egccForceWrite) {',
+    '    if ([System.IO.File]::Exists($hostsPath)) {',
+    '      $egccAttr = [System.IO.File]::GetAttributes($hostsPath)',
+    '      $egccClear = [System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System',
+    '      if (($egccAttr -band $egccClear) -ne 0) {',
+    '        [System.IO.File]::SetAttributes($hostsPath, ($egccAttr -band (-bnot $egccClear)))',
+    '      }',
+    '    }',
+    '    if (-not $egccSame) {',
+    '      [System.IO.File]::WriteAllBytes($hostsPath, $bytes)',
+    '    }',
+    '  }',
+    '} catch {',
+    '  $egccHostsErr = $_.Exception.Message',
+    "  $egccInner = $_.Exception.InnerException",
+    "  $egccHostsAccessDenied = ($_.Exception -is [System.UnauthorizedAccessException]) -or ($egccInner -is [System.UnauthorizedAccessException]) -or ($egccHostsErr -match '拒绝|denied')",
+    '}',
+    ...(failBeforeSuffix
+      ? [
+          'if ($egccHostsErr) {',
+          '  if ($egccHostsAccessDenied) { throw "写入 hosts 失败，已中止放行（可能被安全软件锁定或拒绝访问）：$egccHostsErr" }',
+          '  throw "写入 hosts 失败，已中止放行：$egccHostsErr"',
+          '}',
+          ...suffixLines,
+        ]
+      : [
+          ...suffixLines,
+          'if ($egccHostsErr) {',
+          '  if ($egccHostsAccessDenied) { throw "Windows 防火墙规则已生效，但写入 hosts 失败（可能被安全软件锁定或拒绝访问）：$egccHostsErr" }',
+          '  throw "Windows 防火墙规则已生效，但写入 hosts 失败：$egccHostsErr"',
+          '}',
+        ]),
   ];
+}
+
+export function buildWindowsHostsWriteScript({ hostsPath, hostsContent, forceHostsWrite = false }) {
+  return buildWindowsHostsWriteLines({
+    hostsPath,
+    hostsContent,
+    forceHostsWrite,
+    prefixLines: ['$ErrorActionPreference = "Stop"'],
+  }).join('\r\n') + '\r\n';
+}
+
+export function buildWindowsFirewallScript({
+  action,
+  programs = [],
+  quicPrograms = [],
+  tunPrograms = null,
+  blockStunDnsUdp = true,
+  blockIpv6 = true,
+  hostsPath,
+  hostsContent,
+  forceHostsWrite = false,
+}) {
+  const firewall = buildWindowsFirewallRules({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6 });
+  if (typeof hostsContent !== 'string') {
+    return ['$ErrorActionPreference = "Stop"', ...firewall].join('\r\n') + '\r\n';
+  }
+  const lines = buildWindowsHostsWriteLines({
+    hostsPath,
+    hostsContent,
+    forceHostsWrite,
+    prefixLines: ['$ErrorActionPreference = "Stop"', ...(tunPrograms !== null ? firewall : [])],
+    suffixLines: tunPrograms === null ? firewall : [],
+    failBeforeSuffix: action === 'release' && tunPrograms === null,
+  });
   return lines.join('\r\n') + '\r\n';
 }
 
@@ -464,8 +561,72 @@ function cleanPowerShellMessage(value) {
   return String(value ?? '')
     .replace(/<Objs[\s\S]*?<\/Objs>/g, ' ')
     .replace(/#<\s*CLIXML/g, ' ')
+    .replace(/\s*(?:所在位置|At)\s+(?:行|line):\s*\d+\s+(?:字符|char):\s*\d+[\s\S]*$/i, ' ')
+    .replace(/\s*\+\s*CategoryInfo[\s\S]*$/i, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+export function classifyHostsError(error, { readOnly = false, platform = process.platform, isHostsPhase = false } = {}) {
+  if (!error) {
+    return {
+      code: null,
+      reason: null,
+      message: '',
+    };
+  }
+  const msg = String(error?.message || error || '');
+  if (error?.code === 1223 || /ENVGUARD_UAC_CANCELLED|已取消管理员授权/.test(msg)) {
+    return {
+      code: 'HOSTS_PERMISSION_DENIED',
+      reason: 'permission',
+      message: msg || '已取消管理员授权，本地防误连规则未变更。',
+    };
+  }
+  const hostsScoped = Boolean(
+    isHostsPhase
+    || error?.isHostsError
+    || error?.hostsCode === 'HOSTS_LOCKED_BY_SECURITY_SOFTWARE'
+    || error?.code === 'HOSTS_LOCKED_BY_SECURITY_SOFTWARE'
+    || /防火墙规则已生效|写入\s*hosts|hosts\s*写入|\bhosts\b/i.test(msg)
+  );
+  const isAccessDenied = error?.code === 'HOSTS_LOCKED_BY_SECURITY_SOFTWARE'
+    || error?.code === 'EACCES'
+    || error?.code === 'EPERM'
+    || /EACCES|EPERM|拒绝访问|访问被拒绝|Access(?: is)? Denied|UnauthorizedAccessException|写入\s*hosts\s*被拒绝/i.test(msg);
+  if (hostsScoped && isAccessDenied && platform === 'win32') {
+    return {
+      code: 'HOSTS_LOCKED_BY_SECURITY_SOFTWARE',
+      reason: 'security_software',
+      message: msg,
+    };
+  }
+  if (hostsScoped && isAccessDenied) {
+    return {
+      code: 'HOSTS_PERMISSION_DENIED',
+      reason: 'permission',
+      message: msg,
+    };
+  }
+  if (isAccessDenied) {
+    return {
+      code: 'GUARD_PERMISSION_DENIED',
+      reason: 'permission',
+      message: msg,
+    };
+  }
+  if (readOnly && hostsScoped) {
+    return {
+      code: 'HOSTS_READONLY',
+      reason: 'readonly',
+      message: msg,
+    };
+  }
+  return {
+    code: hostsScoped ? 'HOSTS_WRITE_FAILED' : null,
+    reason: null,
+    message: msg,
+  };
 }
 
 function isExecTimeoutError(error) {
@@ -487,7 +648,7 @@ export function formatPowerShellExecError(error, {
   const stderr = cleanPowerShellMessage(error.stderr);
   const rawMessage = cleanPowerShellMessage(error.message);
   const combined = stderr || rawMessage;
-  if (error.code === 1223 || /ENVGUARD_UAC_CANCELLED|canceled|cancelled|取消|1223/i.test(combined)) {
+  if (error.code === 1223 || /ENVGUARD_UAC_CANCELLED|已取消管理员授权/.test(combined)) {
     return '已取消管理员授权，本地防误连规则未变更。';
   }
   if (isExecTimeoutError(error)) {
@@ -524,8 +685,10 @@ export function createWindowsGuardWorkerClient({
   workerScript = WORKER_SCRIPT,
   exec = execFileAsync,
   checkElevated = () => isWindowsElevated(exec),
+  readText = (file) => readFile(file, 'utf8'),
   requestImpl = loopbackRequest,
   parentPid = process.pid,
+  getLockOnExit = () => false,
 } = {}) {
   let session = null;
   let starting = null;
@@ -538,20 +701,35 @@ export function createWindowsGuardWorkerClient({
     return elevatedCached;
   }
 
-  async function ping(current) {
-    if (!current) return false;
-    try {
-      const response = await requestImpl({
-        port: current.port,
-        method: 'GET',
-        urlPath: '/health',
-        headers: { 'X-EnvGuard-Worker-Token': current.token },
-        timeoutMs: 1500,
-      });
-      return response.ok;
-    } catch {
-      return false;
+  async function pingStatus(current) {
+    if (!current) return 'dead';
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await requestImpl({
+          port: current.port,
+          method: 'GET',
+          urlPath: '/health',
+          headers: { 'X-EnvGuard-Worker-Token': current.token },
+          timeoutMs: 1500,
+        });
+        return response.ok ? 'alive' : 'dead';
+      } catch (error) {
+        const errCode = String(error?.code || '');
+        const errMsg = String(error?.message || '');
+        const isTransient = errCode === 'ETIMEDOUT'
+          || errCode === 'ECONNRESET'
+          || errCode === 'EPIPE'
+          || error?.name === 'TimeoutError'
+          || /timed out|超时|ETIMEDOUT|ECONNRESET|EPIPE|TimeoutError/i.test(`${errCode} ${errMsg}`);
+        if (!isTransient) return 'dead';
+        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 100));
+      }
     }
+    return 'timeout';
+  }
+
+  async function ping(current) {
+    return (await pingStatus(current)) === 'alive';
   }
 
   async function spawnWorker() {
@@ -561,7 +739,7 @@ export function createWindowsGuardWorkerClient({
     const token = randomBytes(32).toString('hex');
     const configPath = path.join(workDir, `guard-worker-${id}.config.json`);
     const infoFile = path.join(workDir, `guard-worker-${id}.info.json`);
-    await writeFile(configPath, JSON.stringify({ token, hostsPath, parentPid, infoFile }), { mode: 0o600 });
+    await writeFile(configPath, JSON.stringify({ token, hostsPath, parentPid, infoFile, lockOnExit: Boolean(getLockOnExit?.()) }), { mode: 0o600 });
 
     const psExe = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
     const resolvedNodePath = await realpath(nodePath).catch(() => nodePath);
@@ -632,8 +810,33 @@ export function createWindowsGuardWorkerClient({
   }
 
   async function ensureSession() {
-    if (session && await ping(session)) return session;
-    session = null;
+    if (session) {
+      const current = session;
+      const status = await pingStatus(current);
+      if (status === 'alive') return current;
+      if (status === 'timeout') {
+        let cleanStop = false;
+        try {
+          const res = await requestImpl({
+            port: current.port,
+            method: 'POST',
+            urlPath: '/shutdown',
+            headers: { 'X-EnvGuard-Worker-Token': current.token },
+            body: { release: false },
+            timeoutMs: 1500,
+          });
+          cleanStop = Boolean(res?.ok);
+        } catch {
+          cleanStop = false;
+        }
+        if (!cleanStop) {
+          throw new Error('本地防误连提权服务响应超时，为避免重复实例冲突已中止本次操作，请重试。');
+        }
+        if (session === current) session = null;
+      } else {
+        if (session === current) session = null;
+      }
+    }
     if (!starting) {
       starting = spawnWorker().finally(() => {
         starting = null;
@@ -642,13 +845,49 @@ export function createWindowsGuardWorkerClient({
     return starting;
   }
 
-  async function apply({ action, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true, hostsContent, lockOnExit }) {
+  async function apply({ action, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true, hostsContent = null, hostsDomains = null, lockOnExit, forceHostsWrite = false, canApply = () => true }) {
     if (await isElevated()) {
-      const script = buildWindowsFirewallScript({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsPath, hostsContent });
+      if (!canApply()) throw new Error('虚拟网卡状态已变化，请重新检测后再启动保护。');
+      let resolvedHostsContent = hostsContent;
+      if (typeof resolvedHostsContent !== 'string') {
+        try {
+          let existingElevated = '';
+          try {
+            existingElevated = await readText(hostsPath);
+          } catch (readErr) {
+            if (readErr?.code !== 'ENOENT') throw readErr;
+          }
+          if (action === 'engage') {
+            const safeDomains = Array.isArray(hostsDomains) && hostsDomains.length > 0 ? hostsDomains : GUARD_DOMAINS;
+            resolvedHostsContent = applyHostsBlock(existingElevated, safeDomains);
+          } else {
+            resolvedHostsContent = stripHostsBlock(existingElevated);
+          }
+        } catch (elevatedReadErr) {
+          if (action === 'engage') {
+            // 提权分支在合闸时读取 hosts 也失败：先仅执行防火墙规则，绝不用空内容覆盖原 hosts，再按 hosts 错误抛出。
+            const fwScript = buildWindowsFirewallScript({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsPath, hostsContent: null, forceHostsWrite });
+            await runWindowsGuardScriptDirect(fwScript, { exec });
+          }
+          const msgPrefix = action === 'engage'
+            ? 'Windows 防火墙规则已生效，但读取 hosts 失败：'
+            : '读取 hosts 失败，已中止放行操作：';
+          throw Object.assign(
+            new Error(`${msgPrefix}${elevatedReadErr?.message || elevatedReadErr}`, { cause: elevatedReadErr }),
+            {
+              ...(elevatedReadErr?.code ? { code: elevatedReadErr.code } : {}),
+              isHostsError: true,
+            },
+          );
+        }
+      }
+      if (!canApply()) throw new Error('虚拟网卡状态已变化，请重新检测后再启动保护。');
+      const script = buildWindowsFirewallScript({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsPath, hostsContent: resolvedHostsContent, forceHostsWrite });
       await runWindowsGuardScriptDirect(script, { exec });
       return;
     }
     const current = await ensureSession();
+    if (!canApply()) throw new Error('虚拟网卡状态已变化，请重新检测后再启动保护。');
     const response = await requestImpl({
       port: current.port,
       method: 'POST',
@@ -661,19 +900,35 @@ export function createWindowsGuardWorkerClient({
         tunPrograms,
         blockStunDnsUdp,
         blockIpv6,
-        hostsContent,
+        hostsContent: typeof hostsContent === 'string' ? hostsContent : null,
+        ...(Array.isArray(hostsDomains) && hostsDomains.length > 0 ? { hostsDomains } : {}),
+        ...(forceHostsWrite ? { forceHostsWrite: true } : {}),
         ...(typeof lockOnExit === 'boolean' ? { lockOnExit } : {}),
       },
       timeoutMs: 45000,
     });
     if (!response.ok) {
-      throw new Error(response.json?.error || `本地防误连执行失败（HTTP ${response.status}）`);
+      throw Object.assign(
+        new Error(response.json?.error || `本地防误连执行失败（HTTP ${response.status}）`),
+        {
+          ...(response.json?.code ? { code: response.json.code } : {}),
+          ...(response.json?.isHostsError ? { isHostsError: true } : {}),
+        },
+      );
     }
   }
 
   async function syncExitLock(lockOnExit) {
     const current = session;
     if (!current) return;
+    const status = await pingStatus(current);
+    if (status === 'dead') {
+      if (session === current) session = null;
+      return;
+    }
+    if (status === 'timeout') {
+      throw new Error('本地防误连提权服务响应超时，未变更退出锁定设置。');
+    }
     const response = await requestImpl({
       port: current.port,
       method: 'POST',
@@ -828,11 +1083,14 @@ export function createLocalGuard({
   writePosixHosts = writeHostsPosix,
   configureMacGuard = applyHostsGuardWithService,
   readText = (file) => readFile(file, 'utf8'),
+  checkReadOnly = null,
   resolveDomains = () => (stateDir ? resolveGuardHostsDomains(readGuardSitesSync(stateDir)) : [...GUARD_DOMAINS]),
   gatekeeper = null,
 } = {}) {
   let active = false;
   let lastError = null;
+  let lastErrorCode = null;
+  let lastLockReason = null;
   let lastTargets = [];
   const initialSettings = stateDir ? readLocalGuardSettings(stateDir) : { lockOnExit: true, blockIpv6: true, blockStunDnsUdp: true };
   let lockOnExit = initialSettings.lockOnExit;
@@ -859,7 +1117,7 @@ export function createLocalGuard({
     return next;
   };
   const workerClient = platform === 'win32' && !runWindowsScript
-    ? (windowsWorker ?? createWindowsGuardWorkerClient({ stateDir, hostsPath }))
+    ? (windowsWorker ?? createWindowsGuardWorkerClient({ stateDir, hostsPath, getLockOnExit: () => lockOnExit }))
     : null;
 
   async function resolveClaudePrograms({ preferCache = false, requireCurrent = false } = {}) {
@@ -890,7 +1148,7 @@ export function createLocalGuard({
     return normalizeProgramList(candidates, platform);
   }
 
-  async function applyWindowsGuard({ action, programs = [], quicPrograms = [], tunPrograms = null, hostsContent }) {
+  async function applyWindowsGuard({ action, programs = [], quicPrograms = [], tunPrograms = null, hostsContent, hostsDomains = null, forceHostsWrite = false, canApply = () => true }) {
     if (runWindowsScript) {
       const script = buildWindowsFirewallScript({
         action,
@@ -901,13 +1159,14 @@ export function createLocalGuard({
         blockIpv6,
         hostsPath,
         hostsContent,
+        forceHostsWrite,
       });
       await runWindowsScript(script);
       windowsEverApplied = true;
       return;
     }
     if (workerClient) {
-      await workerClient.apply({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsContent, lockOnExit });
+      await workerClient.apply({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsContent, hostsDomains, lockOnExit, forceHostsWrite, canApply });
       windowsEverApplied = true;
       return;
     }
@@ -920,6 +1179,7 @@ export function createLocalGuard({
       blockIpv6,
       hostsPath,
       hostsContent,
+      forceHostsWrite,
     });
     await runWindowsGuardScript(script);
     windowsEverApplied = true;
@@ -934,13 +1194,62 @@ export function createLocalGuard({
     }
   }
 
-  async function inspect() {
-    let hostsActive = false;
-    try {
-      hostsActive = hasHostsBlock(await currentHostsContent());
-    } catch {
-      hostsActive = active;
+  async function isHostsReadOnly() {
+    if (typeof checkReadOnly === 'function') {
+      try { return Boolean(await checkReadOnly(hostsPath)); } catch { return null; }
     }
+    if (platform !== 'win32') return false;
+    try {
+      const info = await stat(hostsPath);
+      return (info.mode & 0o200) === 0;
+    } catch {
+      return null;
+    }
+  }
+
+  async function inspectHostsHealth({ expectedBlocked = true } = {}) {
+    let exists = true;
+    let content = '';
+    let readError = null;
+    try {
+      content = await readText(hostsPath);
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        exists = false;
+      } else {
+        exists = null;
+        readError = error?.message || String(error);
+      }
+    }
+    const domains = resolveDomains();
+    const hasGuardBlock = exists === true ? hasHostsBlock(content) : (readError ? null : false);
+    const guardBlockCount = exists === true ? countHostsBlocks(content) : 0;
+    const hasExpectedEntries = exists === true ? hasExpectedGuardEntries(content, domains) : false;
+    const hasOrphanEntry = exists === true ? hasDanglingGuardEntry(content, domains) : false;
+    const readOnly = exists === true ? await isHostsReadOnly() : false;
+    const hasResidualBlock = Boolean(!expectedBlocked && (hasGuardBlock === true || hasOrphanEntry));
+    const hasDuplicateBlock = guardBlockCount > 1;
+    const readDenied = Boolean(readError && platform === 'win32' && /EACCES|EPERM|拒绝访问|访问被拒绝|Access(?: is)? Denied/i.test(readError));
+    const lockReason = readError ? (readDenied ? 'read_denied' : 'read_failed') : lastLockReason;
+    const errorCode = readError ? (readDenied ? 'HOSTS_READ_DENIED' : 'HOSTS_READ_FAILED') : lastErrorCode;
+    return {
+      path: hostsPath,
+      exists,
+      hasGuardBlock,
+      guardBlockCount,
+      hasExpectedEntries,
+      hasDuplicateBlock,
+      hasResidualBlock,
+      readOnly,
+      readError,
+      lockReason,
+      errorCode,
+    };
+  }
+
+  async function inspect({ expectedBlocked = true } = {}) {
+    const hostsHealth = await inspectHostsHealth({ expectedBlocked });
+    const hostsActive = hostsHealth.hasGuardBlock === null ? active : hostsHealth.hasGuardBlock;
     const gatekeeperStatus = gatekeeper?.status?.() ?? null;
     active = hostsActive || Boolean(gatekeeperStatus?.running && gatekeeperStatus.blocked);
     return {
@@ -957,28 +1266,45 @@ export function createLocalGuard({
       domains: resolveDomains().length,
       gatekeeper: gatekeeperStatus,
       lastError,
+      lastErrorCode,
+      hostsHealth,
     };
   }
 
   function engage(options) { return serializeGuard(() => engageGuard(options)); }
 
-  async function engageGuard({ preferCachedTargets = true, canEngage = () => true } = {}) {
+  async function engageGuard({ preferCachedTargets = true, canEngage = () => true, forceHostsWrite = false, skipGatekeeper = false } = {}) {
     if (!canEngage()) return await inspect();
-    if (gatekeeper) {
+    if (gatekeeper && !skipGatekeeper) {
       await gatekeeper.setBlocked(true);
     }
-    const existing = await currentHostsContent();
-    const nextHosts = applyHostsBlock(existing, resolveDomains());
+    let hostsReadErr = null;
     try {
+      let existing = '';
+      if (platform === 'win32') {
+        try {
+          existing = await currentHostsContent();
+        } catch (error) {
+          hostsReadErr = error;
+        }
+      } else {
+        existing = await currentHostsContent();
+      }
+      const nextHosts = applyHostsBlock(existing, resolveDomains());
       if (platform === 'win32') {
         const programs = await resolveClaudePrograms({ preferCache: preferCachedTargets });
         if (!canEngage()) return await inspect();
+        const useWorkerPath = Boolean(workerClient && !runWindowsScript);
+        const hostsDomains = resolveDomains();
+        const firewallHostsArg = hostsReadErr ? null : nextHosts;
         try {
           await applyWindowsGuard({
             action: 'engage',
             programs,
             quicPrograms: [],
-            hostsContent: nextHosts,
+            hostsContent: firewallHostsArg,
+            hostsDomains: hostsReadErr && useWorkerPath ? hostsDomains : null,
+            forceHostsWrite,
           });
         } catch (error) {
           if (/防火墙规则已生效/.test(String(error?.message || ''))) {
@@ -992,6 +1318,15 @@ export function createLocalGuard({
         lastTargets = programs;
         lastQuicTargets = [];
         windowsRulesApplied = true;
+        if (hostsReadErr && !useWorkerPath) {
+          throw Object.assign(
+            new Error(`Windows 防火墙规则已生效，但读取 hosts 失败：${hostsReadErr?.message || hostsReadErr}`, { cause: hostsReadErr }),
+            {
+              ...(hostsReadErr?.code ? { code: hostsReadErr.code } : {}),
+              isHostsError: true,
+            },
+          );
+        }
       } else if (useMacService) {
         if (!canEngage()) return await inspect();
         await applyMacGuard(true);
@@ -1001,49 +1336,92 @@ export function createLocalGuard({
       }
       active = true;
       lastError = null;
+      lastErrorCode = null;
+      lastLockReason = null;
       return await inspect();
     } catch (error) {
-      lastError = error.message;
-      throw error;
+      const classified = classifyHostsError(error, { platform, isHostsPhase: Boolean(hostsReadErr && error === hostsReadErr) });
+      lastError = classified.message || error.message;
+      lastErrorCode = classified.code;
+      lastLockReason = classified.reason;
+      throw Object.assign(new Error(lastError, { cause: error }), {
+        ...(error?.code ? { code: error.code } : {}),
+        ...(classified.code ? { hostsCode: classified.code } : {}),
+      });
     }
   }
 
   function release(options) { return serializeGuard(() => releaseGuard(options)); }
 
-  async function releaseGuard({ quiet = false, force = false, canUnblock = () => true, blockQuic = false, tunOnly = false } = {}) {
+  async function releaseGuard({ quiet = false, force = false, canUnblock = () => true, blockQuic = false, tunOnly = false, forceHostsWrite = false } = {}) {
+    let releasedSystemState = false;
+    let rolledBackToBlocked = false;
     const assertCanUnblock = () => {
-      if (!canUnblock()) throw new Error('虚拟网卡状态已变化，请重新检测后再启动保护。');
+      if (!canUnblock()) {
+        throw new Error('虚拟网卡状态已变化，请重新检测后再启动保护。');
+      }
     };
     const unblock = async () => {
       assertCanUnblock();
+      releasedSystemState = true;
       await gatekeeper?.setBlocked(false);
+      assertCanUnblock();
     };
-    const existing = await currentHostsContent();
-    const hostsHadBlock = hasHostsBlock(existing);
-    const shouldApplyQuic = platform === 'win32' && blockQuic === true;
-    const needsSystemCleanup = platform === 'win32'
-      ? (hostsHadBlock || windowsRulesApplied || lastTargets.length > 0 || lastQuicTargets.length > 0 || shouldApplyQuic)
-      : (hostsHadBlock || active);
-    if (!force && !needsSystemCleanup) {
-      await unblock();
-      active = false;
-      lastError = null;
-      return await inspect();
-    }
-    const nextHosts = stripHostsBlock(existing);
+    let hostsReadErr = null;
     try {
+      let existing = '';
+      if (platform === 'win32') {
+        try {
+          existing = await currentHostsContent();
+        } catch (error) {
+          hostsReadErr = error;
+        }
+      } else {
+        existing = await currentHostsContent();
+      }
+      const hostsHadBlock = hostsReadErr ? true : hasHostsBlock(existing);
+      const shouldApplyQuic = platform === 'win32' && blockQuic === true;
+      const needsSystemCleanup = platform === 'win32'
+        ? (hostsHadBlock || windowsRulesApplied || lastTargets.length > 0 || lastQuicTargets.length > 0 || shouldApplyQuic)
+        : (hostsHadBlock || active);
+      if (!force && !needsSystemCleanup) {
+        await unblock();
+        active = false;
+        lastTargets = [];
+        lastError = null;
+        lastErrorCode = null;
+        lastLockReason = null;
+        const report = await inspect({ expectedBlocked: false });
+        assertCanUnblock();
+        return report;
+      }
+      const nextHosts = stripHostsBlock(existing);
       if (platform === 'win32') {
         assertCanUnblock();
+        const useWorkerPath = Boolean(workerClient && !runWindowsScript);
+        if (hostsReadErr && !useWorkerPath) {
+          throw Object.assign(
+            new Error(`读取 hosts 失败，已中止放行操作：${hostsReadErr?.message || hostsReadErr}`, { cause: hostsReadErr }),
+            {
+              ...(hostsReadErr?.code ? { code: hostsReadErr.code } : {}),
+              isHostsError: true,
+            },
+          );
+        }
         const claudePrograms = shouldApplyQuic ? await resolveClaudePrograms({ requireCurrent: tunOnly }) : [];
         const quicPrograms = shouldApplyQuic ? await resolveQuicPrograms(claudePrograms) : [];
         assertCanUnblock();
+        const firewallHostsArg = hostsReadErr ? null : nextHosts;
+        releasedSystemState = true;
         try {
           await applyWindowsGuard({
             action: 'release',
             programs: [],
             quicPrograms,
             tunPrograms: tunOnly ? claudePrograms : null,
-            hostsContent: nextHosts,
+            hostsContent: firewallHostsArg,
+            forceHostsWrite,
+            canApply: canUnblock,
           });
         } catch (error) {
           if (/防火墙规则已生效/.test(String(error?.message || ''))) {
@@ -1056,20 +1434,76 @@ export function createLocalGuard({
         lastQuicTargets = quicPrograms;
         windowsRulesApplied = quicPrograms.length > 0;
       } else if (useMacService) {
+        assertCanUnblock();
+        releasedSystemState = true;
         await applyMacGuard(false);
       } else {
+        assertCanUnblock();
+        releasedSystemState = true;
         await writePosixHosts(hostsPath, nextHosts);
       }
-      if (hasHostsBlock(await currentHostsContent())) throw new Error('本机防误连 hosts 区块仍未清除。');
+      try {
+        const verifiedContent = await currentHostsContent();
+        if (hasHostsBlock(verifiedContent) || hasDanglingGuardEntry(verifiedContent, resolveDomains())) {
+          throw new Error('本机防误连 hosts 区块仍未清除。');
+        }
+      } catch (verifyError) {
+        if (verifyError?.message === '本机防误连 hosts 区块仍未清除。') throw Object.assign(verifyError, { isHostsError: true });
+        const prefix = platform === 'win32' ? 'Windows 防火墙规则已生效，但核验 hosts 失败' : '核验 hosts 失败';
+        throw Object.assign(
+          new Error(`${prefix}：${verifyError?.message || verifyError}`, { cause: verifyError }),
+          { ...(verifyError?.code ? { code: verifyError.code } : {}), isHostsError: true },
+        );
+      }
       await unblock();
       active = false;
       lastTargets = [];
       lastError = null;
-      return await inspect();
+      lastErrorCode = null;
+      lastLockReason = null;
+      const report = await inspect({ expectedBlocked: false });
+      assertCanUnblock();
+      return report;
     } catch (error) {
-      lastError = error.message;
-      if (quiet) return await inspect();
-      throw error;
+      let effectiveError = error;
+      let rollbackFailed = false;
+      const isUacCancelled = effectiveError?.code === 1223
+        || /ENVGUARD_UAC_CANCELLED|已取消管理员授权/.test(String(effectiveError?.message || ''));
+      if (releasedSystemState && !isUacCancelled && !canUnblock()) {
+        const rbErrors = [];
+        try {
+          await gatekeeper?.setBlocked(true);
+        } catch (gkErr) {
+          rbErrors.push(gkErr);
+        }
+        try {
+          await engageGuard({ preferCachedTargets: true, skipGatekeeper: true });
+          rolledBackToBlocked = true;
+        } catch (egErr) {
+          rbErrors.push(egErr);
+        }
+        if (rbErrors.length > 0) {
+          rollbackFailed = true;
+          const rbMsg = rbErrors.map((e) => e?.message || String(e)).join('；');
+          effectiveError = Object.assign(
+            new Error(`${error?.message || error}；且重新合闸失败：${rbMsg}`, { cause: error }),
+            {
+              ...(rbErrors[0]?.code || error?.code ? { code: rbErrors[0]?.code || error?.code } : {}),
+              rollbackFailed: true,
+            },
+          );
+        }
+      }
+      const classified = classifyHostsError(effectiveError, { platform });
+      lastError = classified.message || effectiveError.message;
+      lastErrorCode = classified.code;
+      lastLockReason = classified.reason;
+      if (quiet) return await inspect({ expectedBlocked: rolledBackToBlocked || !canUnblock() });
+      throw Object.assign(new Error(lastError, { cause: effectiveError }), {
+        ...(effectiveError?.code ? { code: effectiveError.code } : {}),
+        ...(classified.code ? { hostsCode: classified.code } : {}),
+        ...(rollbackFailed ? { rollbackFailed: true } : {}),
+      });
     }
   }
 
@@ -1151,8 +1585,20 @@ export function createLocalGuard({
     return readWindowsFirewallDrops({ platform, sinceMs: safeSince }).catch(() => []);
   }
 
+  function repairHosts({ expectedBlocked = true, canUnblock = () => !expectedBlocked, blockQuic = false, tunOnly = false } = {}) {
+    return serializeGuard(async () => {
+      if (expectedBlocked) {
+        await engageGuard({ preferCachedTargets: false, forceHostsWrite: true });
+        return inspect({ expectedBlocked: true });
+      }
+      return await releaseGuard({ force: true, canUnblock, blockQuic, tunOnly, forceHostsWrite: true });
+    });
+  }
+
   return {
     inspect,
+    inspectHostsHealth,
+    repairHosts,
     engage,
     release,
     syncQuicGuard: ({ canUnblock = () => true, tunOnly = false } = {}) => release({ force: true, canUnblock, blockQuic: true, tunOnly }),

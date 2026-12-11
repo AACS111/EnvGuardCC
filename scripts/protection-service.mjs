@@ -52,7 +52,7 @@ export function targetFromExit(exit) {
   };
 }
 
-export function createProtectionService({ stateDir, runtime, browserCloak, currentZone, setZone, restoreTimezone, canTest, detectExit, localGuard, tun, claudeLocaleSettings, sessionMonitor, platform = process.platform, authToken = null, defaultOrigin = null, gatewayRequest, onTunDropped = null } = {}) {
+export function createProtectionService({ stateDir, runtime, browserCloak, currentZone, setZone, restoreTimezone, canTest, detectExit, localGuard, tun, claudeLocaleSettings, sessionMonitor, platform = process.platform, authToken = null, defaultOrigin = null, gatewayRequest, onTunDropped = null, readPolicy = readExitPolicy, recordCircuitBreak = recordExitCircuitBreak } = {}) {
   const resolveOrigin = (explicitOrigin) => {
     if (explicitOrigin) return explicitOrigin;
     if (typeof defaultOrigin === 'function') return defaultOrigin() || 'http://localhost:3000';
@@ -72,8 +72,17 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   const policyFile = path.join(stateDir, 'environment-policy.json');
   let browserIssues = [];
   let guardError = null;
+  let guardErrorVersion = 0;
+  const setGuardError = (nextError) => {
+    guardError = nextError;
+    guardErrorVersion++;
+  };
   let guardPending = true;
   let guardArmed = false;
+  let circuitBreakActive = false;
+  let unpersistedCircuitBreak = false;
+  let circuitBreakInFlight = 0;
+  let circuitBreakEpoch = 0;
   let engagePromise = null;
   let tunnelCheck;
   let tunnelRecoveryVersion;
@@ -92,7 +101,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   const releaseGuard = async (options) => {
     releaseEpoch++;
     guardArmed = false;
-    try { await localGuard?.release(options); guardError = null; }
+    try { await localGuard?.release(options); setGuardError(null); }
     catch (error) { throw new Error('本地防误连放行失败：' + error.message, { cause: error }); }
   };
   const engageGuard = (options) => {
@@ -124,10 +133,10 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
         await localGuard?.engage(nextOptions);
         const applied = Boolean(nextOptions.canEngage());
         if (applied) guardArmed = true;
-        if (myReleaseEpoch === releaseEpoch) guardError = null;
+        if (myReleaseEpoch === releaseEpoch) setGuardError(null);
         return { skipped: !applied };
       } catch (error) {
-        if (myReleaseEpoch === releaseEpoch) guardError = error.message;
+        if (myReleaseEpoch === releaseEpoch) setGuardError(error.message);
         throw error;
       } finally {
         if (engagePromise === current) {
@@ -493,35 +502,110 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     return resumed;
   };
   session.triggerExitCircuitBreak = async (evaluation, { closeBrowser = false, stopSession = true } = {}) => {
-    const reason = evaluation?.reason || '检测到出口偏离锚点或命中中国大陆网段，已触发硬熔断。';
-    session.event(`出口硬熔断：${reason}`);
-    await recordExitCircuitBreak(stateDir, evaluation || { violation: 'drift', reason }).catch(() => {});
-    const tasks = [
-      engageGuardSafely('出口硬熔断'),
-      localGuard?.blockProxy?.(),
-      sessionMonitor?.recordCircuitBreak?.(evaluation || { violation: 'drift', reason })?.catch?.(() => {}),
-    ];
-    if (closeBrowser) {
-      tasks.push(runtime?.close?.().catch?.(() => {}));
+    circuitBreakInFlight++;
+    const myTriggerEpoch = ++circuitBreakEpoch;
+    circuitBreakActive = true;
+    try {
+      const reason = evaluation?.reason || '检测到出口偏离锚点或命中中国大陆网段，已触发硬熔断。';
+      session.event(`出口硬熔断：${reason}`);
+      let persistFailed = false;
+      await recordCircuitBreak(stateDir, evaluation || { violation: 'drift', reason }).catch(() => {
+        persistFailed = true;
+        unpersistedCircuitBreak = true;
+      });
+      const tasks = [
+        engageGuardSafely('出口硬熔断'),
+        localGuard?.blockProxy?.(),
+        sessionMonitor?.recordCircuitBreak?.(evaluation || { violation: 'drift', reason })?.catch?.(() => {}),
+      ];
+      if (closeBrowser) {
+        tasks.push(runtime?.close?.().catch?.(() => {}));
+      }
+      const [engaged] = await Promise.all(tasks);
+      if (!engaged.ok && engaged.skipped) {
+        const skippedIssue = '出口硬熔断时防误连合闸被跳过，请立即检查通道门禁状态。';
+        session.event(skippedIssue);
+        session.updateIssues([...(session.state.issues ?? []), skippedIssue]);
+      }
+      if (stopSession && session.state.enabled) {
+        await session.stop({ preserveIntent: false }).catch(() => {});
+      }
+      let policy;
+      try {
+        policy = await readPolicy(stateDir);
+      } catch (readErr) {
+        unpersistedCircuitBreak = true;
+        circuitBreakActive = true;
+        throw readErr;
+      }
+      if (persistFailed || !policy?.circuitBreak?.active) {
+        unpersistedCircuitBreak = true;
+      } else if (myTriggerEpoch === circuitBreakEpoch) {
+        unpersistedCircuitBreak = false;
+      }
+      if (circuitBreakInFlight === 1 && myTriggerEpoch === circuitBreakEpoch) {
+        circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
+      }
+      circuitBreakEpoch++;
+      return policy;
+    } finally {
+      if (circuitBreakInFlight === 1) circuitBreakEpoch++;
+      circuitBreakInFlight--;
     }
-    const [engaged] = await Promise.all(tasks);
-    if (!engaged.ok && engaged.skipped) {
-      const skippedIssue = '出口硬熔断时防误连合闸被跳过，请立即检查通道门禁状态。';
-      session.event(skippedIssue);
-      session.updateIssues([...(session.state.issues ?? []), skippedIssue]);
-    }
-    if (stopSession && session.state.enabled) {
-      await session.stop({ preserveIntent: false }).catch(() => {});
-    }
-    return readExitPolicy(stateDir);
   };
-  session.getExitPolicy = () => readExitPolicy(stateDir);
-  session.updateExitPolicy = (patch) => updateExitPolicySettings(stateDir, patch);
-  session.confirmExitAnchor = (exit) => confirmExitAnchor(stateDir, exit);
+  session.getExitPolicy = async () => {
+    const epochBefore = circuitBreakEpoch;
+    try {
+      const policy = await readPolicy(stateDir);
+      if (circuitBreakInFlight === 0 && epochBefore === circuitBreakEpoch) {
+        circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
+      }
+      return policy;
+    } catch (error) {
+      circuitBreakActive = true;
+      throw error;
+    }
+  };
+  session.updateExitPolicy = async (patch) => {
+    const epochBefore = circuitBreakEpoch;
+    const policy = await updateExitPolicySettings(stateDir, patch);
+    if (epochBefore === circuitBreakEpoch) {
+      circuitBreakEpoch++;
+      if (!policy?.circuitBreak?.active && patch?.circuitBreak && typeof patch.circuitBreak === 'object') {
+        unpersistedCircuitBreak = false;
+      }
+      if (circuitBreakInFlight === 0) {
+        circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
+      }
+    }
+    return policy;
+  };
+  session.confirmExitAnchor = async (exit) => {
+    const epochBefore = circuitBreakEpoch;
+    const policy = await confirmExitAnchor(stateDir, exit);
+    if (epochBefore === circuitBreakEpoch) {
+      circuitBreakEpoch++;
+      if (!policy?.circuitBreak?.active) {
+        unpersistedCircuitBreak = false;
+      }
+      if (circuitBreakInFlight === 0) {
+        circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
+      }
+    }
+    return policy;
+  };
+  session.isCircuitBreakActive = () => circuitBreakActive || circuitBreakInFlight > 0;
   session.refreshBrowser = report => {
     const remaining = session.report().issues.filter(issue => !browserIssues.includes(issue));
     browserIssues = browserErrors(report);
     session.updateIssues([...remaining, ...browserIssues]);
+  };
+  session.getGuardErrorVersion = () => guardErrorVersion;
+  session.clearGuardError = (expectedVersion = null) => {
+    if (expectedVersion === null || expectedVersion === guardErrorVersion) {
+      guardError = null;
+      guardErrorVersion++;
+    }
   };
   return session;
 }
