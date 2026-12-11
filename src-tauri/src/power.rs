@@ -180,6 +180,8 @@ fn platform_loop() {
         ) -> i32;
         fn IOPMAssertionRelease(id: u32) -> i32;
     }
+    // Apple IOKit kIOPMAssertionLevelOn == 255 (1 is kIOPMAssertionLevelOff == 0 vs 255).
+    const K_IOPM_ASSERTION_LEVEL_ON: u32 = 255;
     let mut assertion = None;
     loop {
         let active = ACTIVE.load(Ordering::SeqCst);
@@ -190,7 +192,7 @@ fn platform_loop() {
             if unsafe {
                 IOPMAssertionCreateWithName(
                     kind.as_concrete_TypeRef(),
-                    1,
+                    K_IOPM_ASSERTION_LEVEL_ON,
                     name.as_concrete_TypeRef(),
                     &mut id,
                 )
