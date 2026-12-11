@@ -36,7 +36,39 @@ export class DesktopLauncher {
     this.resolveExistingProfile = resolveExistingProfile;
     this.state = 'idle';
     this.error = null;
+    this.stopping = false;
+    this.stopPromise = null;
+    this.localeRestorePromise = null;
+    this.relayClosePromises = new Map();
+    this.pendingRelayCloses = new Set();
     this.localeProfile = new DesktopLocale(stateDir);
+  }
+  _cleanupRelay(expectedRelay) {
+    if (!expectedRelay) return Promise.resolve();
+    if (this.relay === expectedRelay) {
+      this.relay = null;
+      this.gatewayUrl = null;
+    }
+    if (!this.relayClosePromises.has(expectedRelay)) {
+      const closePromise = Promise.resolve()
+        .then(() => expectedRelay.close())
+        .catch(() => {})
+        .finally(() => {
+          this.relayClosePromises.delete(expectedRelay);
+          this.pendingRelayCloses.delete(closePromise);
+        });
+      this.relayClosePromises.set(expectedRelay, closePromise);
+      this.pendingRelayCloses.add(closePromise);
+    }
+    return this.relayClosePromises.get(expectedRelay);
+  }
+  _restoreLocaleOnce() {
+    if (!this.localeRestorePromise) {
+      this.localeRestorePromise = Promise.resolve()
+        .then(() => this.localeProfile.restore())
+        .finally(() => { this.localeRestorePromise = null; });
+    }
+    return this.localeRestorePromise;
   }
   dropDirectConnections() {
     if (this.relay?.snapshot?.().mode === 'direct') {
@@ -57,6 +89,10 @@ export class DesktopLauncher {
     this.state = 'starting'; this.error = null;
     let relay;
     try {
+      if (this.stopPromise) await this.stopPromise.catch(() => {});
+      if (this.localeRestorePromise) await this.localeRestorePromise.catch(() => {});
+      if (this.pendingRelayCloses.size > 0) await Promise.all([...this.pendingRelayCloses]);
+      if (this.closed) throw new Error('应用正在退出，请重新打开 EnvGuardCC。');
       const executable = await this.findExecutable();
       if (this.platform === 'darwin') {
         const resources = applicationResources(executable);
@@ -131,7 +167,11 @@ export class DesktopLauncher {
         if (this.child !== child) return;
         this.child = null;
         this.state = 'exited';
-        void relay.close();
+        this.startedAt = null;
+        void this._cleanupRelay(relay);
+        if (!this.stopping) {
+          void this._restoreLocaleOnce().catch(() => {});
+        }
       });
       await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
       // A singleton handoff or rejected startup often exits immediately. Never report it as a managed session.
@@ -148,25 +188,39 @@ export class DesktopLauncher {
     } catch (error) {
       this.state = 'failed'; this.error = error.message;
       if (this.child?.exitCode !== null || !this.child?.pid) this.child = null;
-      await relay?.close();
-      await this.localeProfile.restore();
+      await this._cleanupRelay(relay);
+      if (!this.child && !this.stopping) {
+        await this._restoreLocaleOnce().catch(() => {});
+      }
       throw error;
     }
   }
-  async stop() {
-    await this.pending?.catch(() => {});
-    await stopManagedProcess(this.child);
-    try { await this.localeProfile.restore(); }
-    finally {
-      await this.relay?.close();
-      this.child = null;
-      this.relay = null;
-      this.gatewayUrl = null;
-      this.startedAt = null;
-      this.state = 'idle';
-      this.error = null;
-    }
-    return this.snapshot();
+  stop() {
+    if (this.stopPromise) return this.stopPromise;
+    this.stopping = true;
+    const run = (async () => {
+      try {
+        await this.pending?.catch(() => {});
+        await stopManagedProcess(this.child);
+        try { await this._restoreLocaleOnce(); }
+        finally {
+          await this._cleanupRelay(this.relay);
+          if (this.pendingRelayCloses.size > 0) await Promise.all([...this.pendingRelayCloses]);
+          this.child = null;
+          this.relay = null;
+          this.gatewayUrl = null;
+          this.startedAt = null;
+          this.state = 'idle';
+          this.error = null;
+        }
+        return this.snapshot();
+      } finally {
+        this.stopping = false;
+        this.stopPromise = null;
+      }
+    })();
+    this.stopPromise = run;
+    return run;
   }
   close() {
     this.closed = true;

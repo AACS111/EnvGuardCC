@@ -522,7 +522,13 @@ export class EnvironmentRuntime {
     this.enabled = true;
     await mkdir(this.stateDir, { recursive: true });
     const file = path.join(this.stateDir, "environment-policy.json");
-    await writeFile(file + ".tmp", JSON.stringify(this.policy), { mode: 0o600 }); await rename(file + ".tmp", file);
+    const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    try {
+      await writeFile(tmp, JSON.stringify(this.policy), { mode: 0o600 });
+      await rename(tmp, file);
+    } finally {
+      await rm(tmp, { force: true }).catch(() => {});
+    }
     const results = await Promise.all(kinds.map(async (kind) => {
       try {
         if (!["web", "desktop"].includes(kind)) throw new Error("不支持的执行环境");

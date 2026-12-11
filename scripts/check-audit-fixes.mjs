@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -1099,4 +1099,58 @@ test('Round-4 回归: 直连中继/网关在 TUN 非就绪时 fail-closed、Work
   assert.equal(validateClashTargetGroup('DIRECT').valid, false);
   assert.equal(validateClashTargetGroup('reject').valid, false);
   assert.equal(validateClashTargetGroup('DIRECT', { locale: 'en' }).valid, false);
+});
+
+test('Batch-3 回归: claude-gateway 多实例隔离 cloak 状态且 saveMetadataScrubSettings 在 rename 失败时清理 .tmp', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'egcc-batch3-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const { saveMetadataScrubSettings } = await import('./metadata-scrubber.mjs');
+  const prevCloak = setCloak(true);
+  t.after(() => setCloak(prevCloak.enabled));
+
+  const profileA = path.join(dir, 'profile-a.json');
+  const profileB = path.join(dir, 'profile-b.json');
+  const gwA = createGateway({ profileFile: profileA, stateDir: dir });
+  const gwB = createGateway({ profileFile: profileB, stateDir: dir });
+  await Promise.all([
+    new Promise((resolve) => gwA.listen(0, '127.0.0.1', resolve)),
+    new Promise((resolve) => gwB.listen(0, '127.0.0.1', resolve)),
+  ]);
+  t.after(async () => {
+    gwA.closeAllConnections?.();
+    gwB.closeAllConnections?.();
+    await Promise.all([
+      new Promise((resolve) => gwA.close(resolve)),
+      new Promise((resolve) => gwB.close(resolve)),
+    ]);
+  });
+
+  const urlA = `http://127.0.0.1:${gwA.address().port}`;
+  const urlB = `http://127.0.0.1:${gwB.address().port}`;
+  const headers = { Origin: 'http://localhost:3000', 'X-CheckCC-Client': 'gateway-ui', 'Content-Type': 'application/json' };
+  const offRes = await fetch(`${urlA}/__checkcc/cloak`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ enabled: false }),
+  });
+  assert.equal(offRes.status, 200);
+  assert.equal(gwA.cloakState().enabled, false);
+  assert.equal(gwB.cloakState().enabled, true);
+  const statusB = await (await fetch(`${urlB}/__checkcc/status`, { headers })).json();
+  assert.equal(statusB.metadataScrub.enabled, true);
+
+  // Module-level setCloak still propagates backward-compatibly
+  setCloak(false);
+  assert.equal(gwB.cloakState().enabled, false);
+  setCloak(true);
+  assert.equal(gwA.cloakState().enabled, true);
+  assert.equal(gwB.cloakState().enabled, true);
+
+  // Simulate rename failure by making target metadata-scrub-settings.json a directory -> .tmp must be cleaned
+  const scrubDir = path.join(dir, 'scrub-tmp-dir');
+  await mkdir(path.join(scrubDir, 'metadata-scrub-settings.json'), { recursive: true });
+  await assert.rejects(saveMetadataScrubSettings(scrubDir, { autoClipboard: true }));
+  const leftovers = (await readdir(scrubDir)).filter((f) => f.endsWith('.tmp'));
+  assert.deepEqual(leftovers, []);
 });

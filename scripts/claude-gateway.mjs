@@ -99,6 +99,7 @@ export function safeHeaders(headers) {
 
 // 模拟保护默认开启；开启时才把语言/区域声明改写为出口目标值，关闭时原样转发。
 const cloaked = { enabled: true, updatedAt: null };
+const gatewayInstances = new Set();
 
 export function cloakState() {
   return { enabled: cloaked.enabled, updatedAt: cloaked.updatedAt };
@@ -108,6 +109,11 @@ export function setCloak(enabled) {
   if (typeof enabled !== "boolean") throw new Error("INVALID_CLOAK_STATE");
   cloaked.enabled = enabled;
   cloaked.updatedAt = new Date().toISOString();
+  for (const ref of [...gatewayInstances]) {
+    const srv = ref.deref();
+    if (!srv) gatewayInstances.delete(ref);
+    else srv.setCloak(enabled, cloaked.updatedAt);
+  }
   return cloakState();
 }
 
@@ -147,6 +153,14 @@ function isLoopbackHost(hostname) {
 export function createGateway({ upstreamBase = "https://api.anthropic.com", profileFile = defaultProfile, stateDir = defaultStateDir, collect = collectNetworkDiagnostics, cacheMs = 15000, updates = createUpdateChecker(), subscriptions = createSubscriptionLoader(), authToken = null, allowedOrigin = null, isTunReady = () => false, canForwardDirect = isTunReady, selectProxy = null } = {}) {
   const upstream = new URL(upstreamBase);
   if (!["http:", "https:"].includes(upstream.protocol) || upstream.username || upstream.password || upstream.search || upstream.hash) throw new Error("CHECKCC_UPSTREAM 必须是无凭证、无查询参数的 HTTP(S) 地址。");
+  const instanceCloak = { enabled: cloaked.enabled, updatedAt: cloaked.updatedAt };
+  const getInstanceCloak = () => ({ enabled: instanceCloak.enabled, updatedAt: instanceCloak.updatedAt });
+  const setInstanceCloak = (enabled, updatedAt = new Date().toISOString()) => {
+    if (typeof enabled !== "boolean") throw new Error("INVALID_CLOAK_STATE");
+    instanceCloak.enabled = enabled;
+    instanceCloak.updatedAt = updatedAt;
+    return getInstanceCloak();
+  };
   const probeTargets = new Map();
   const simulation = createSimulationRunner({ messageProbe: () => probeLiveGateway(server, probeTargets) });
   let updatingOptimization = false;
@@ -235,7 +249,7 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
           const signalId = new URL(rawPath, "http://localhost").searchParams.get("signal");
           if (!PROBE_SIGNAL_IDS.includes(signalId)) return sendJson(response, 400, { error: "该项目不是模拟测试点。" });
           const profile = await loadProfile(profileFile);
-          const cloak = cloakState();
+          const cloak = getInstanceCloak();
           if (!profile || !cloak.enabled) return sendJson(response, 409, { error: "请先配置并开启网关。" });
           const messageProbe = await probeLiveGateway(server, probeTargets);
           const expectedLanguage = profile.language === "en" ? "en-US" : profile.language;
@@ -247,7 +261,7 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
           if (!["GET", "POST"].includes(request.method)) return sendJson(response, 405, { error: "自检接口仅支持 GET/POST。" });
           let profile = null;
           try { profile = await loadProfile(profileFile); } catch { return sendJson(response, 409, { error: "出口配置无效，请重新配置。" }); }
-          const context = { profile, cloak: cloakState() };
+          const context = { profile, cloak: getInstanceCloak() };
           if (request.method === "GET") return sendJson(response, 200, simulation.snapshot(context));
           if (!profile || !context.cloak.enabled) return sendJson(response, 409, { error: "请先开启优化，再执行本地自检。" });
           return sendJson(response, 202, await simulation.start(context));
@@ -286,7 +300,7 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
           try { profile = await loadProfile(profileFile); }
           catch { if (value.enabled) return sendJson(response, 409, { error: "出口配置无效，请重新识别出口后开启。" }); }
           if (value.enabled && !profile) return sendJson(response, 409, { error: "尚未配置出口地区，请重新识别出口后开启。" });
-          return sendJson(response, 200, { cloak: { ...setCloak(value.enabled), target: profile } });
+          return sendJson(response, 200, { cloak: { ...setInstanceCloak(value.enabled), target: profile } });
           } finally { updatingOptimization = false; }
         }
         if (request.method !== "GET") return sendJson(response, 405, { error: "诊断接口仅允许 GET/POST。" });
@@ -312,11 +326,11 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
             ? { mode: "unavailable", source: status.source, address: null, detail: blockedRoute ? directBlockedMessage : status.detail }
             : route.info,
           proxyEnvironmentDetected: Boolean(process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY || process.env.https_proxy || process.env.http_proxy || process.env.all_proxy),
-          previewHeaders: safeHeaders(buildHeaders({}, profile, cloaked.enabled)), lastRequest, lastFailure, clues: lastClues,
+          previewHeaders: safeHeaders(buildHeaders({}, profile, instanceCloak.enabled)), lastRequest, lastFailure, clues: lastClues,
           // 声明面自洽情况：只报事实，不参与打分；矛盾时用户能直接看见是哪一项。
           headerAlignment: lastRequest ? headerConsistency(lastRequest.headers) : null,
-          cloak: { ...cloakState(), enabled: cloaked.enabled && Boolean(profile), target: profile },
-          metadataScrub: { ...metadataScrub, enabled: cloaked.enabled },
+          cloak: { ...getInstanceCloak(), enabled: instanceCloak.enabled && Boolean(profile), target: profile },
+          metadataScrub: { ...metadataScrub, enabled: instanceCloak.enabled },
         };
         if (pathname === "/__checkcc/diagnostics") {
           const signalId = new URL(rawPath, "http://localhost").searchParams.get("signal");
@@ -351,7 +365,7 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
       const target = new URL(forwardingUpstream.href.replace(/\/$/, "") + rawPath);
       // Fixed upstream: the request URL cannot select a different destination.
       if (target.origin !== forwardingUpstream.origin) return sendJson(response, 400, { error: "上游地址不匹配。" });
-      const headers = buildHeaders(request.headers, profile, cloaked.enabled);
+      const headers = buildHeaders(request.headers, profile, instanceCloak.enabled);
       // 本地模拟接收端需要 x-checkcc-target-locale 来验证区域改写确实生效；真实上游不需要且不能收到。
       const outbound = isSimulation ? headers : wireHeaders(headers);
       const isClaudeRequest = !isSimulation && request.method === "POST" && /\/v1\/messages\/?$/.test(target.pathname);
@@ -371,7 +385,7 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
       const direct = !isSimulation && isDirectRoute(target, transport);
       const directDisallowed = () => direct && !canForwardDirect?.();
       if (directDisallowed()) return rejectDirect(response);
-      if (!isSimulation && profile && cloaked.enabled) rewrites += 1;
+      if (!isSimulation && profile && instanceCloak.enabled) rewrites += 1;
 
       const forward = () => {
         const proxy = transportRequest(target, { method: request.method, headers: outbound, signal: AbortSignal.timeout(120000), ...(direct ? { agent: false } : {}) }, (upstreamResponse) => {
@@ -405,7 +419,7 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
       const declaredLength = Number(request.headers["content-length"] ?? 0);
       const maxScrubBodyBytes = 32 * 1024 * 1024;
       const shouldInspectBody = isClaudeRequest
-        && cloaked.enabled
+        && instanceCloak.enabled
         && contentType.includes("application/json")
         && !contentEncoding
         && (!Number.isFinite(declaredLength) || declaredLength <= maxScrubBodyBytes);
@@ -505,12 +519,18 @@ export function createGateway({ upstreamBase = "https://api.anthropic.com", prof
       else response.destroy();
     }
   });
+  server.cloakState = getInstanceCloak;
+  server.setCloak = setInstanceCloak;
+  const gatewayRef = new WeakRef(server);
+  gatewayInstances.add(gatewayRef);
   server.dropDirectConnections = () => {
     for (const request of directRequests) {
       request.destroy(Object.assign(new Error("TUN route lost"), { code: "TUN_NOT_READY" }));
     }
   };
-  server.on("close", () => simulation.dispose());
+  server.on("close", () => {
+    simulation.dispose();
+  });
   return server;
 }
 

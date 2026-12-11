@@ -3,7 +3,7 @@
 // 作为本机 EnvGuardCC 账号登录/注册，并完整展示 Google 返回的身份与协议字段。
 // 遵循开源原则：不硬编码任何私有凭据，凭据来自环境变量或用户本机配置。
 import http from "node:http";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -157,9 +157,13 @@ async function readJsonFile(filePath) {
 
 async function writeJsonFile(filePath, value) {
   await mkdir(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp`;
-  await writeFile(tmp, JSON.stringify(value, null, 2), { mode: 0o600 });
-  await rename(tmp, filePath);
+  const tmp = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify(value, null, 2), { mode: 0o600 });
+    await rename(tmp, filePath);
+  } finally {
+    await rm(tmp, { force: true }).catch(() => {});
+  }
 }
 
 export function createGoogleOAuthService({
