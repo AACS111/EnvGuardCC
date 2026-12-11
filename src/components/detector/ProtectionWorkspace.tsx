@@ -34,6 +34,7 @@ import { proxyPort } from '@/detection/external-proxy';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { SignalView } from '@/detection/client-engine';
 import { windowsTimezoneFor, type ExitGeo, type ExitTarget } from '@/detection/exit-geo';
+import { copyText } from '@/detection/local-helper';
 import type { ProtectionReport } from '@/detection/protection';
 import { formatMonitorDuration, generateHealthReport, resetSessionMonitorHistory, type HealthReportResponse, type SessionMonitorSnapshot } from '@/detection/session-monitor';
 import type { LocaleCode } from '@/i18n/messages';
@@ -48,6 +49,7 @@ type Props = {
   filter: string; search: string; onFilter: (value: string) => void; onSearch: (value: string) => void;
   onToggle: () => void; onStop: () => void; onMonitor: (enabled: boolean, intervalMs: number) => void; onRefresh: () => void; onRepair?: () => void; onSelect: (id: string) => void;
   onEnableTun: () => Promise<unknown>;
+  onRepairHosts?: () => Promise<unknown>;
   proxyAddress: string | null;
   onProxyAddress: (address: string | null) => void;
   onProxyChanged: () => void;
@@ -57,18 +59,42 @@ type Props = {
 };
 type WorkspaceNotice = { id: string; message: string; tone: 'info' | 'warning' | 'error'; action?: { label: string; onClick: () => void } };
 
-function TunAlert({ tun, busy, text, onEnable, onReady }: {
-  tun: NonNullable<ProtectionReport['tun']>; busy: boolean;
-  text: (cn: string, en: string) => string; onEnable: () => Promise<unknown>; onReady: () => void;
+function TunAlert({ tun, hostsHealth, busy, text, onEnable, onRepairHosts, onReady }: {
+  tun: NonNullable<ProtectionReport['tun']>;
+  hostsHealth?: ProtectionReport['hostsHealth'];
+  busy: boolean;
+  text: (cn: string, en: string) => string;
+  onEnable: () => Promise<unknown>;
+  onRepairHosts?: () => Promise<unknown>;
+  onReady: () => void;
 }) {
   const [enabling, setEnabling] = useState(false);
+  const [repairing, setRepairing] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [failure, setFailure] = useState('');
+  useEffect(() => () => {
+    if (copyTimer.current) clearTimeout(copyTimer.current);
+  }, []);
   const checking = tun.state === 'checking';
+  const guardMsg = tun.guardError || '';
+  const isSecuritySoftware = hostsHealth?.lockReason === 'security_software'
+    || hostsHealth?.errorCode === 'HOSTS_LOCKED_BY_SECURITY_SOFTWARE'
+    || (/\bhosts\b|写入\s*hosts/i.test(guardMsg) && /HOSTS_LOCKED_BY_SECURITY_SOFTWARE|写入\s*hosts\s*失败.*(?:被安全软件锁定|拒绝访问|Access(?: is)? Denied)|EACCES|EPERM/i.test(guardMsg));
+  const hasResidualHosts = !tun.guardPending && Boolean(hostsHealth?.hasResidualBlock || hostsHealth?.hasDuplicateBlock);
+  const hasReadError = Boolean(hostsHealth?.readError);
+  const canRepairHosts = Boolean(onRepairHosts && (hasResidualHosts || hasReadError || isSecuritySoftware || /\bhosts\b|写入\s*hosts/i.test(guardMsg)));
+  const hostsPath = hostsHealth?.path || 'C:\\Windows\\System32\\drivers\\etc\\hosts';
   const title = enabling ? text('正在开启虚拟网卡并复检', 'Enabling TUN and checking routes')
-    : checking ? text('正在检查虚拟网卡路由', 'Checking TUN routing')
-    : tun.state === 'missing' ? text('虚拟网卡未开启或尚未接管路由', 'TUN is off or does not have an active route')
-      : tun.state === 'error' ? text('无法确认虚拟网卡路由', 'Could not verify TUN routing')
-        : text('本地防误连拦截未完整生效', 'Local blocking is incomplete');
+    : repairing ? text('正在修复 hosts 与防火墙状态', 'Repairing hosts and firewall state')
+      : checking ? text('正在检查虚拟网卡路由', 'Checking TUN routing')
+        : isSecuritySoftware ? text('hosts 写入被安全软件或系统权限阻止', 'hosts write blocked by security software or permissions')
+          : tun.guardError ? text('本地防误连拦截未完整生效', 'Local blocking is incomplete')
+            : hasResidualHosts ? text('检测到 hosts 存在残留或重复拦截规则', 'Leftover or duplicate EnvGuardCC rules detected in hosts')
+              : hasReadError ? text('无法读取 hosts 文件状态', 'Unable to inspect hosts file')
+                : tun.state === 'missing' ? text('虚拟网卡未开启或尚未接管路由', 'TUN is off or does not have an active route')
+                : tun.state === 'error' ? text('无法确认虚拟网卡路由', 'Could not verify TUN routing')
+                  : text('本地防误连拦截未完整生效', 'Local blocking is incomplete');
   const enable = async () => {
     setFailure('');
     setEnabling(true);
@@ -76,17 +102,59 @@ function TunAlert({ tun, busy, text, onEnable, onReady }: {
     catch (error) { setFailure(error instanceof Error ? error.message : String(error)); }
     finally { setEnabling(false); }
   };
-  const tone = checking || enabling ? 'info' : 'error';
+  const repairHosts = async () => {
+    if (!onRepairHosts) return;
+    setFailure('');
+    setRepairing(true);
+    try { await onRepairHosts(); onReady(); }
+    catch (error) { setFailure(error instanceof Error ? error.message : String(error)); }
+    finally { setRepairing(false); }
+  };
+  const copyHostsPath = async () => {
+    if (await copyText(hostsPath)) {
+      setCopiedPath(true);
+      if (copyTimer.current) clearTimeout(copyTimer.current);
+      copyTimer.current = setTimeout(() => setCopiedPath(false), 2000);
+    }
+  };
+  const showTunEnable = !checking && tun.state !== 'ready';
+  const tone = checking || enabling || repairing ? 'info' : 'error';
   return <div className="workspace-notices" data-tone={tone}>
     <div className="workspace-alert workspace-tun-alert" data-tone={tone}>
       <p role={tone === 'info' ? 'status' : 'alert'}>
         <strong>{title}</strong><br />
-        {tun.guardError ? text(`本机拦截设置失败：${tun.guardError}`, `Local blocking could not be configured: ${tun.guardError}`)
-          : text('Claude 等受保护站点需要虚拟网卡和环境防护同时开启。', 'Protected sites such as Claude require both TUN and environment protection.')}
-        {!tun.guardError && tun.state === 'error' && tun.error && <><br />{text(`诊断详情：${tun.error}`, `Details: ${tun.error}`)}</>}
+        {isSecuritySoftware
+          ? text(
+              `${guardMsg || '写入 hosts 被安全软件（如火绒/360）拦截。'} 请在安全软件中放行修改或在可信区添加路径后点击重试（${hostsPath}）。`,
+              `${guardMsg || 'Modifying hosts was blocked by security software.'} Allow the change in your security software and retry (${hostsPath}).`,
+            )
+          : tun.guardError
+            ? text(`本机拦截设置失败：${tun.guardError}`, `Local blocking could not be configured: ${tun.guardError}`)
+            : hasResidualHosts
+              ? text(
+                  `检测到 ${hostsPath} 仍残留或重复存在 EnvGuardCC 拦截条目${hostsHealth?.readOnly ? '且文件为只读属性' : ''}，可能影响正常访问或配置同步。`,
+                  `Leftover or duplicate EnvGuardCC entries remain in ${hostsPath}${hostsHealth?.readOnly ? ' (read-only)' : ''}.`,
+                )
+              : hasReadError
+                ? text(
+                    `无法读取 ${hostsPath}（${hostsHealth?.readError}），请检查安全软件拦截或权限后重试修复。`,
+                    `Failed to read ${hostsPath} (${hostsHealth?.readError}). Check permissions or security software and retry repair.`,
+                  )
+              : text('Claude 等受保护站点需要虚拟网卡和环境防护同时开启。', 'Protected sites such as Claude require both TUN and environment protection.')}
+        {!tun.guardError && !hasResidualHosts && !hasReadError && tun.state === 'error' && tun.error && <><br />{text(`诊断详情：${tun.error}`, `Details: ${tun.error}`)}</>}
         {failure && <><br />{failure}</>}
       </p>
-      {!checking && tun.state !== 'ready' && <button type="button" className="workspace-alert__action" disabled={busy || enabling} aria-busy={enabling} onClick={() => void enable()}>{enabling ? text('正在开启并复检…', 'Enabling and checking…') : text('一键开启虚拟网卡', 'Enable TUN')}</button>}
+      {(canRepairHosts || showTunEnable) && <div className="workspace-proxy-actions" style={{ margin: 0 }}>
+        {canRepairHosts && <button type="button" className="workspace-alert__action" disabled={busy || repairing} aria-busy={repairing} onClick={() => void repairHosts()}>
+          {repairing ? text('正在修复 hosts…', 'Repairing hosts…') : isSecuritySoftware ? text('放行后重试修复', 'Retry Hosts Repair') : text('一键修复 hosts', 'Repair hosts')}
+        </button>}
+        {isSecuritySoftware && <button type="button" className="repair-button" onClick={() => void copyHostsPath()}>
+          {copiedPath ? text('已复制 hosts 路径', 'Path Copied') : text('复制 hosts 路径', 'Copy hosts path')}
+        </button>}
+        {showTunEnable && <button type="button" className="workspace-alert__action" disabled={busy || enabling} aria-busy={enabling} onClick={() => void enable()}>
+          {enabling ? text('正在开启并复检…', 'Enabling and checking…') : text('一键开启虚拟网卡', 'Enable TUN')}
+        </button>}
+      </div>}
     </div>
   </div>;
 }
@@ -546,7 +614,7 @@ export function ProtectionWorkspace(props: Props) {
     </aside>
     <div ref={mainScrollRef} className="workspace-main">
       <div ref={contentScrollRef} className="workspace-content">
-        {tun && (tunUnavailable || tun.guardError) && <TunAlert tun={tun} busy={busy} text={text} onEnable={props.onEnableTun} onReady={() => requestAnimationFrame(() => powerButton.current?.focus())} />}
+        {(tunUnavailable || tun?.guardError || (!tun?.guardPending && (report?.hostsHealth?.hasResidualBlock || report?.hostsHealth?.hasDuplicateBlock || report?.hostsHealth?.readError))) && <TunAlert tun={tun ?? { state: 'ready', guardError: null }} hostsHealth={report?.hostsHealth ?? null} busy={busy} text={text} onEnable={props.onEnableTun} onRepairHosts={props.onRepairHosts} onReady={() => requestAnimationFrame(() => powerButton.current?.focus())} />}
         {connected && exitPolicy?.circuitBreak?.active && (
           <div className="workspace-alert" data-tone="error" role="alert" style={{ marginBottom: 12 }}>
             <strong>{text('出口硬熔断已触发（防误连已自动合闸）', 'Exit Circuit Breaker Tripped (Local Guard Engaged)')}</strong>

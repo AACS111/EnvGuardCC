@@ -12,7 +12,7 @@ import { mergePointSignals, mergePointCheckSignals, requestSignalSimulation } fr
 import { signalPolicy, signalTestKind } from "@/detection/signal-policy";
 import { activeRuntimePolicy, synchronizeBrowserCloak, watchBrowserCloak, type BrowserCloakExecution } from "@/detection/environment-runtime";
 import { installRuntimePolicy, restoreRuntimePolicy } from "@/detection/runtime-policy.mjs";
-import { protectionRequest } from "@/detection/protection";
+import { protectionRequest, repairLocalGuardHosts } from "@/detection/protection";
 import { fetchSessionMonitor, generateHealthReport, type SessionMonitorSnapshot } from "@/detection/session-monitor";
 import { isAppWindowHidden, subscribeAppVisibility } from "@/detection/page-visibility";
 import { proxyRequest } from "@/detection/external-proxy";
@@ -425,6 +425,7 @@ export function Detector({ locale = "zh" }: { locale?: LocaleCode }) {
       sessionMonitor={sessionMonitor}
       onGenerateHealthReport={handleGenerateHealthReport}
       onEnableTun={() => protection.act('enable-tun')}
+      onRepairHosts={async () => { await repairLocalGuardHosts(); await protection.refresh(); }}
       cards={<SignalTable signals={visibleSignals} browser={browserSignals} claude={claudeSignals} locale={locale} onSelect={setDetailSignalId} />} />
     {browserPickerOpen && <BrowserPickerDialog locale={locale} busy={transitioning} onClose={() => setBrowserPickerOpen(false)} onSaved={() => {}} onLink={async () => { await linkBrowser(); }} />}
     {detailSignal && <RepairDialog key={detailSignal.id} signal={detailSignal} browser={browserSignals.find((item) => item.id === detailSignal.id)} claude={claudeSignals.find((item) => item.id === detailSignal.id)} signals={allSignals} locale={locale} target={target} protectionEnabled={protection.report?.enabled} loading={loading || transitioning || cloakBusy || protection.report?.phase === "restart_required"} onClose={() => setDetailSignalId(null)} onRecheck={() => runSignal(detailSignal.id)} onRuntimeRecheck={runAll} onApplyGateway={(choice) => runSignal(detailSignal.id, choice)} />}

@@ -16,8 +16,11 @@ import {
   buildVerifiedElevatedLauncher,
   buildWindowsFirewallRules,
   buildWindowsFirewallScript,
+  buildWindowsHostsWriteScript,
+  classifyHostsError,
   createLocalGuard,
   createWindowsGuardWorkerClient,
+  formatPowerShellExecError,
   hasHostsBlock,
   runPowerShellScriptViaStdin,
 } from './local-guard.mjs';
@@ -1116,28 +1119,39 @@ test('Round-5 回归: Windows ReadOnly/Hidden hosts 与只读语言配置可正�
     const { windowsSystemExecutable } = await import('./windows-timezone.mjs');
     const attribExe = windowsSystemExecutable('attrib.exe');
 
-    // 1a. writeHostsFile clears +r +h on Windows
+    // 1a. writeHostsFile clears +r +h on Windows (both rewrite and attributesOnly)
     const wkHosts = path.join(dir, 'hosts-worker');
     await writeFile(wkHosts, '127.0.0.1 localhost\n', 'utf8');
     await execAsync(attribExe, ['+r', '+h', wkHosts], { windowsHide: true });
     await writeHostsFile(wkHosts, '127.0.0.1 localhost\n# updated\n');
     assert.match(await readFile(wkHosts, 'utf8'), /# updated/);
+    const { stat } = await import('node:fs/promises');
+    await execAsync(attribExe, ['+r', '+h', wkHosts], { windowsHide: true });
+    await writeHostsFile(wkHosts, '127.0.0.1 localhost\n# updated\n', { attributesOnly: true });
+    assert.equal(((await stat(wkHosts)).mode & 0o200) !== 0, true);
+    assert.match(await readFile(wkHosts, 'utf8'), /# updated/);
 
-    // 1b. Generated PowerShell script clears ReadOnly/Hidden before WriteAllBytes (tested via real PS 5.1)
+    // 1b. Generated pure hosts-write PowerShell script clears ReadOnly/Hidden before WriteAllBytes (zero firewall calls, tested via real PS 5.1)
     const psHosts = path.join(dir, 'hosts-ps');
     await writeFile(psHosts, '127.0.0.1 localhost\n', 'utf8');
     await execAsync(attribExe, ['+r', '+h', psHosts], { windowsHide: true });
-    const fullScript = buildWindowsFirewallScript({
-      action: 'release',
-      programs: [],
+    const hostsOnlyScript = buildWindowsHostsWriteScript({
       hostsPath: psHosts,
       hostsContent: '127.0.0.1 localhost\n# ps-cleared\n',
     });
-    const hostsBlockMatch = /(\$hostsPath =[\s\S]*?if \(\$egccHostsErr\) \{[^\r\n]*)/.exec(fullScript);
-    assert.ok(hostsBlockMatch);
-    const hostsOnlyScript = ['$ErrorActionPreference = "Stop"', hostsBlockMatch[1]].join('\r\n');
+    assert.doesNotMatch(hostsOnlyScript, /Remove-NetFirewallRule|New-NetFirewallRule|flushdns/);
     await runPowerShellScriptViaStdin(hostsOnlyScript);
     assert.match(await readFile(psHosts, 'utf8'), /# ps-cleared/);
+
+    // 1c. forceHostsWrite clears ReadOnly even when hosts content hash already matches
+    await execAsync(attribExe, ['+r', '+h', psHosts], { windowsHide: true });
+    const repairRoScript = buildWindowsHostsWriteScript({
+      hostsPath: psHosts,
+      hostsContent: '127.0.0.1 localhost\n# ps-cleared\n',
+      forceHostsWrite: true,
+    });
+    await runPowerShellScriptViaStdin(repairRoScript);
+    assert.equal(((await stat(psHosts)).mode & 0o200) !== 0, true);
   }
 
   // 2. DesktopLocale & ClaudeLocaleSettings handle ReadOnly existing files on Windows (atomic rename after chmod)
@@ -1160,7 +1174,7 @@ test('Round-5 回归: Windows ReadOnly/Hidden hosts 与只读语言配置可正�
   const workerDir = path.join(dir, 'worker-cli');
   const workerHosts = path.join(dir, 'hosts-sync');
   await writeFile(workerHosts, '127.0.0.1 localhost\n', 'utf8');
-  let alive = true;
+  let healthMode = 'alive';
   let capturedConfig = null;
   let exitLockCalls = 0;
   const fakePort = 45678;
@@ -1176,7 +1190,10 @@ test('Round-5 回归: Windows ReadOnly/Hidden hosts 与只读语言配置可正�
       await writeFile(cfg.infoFile, JSON.stringify({ port: fakePort, pid: process.pid }), 'utf8');
     },
     requestImpl: async ({ urlPath }) => {
-      if (urlPath === '/health') return alive ? { ok: true } : { ok: false, status: 500 };
+      if (urlPath === '/health') {
+        if (healthMode === 'econnreset') throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+        return healthMode === 'alive' ? { ok: true } : { ok: false, status: 500 };
+      }
       if (urlPath === '/exit-lock') { exitLockCalls++; return { ok: true }; }
       if (urlPath === '/apply') return { ok: true };
       return { ok: true };
@@ -1185,8 +1202,374 @@ test('Round-5 回归: Windows ReadOnly/Hidden hosts 与只读语言配置可正�
   await client.apply({ action: 'engage', programs: [], hostsContent: applyHostsBlock('') });
   assert.equal(capturedConfig?.lockOnExit, true);
   assert.equal(client.hasSession(), true);
-  alive = false;
+  // Transient ECONNRESET must NOT drop session or silently succeed in syncExitLock
+  healthMode = 'econnreset';
+  await assert.rejects(client.syncExitLock(false), /超时/);
+  assert.equal(client.hasSession(), true);
+  assert.equal(exitLockCalls, 0);
+  healthMode = 'dead';
   await client.syncExitLock(false);
   assert.equal(exitLockCalls, 0);
   assert.equal(client.hasSession(), false);
+
+  // 4. classifyHostsError, formatPowerShellExecError stack stripping, inspectHostsHealth & repairHosts + POST /local-guard
+  const psNoise = formatPowerShellExecError(
+    Object.assign(new Error('Command failed'), {
+      stderr: 'Windows 防火墙规则已生效，但写入 hosts 失败（可能被安全软件锁定）：对路径“C:\\Windows\\System32\\drivers\\etc\\hosts”的访问被拒绝。 所在位置 行:313 字符: 22 + [System.IO.File]::WriteAllBytes($hostsPath, $bytes)',
+    }),
+  );
+  assert.match(psNoise, /防火墙规则已生效/);
+  assert.doesNotMatch(psNoise, /所在位置|WriteAllBytes/);
+
+  const classifiedAv = classifyHostsError(new Error(psNoise), { platform: 'win32' });
+  assert.equal(classifiedAv.code, 'HOSTS_LOCKED_BY_SECURITY_SOFTWARE');
+  assert.equal(classifiedAv.reason, 'security_software');
+
+  const classifiedCancel = classifyHostsError(Object.assign(new Error('canceled'), { code: 1223 }), { platform: 'win32' });
+  assert.equal(classifiedCancel.code, 'HOSTS_PERMISSION_DENIED');
+
+  // Generic English "canceled" timeout or non-access ENOSPC must NOT be misclassified as UAC cancel or AV lock
+  const classifiedTimeout = classifyHostsError(new Error('The operation was canceled'), { platform: 'win32' });
+  assert.notEqual(classifiedTimeout.code, 'HOSTS_PERMISSION_DENIED');
+  const classifiedEnospc = classifyHostsError(Object.assign(new Error('Windows 防火墙规则已生效，但写入 hosts 失败：ENOSPC no space left'), { code: 'ENOSPC' }), { platform: 'win32' });
+  assert.equal(classifiedEnospc.code, 'HOSTS_WRITE_FAILED');
+  assert.notEqual(classifiedEnospc.reason, 'security_software');
+  // Non-hosts access error (e.g. firewall rule error) must NOT be mislabeled as HOSTS_*
+  const classifiedFirewallEacces = classifyHostsError(Object.assign(new Error('New-NetFirewallRule Access denied'), { code: 'EACCES' }), { platform: 'win32' });
+  assert.equal(classifiedFirewallEacces.code, 'GUARD_PERMISSION_DENIED');
+
+  const guardDir = await mkdtemp(path.join(tmpdir(), 'egcc-repair-hosts-'));
+  t.after(() => rm(guardDir, { recursive: true, force: true }));
+  const testHosts = path.join(guardDir, 'hosts');
+  // CRLF line endings must still detect duplicate blocks accurately
+  const crlfDup = applyHostsBlock('127.0.0.1 localhost\r\n') + applyHostsBlock('127.0.0.1 localhost\r\n').replace('127.0.0.1 localhost\r\n', '');
+  await writeFile(testHosts, crlfDup, 'utf8');
+  let simulateAvLock = true;
+  let simulateReadOnly = true;
+  let simulateReadFail = false;
+  const fakeGuard = createLocalGuard({
+    stateDir: guardDir,
+    platform: 'win32',
+    hostsPath: testHosts,
+    readText: async (f) => {
+      if (simulateReadFail) throw Object.assign(new Error('EACCES read'), { code: 'EACCES' });
+      return await readFile(f, 'utf8');
+    },
+    findTargets: async () => ({ programs: ['C:\\Apps\\Claude.exe'] }),
+    checkReadOnly: async () => simulateReadOnly,
+    windowsWorker: {
+      apply: async ({ hostsContent }) => {
+        if (simulateAvLock) {
+          throw Object.assign(new Error('Windows 防火墙规则已生效，但写入 hosts 被拒绝（可能被安全软件锁定）：Access is denied'), { code: 'EACCES', isHostsError: true });
+        }
+        simulateReadOnly = false;
+        await writeFile(testHosts, hostsContent, 'utf8');
+      },
+      shutdown: async () => {},
+    },
+  });
+
+  const beforeRepair = await fakeGuard.inspect({ expectedBlocked: false });
+  assert.equal(beforeRepair.hostsHealth.exists, true);
+  assert.equal(beforeRepair.hostsHealth.hasResidualBlock, true);
+  assert.equal(beforeRepair.hostsHealth.hasDuplicateBlock, true);
+  assert.equal(beforeRepair.hostsHealth.guardBlockCount, 2);
+  assert.equal(beforeRepair.hostsHealth.readOnly, true);
+
+  await assert.rejects(
+    fakeGuard.repairHosts({ expectedBlocked: false, canUnblock: () => true }),
+    (err) => err?.hostsCode === 'HOSTS_LOCKED_BY_SECURITY_SOFTWARE' && err?.code === 'EACCES' && /防火墙规则已生效/.test(err.message),
+  );
+  const afterLocked = await fakeGuard.inspect({ expectedBlocked: false });
+  assert.equal(afterLocked.lastErrorCode, 'HOSTS_LOCKED_BY_SECURITY_SOFTWARE');
+  assert.equal(afterLocked.hostsHealth.lockReason, 'security_software');
+
+  // Verify repairHosts refuses to unblock when canUnblock returns false (TUN missing)
+  await assert.rejects(
+    fakeGuard.repairHosts({ expectedBlocked: false, canUnblock: () => false }),
+    /虚拟网卡状态已变化/,
+  );
+
+  // Verify missing file vs read failure distinction in inspectHostsHealth (EACCES read sets read_denied, not security_software write-lock)
+  simulateReadFail = true;
+  const readErrState = await fakeGuard.inspect({ expectedBlocked: false });
+  assert.equal(readErrState.hostsHealth.exists, null);
+  assert.equal(readErrState.hostsHealth.hasGuardBlock, null);
+  assert.equal(readErrState.hostsHealth.lockReason, 'read_denied');
+  assert.equal(readErrState.hostsHealth.errorCode, 'HOSTS_READ_DENIED');
+  assert.match(readErrState.hostsHealth.readError ?? '', /EACCES read/);
+  simulateReadFail = false;
+
+  // Verify read-denied hosts during engageGuard STILL applies Windows Firewall rules without wiping hosts
+  let firewallRanOnReadFail = null;
+  const fwFallbackGuard = createLocalGuard({
+    stateDir: guardDir,
+    platform: 'win32',
+    hostsPath: testHosts,
+    readText: async () => { throw Object.assign(new Error('EACCES read'), { code: 'EACCES' }); },
+    findTargets: async () => ({ programs: ['C:\\Apps\\Claude.exe'] }),
+    runWindowsScript: async (script) => { firewallRanOnReadFail = script; },
+  });
+  await assert.rejects(
+    fwFallbackGuard.engage(),
+    (err) => err?.hostsCode === 'HOSTS_LOCKED_BY_SECURITY_SOFTWARE' && /防火墙规则已生效/.test(err.message),
+  );
+  assert.ok(firewallRanOnReadFail?.includes('New-NetFirewallRule'));
+  assert.equal(firewallRanOnReadFail.includes('WriteAllBytes'), false);
+
+  // Verify worker /shutdown waits for in-flight /apply even when release=false (deterministic barriers)
+  let finishInFlightApply;
+  const holdApply = new Promise((resolve) => { finishInFlightApply = resolve; });
+  let markApplyEntered;
+  const applyEntered = new Promise((resolve) => { markApplyEntered = resolve; });
+  let shutdownOrder = [];
+  const drainWorker = createGuardWorkerServer({
+    token: 'b'.repeat(64),
+    hostsPath: testHosts,
+    runFirewall: async () => {
+      shutdownOrder.push('apply_start');
+      markApplyEntered();
+      await holdApply;
+      shutdownOrder.push('apply_end');
+    },
+    isParentAlive: () => true,
+    pollIntervalMs: 600_000,
+  });
+  t.after(async () => {
+    finishInFlightApply?.();
+    await drainWorker.close().catch(() => {});
+  });
+  const drainListen = await drainWorker.listen(0);
+  const inFlightApplyP = fetch(`http://127.0.0.1:${drainListen.port}/apply`, {
+    method: 'POST',
+    headers: { 'X-EnvGuard-Worker-Token': 'b'.repeat(64), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'engage', hostsContent: applyHostsBlock('127.0.0.1 localhost\n'), programs: [] }),
+  });
+  await applyEntered;
+  let shutdownDone = false;
+  const shutdownReqEnded = new Promise((resolve) => {
+    drainWorker.server.on('request', (req) => {
+      if (req.url === '/shutdown') {
+        req.once('end', resolve);
+      }
+    });
+  });
+  const drainShutdownP = fetch(`http://127.0.0.1:${drainListen.port}/shutdown`, {
+    method: 'POST',
+    headers: { 'X-EnvGuard-Worker-Token': 'b'.repeat(64), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ release: false }),
+  }).then((res) => { shutdownDone = true; shutdownOrder.push('shutdown_200'); return res; });
+  await shutdownReqEnded;
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(shutdownDone, false);
+  finishInFlightApply();
+  await inFlightApplyP;
+  const drainShutdownRes = await drainShutdownP;
+  assert.equal(drainShutdownRes.status, 200);
+  assert.deepEqual(shutdownOrder, ['apply_start', 'apply_end', 'shutdown_200']);
+  await drainWorker.close();
+
+  // Verify elevated workerClient + hosts read failure STILL preserves existing hosts and runs firewall-only
+  const elevatedHosts = path.join(guardDir, 'elevated-hosts');
+  const elevatedSeed = '127.0.0.1 keep-me.example\n';
+  await writeFile(elevatedHosts, applyHostsBlock(elevatedSeed), 'utf8');
+  let elevatedReadFails = true;
+  const capturedElevatedScripts = [];
+  const elevatedClient = createWindowsGuardWorkerClient({
+    stateDir: guardDir,
+    hostsPath: elevatedHosts,
+    checkElevated: async () => true,
+    readText: async (file) => {
+      if (elevatedReadFails) throw Object.assign(new Error('EBUSY locked'), { code: 'EBUSY' });
+      return await readFile(file, 'utf8');
+    },
+    exec: async (_exe, args) => {
+      const fileIdx = args.indexOf('-File');
+      if (fileIdx >= 0) {
+        capturedElevatedScripts.push(await readFile(args[fileIdx + 1], 'utf8'));
+      }
+      return { stdout: '', stderr: '' };
+    },
+  });
+  await assert.rejects(
+    elevatedClient.apply({ action: 'engage', programs: ['C:\\Apps\\Claude.exe'], hostsContent: null, hostsDomains: ['api.anthropic.com'] }),
+    (err) => err?.isHostsError === true && err?.code === 'EBUSY' && /防火墙规则已生效/.test(err.message),
+  );
+  assert.equal(capturedElevatedScripts.length, 1);
+  assert.match(capturedElevatedScripts[0], /New-NetFirewallRule/);
+  assert.equal(capturedElevatedScripts[0].includes('WriteAllBytes'), false);
+  assert.match(await readFile(elevatedHosts, 'utf8'), /keep-me\.example/);
+
+  elevatedReadFails = false;
+  await elevatedClient.apply({ action: 'release', programs: [], hostsContent: null });
+  assert.equal(capturedElevatedScripts.length, 2);
+  assert.match(capturedElevatedScripts[1], /WriteAllBytes/);
+  const base64Match = /\$hostsB64\s*=\s*'([^']+)'/.exec(capturedElevatedScripts[1]);
+  assert.ok(base64Match);
+  const decodedReleaseHosts = Buffer.from(base64Match[1], 'base64').toString('utf8');
+  assert.match(decodedReleaseHosts, /keep-me\.example/);
+  assert.equal(hasHostsBlock(decodedReleaseHosts), false);
+
+  const missingGuard = createLocalGuard({
+    stateDir: guardDir,
+    platform: 'win32',
+    hostsPath: path.join(guardDir, 'missing-hosts'),
+  });
+  const missingHealth = await missingGuard.inspectHostsHealth({ expectedBlocked: false });
+  assert.equal(missingHealth.exists, false);
+  assert.equal(missingHealth.hasGuardBlock, false);
+  assert.equal(missingHealth.readError, null);
+
+  simulateAvLock = false;
+  const repaired = await fakeGuard.repairHosts({ expectedBlocked: false, canUnblock: () => true });
+  assert.equal(repaired.lastError, null);
+  assert.equal(repaired.lastErrorCode, null);
+  assert.equal(repaired.hostsHealth.hasResidualBlock, false);
+  assert.equal(repaired.hostsHealth.hasDuplicateBlock, false);
+  assert.equal(repaired.hostsHealth.readOnly, false);
+  assert.equal(hasHostsBlock(await readFile(testHosts, 'utf8')), false);
+
+  // 5. POST /local-guard endpoint requires token, rejects disable with 405, and executes repair-hosts (200)
+  const repairStateDir = await mkdtemp(path.join(tmpdir(), 'egcc-repair-route-'));
+  t.after(() => rm(repairStateDir, { recursive: true, force: true }));
+  const routeHosts = path.join(repairStateDir, 'hosts');
+  const dupHosts = applyHostsBlock('127.0.0.1 localhost\n') + applyHostsBlock('');
+  await writeFile(routeHosts, dupHosts, 'utf8');
+  let allowRouteWrite = false;
+  let writeMode = 'normal';
+  let routeReadOnly = true;
+  const emptyMarkerHosts = '127.0.0.1 localhost\n# >>> EnvGuardCC Local Guard START\n# <<< EnvGuardCC Local Guard END\n';
+  const prevStateEnv = process.env.CHECKCC_STATE_DIR;
+  process.env.CHECKCC_STATE_DIR = repairStateDir;
+  let startRepairHelper;
+  try {
+    ({ startRepairHelper } = await import('./local-repair.mjs?hosts-repair-route-test'));
+  } finally {
+    if (prevStateEnv === undefined) delete process.env.CHECKCC_STATE_DIR;
+    else process.env.CHECKCC_STATE_DIR = prevStateEnv;
+  }
+  const helper = await startRepairHelper(0, {
+    createGuard: ({ stateDir, gatekeeper }) => createLocalGuard({
+      stateDir,
+      gatekeeper,
+      platform: 'darwin',
+      hostsPath: routeHosts,
+      checkReadOnly: async () => routeReadOnly,
+      writePosixHosts: async (file, content) => {
+        if (!allowRouteWrite) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+        if (writeMode === 'rollback-dup') await writeFile(file, dupHosts, 'utf8');
+        else if (writeMode === 'rollback-empty') await writeFile(file, emptyMarkerHosts, 'utf8');
+        else await writeFile(file, content, 'utf8');
+      },
+    }),
+  });
+  let routeSession = null;
+  t.after(async () => {
+    if (routeSession?.token) {
+      await fetch(`${helper.url}/shutdown`, {
+        method: 'POST',
+        headers: { Origin: 'http://localhost:3000', 'X-CheckCC-Client': 'repair-ui', 'X-CheckCC-Token': routeSession.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stopServer: true }),
+      }).catch(() => {});
+    }
+    if (helper.server?.listening) {
+      helper.server.closeAllConnections?.();
+      await new Promise((resolve) => helper.server.close(resolve));
+    }
+  });
+  const baseHeaders = { Origin: 'http://localhost:3000', 'X-CheckCC-Client': 'repair-ui', 'Content-Type': 'application/json' };
+  routeSession = await (await fetch(`${helper.url}/session`, { headers: baseHeaders })).json();
+
+  const unauthRes = await fetch(`${helper.url}/local-guard`, { method: 'POST', headers: baseHeaders, body: JSON.stringify({ action: 'repair-hosts' }) });
+  assert.equal(unauthRes.status, 403);
+
+  const authHeaders = { ...baseHeaders, 'X-CheckCC-Token': routeSession.token };
+  const disableRes = await fetch(`${helper.url}/local-guard`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ enabled: false }) });
+  assert.equal(disableRes.status, 405);
+
+  const protBefore = await (await fetch(`${helper.url}/protection`, { headers: baseHeaders })).json();
+  assert.equal(protBefore.hostsHealth?.hasDuplicateBlock, true);
+  assert.equal(protBefore.hostsHealth?.guardBlockCount, 2);
+  assert.equal(protBefore.hostsHealth?.readOnly, true);
+
+  allowRouteWrite = true;
+  routeReadOnly = true;
+  const stickyRoRes = await fetch(`${helper.url}/local-guard`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ action: 'repair-hosts' }) });
+  assert.equal(stickyRoRes.status, 409);
+  assert.equal((await stickyRoRes.json()).code, 'HOSTS_READONLY');
+
+  routeReadOnly = false;
+  writeMode = 'rollback-dup';
+  const rollbackRes = await fetch(`${helper.url}/local-guard`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ action: 'repair-hosts' }) });
+  assert.equal(rollbackRes.status, 409);
+  const rollbackBody = await rollbackRes.json();
+  assert.equal(rollbackBody.ok, false);
+
+  writeMode = 'rollback-empty';
+  const emptyRes = await fetch(`${helper.url}/local-guard`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ action: 'repair-hosts' }) });
+  assert.equal(emptyRes.status, 409);
+  assert.equal((await emptyRes.json()).ok, false);
+
+  writeMode = 'normal';
+  const repairRes = await fetch(`${helper.url}/local-guard`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ action: 'repair-hosts' }) });
+  assert.equal(repairRes.status, 200);
+  const repairBody = await repairRes.json();
+  assert.equal(repairBody.ok, true);
+  assert.equal(repairBody.guard.hostsHealth.hasDuplicateBlock, false);
+  assert.equal(repairBody.guard.hostsHealth.guardBlockCount, 1);
+  assert.equal(repairBody.guard.hostsHealth.readOnly, false);
+  assert.equal(repairBody.report.tun?.guardError ?? null, null);
+  assert.equal(hasHostsBlock(await readFile(routeHosts, 'utf8')), true);
+
+  // Verify unpersisted circuit break in protection-service survives SUCCEEDING getExitPolicy (active=false on disk) AND concurrent stale reads
+  const cbDir = await mkdtemp(path.join(tmpdir(), 'egcc-unpersisted-cb-'));
+  t.after(() => rm(cbDir, { recursive: true, force: true }));
+  let releaseStaleRead;
+  const staleReadGate = new Promise((resolve) => { releaseStaleRead = resolve; });
+  let staleReadEntered;
+  const staleReadStarted = new Promise((resolve) => { staleReadEntered = resolve; });
+  let readCallCount = 0;
+  let persistShouldFail = true;
+  const cbProt = createProtectionService({
+    stateDir: cbDir,
+    localGuard: {
+      inspect: async () => ({ active: true }),
+      engage: async () => ({ active: true }),
+      release: async () => ({ active: false }),
+      blockProxy: async () => {},
+    },
+    browserCloak: { sync: async () => ({ errors: [] }) },
+    runtime: { probe: async () => ({ ok: true }) },
+    readPolicy: async () => {
+      const callIdx = ++readCallCount;
+      if (callIdx === 1) {
+        staleReadEntered();
+        await staleReadGate;
+        return { mode: 'locked', circuitBreak: { active: false } };
+      }
+      return { mode: 'locked', circuitBreak: { active: !persistShouldFail } };
+    },
+    recordCircuitBreak: async () => {
+      if (persistShouldFail) throw Object.assign(new Error('EACCES disk locked'), { code: 'EACCES' });
+      return { mode: 'locked', circuitBreak: { active: true } };
+    },
+  });
+  // 1) Start slow getExitPolicy BEFORE triggerExitCircuitBreak, resolve it AFTER trigger completes -> stale read must NOT clear break
+  const stalePollP = cbProt.getExitPolicy();
+  await staleReadStarted;
+  persistShouldFail = false;
+  await cbProt.triggerExitCircuitBreak({ violation: 'drift', reason: 'test-stale-race' }, { stopSession: false });
+  assert.equal(cbProt.isCircuitBreakActive(), true);
+  releaseStaleRead();
+  const stalePolicy = await stalePollP;
+  assert.equal(Boolean(stalePolicy?.circuitBreak?.active), false);
+  assert.equal(cbProt.isCircuitBreakActive(), true);
+
+  // 2) Persist failure keeps unpersistedCircuitBreak active even when subsequent getExitPolicy succeeds returning active:false
+  persistShouldFail = true;
+  await cbProt.triggerExitCircuitBreak({ violation: 'drift', reason: 'test-unpersisted' }, { stopSession: false });
+  assert.equal(cbProt.isCircuitBreakActive(), true);
+  const freshPolicy = await cbProt.getExitPolicy();
+  assert.equal(Boolean(freshPolicy?.circuitBreak?.active), false);
+  assert.equal(cbProt.isCircuitBreakActive(), true);
 });
