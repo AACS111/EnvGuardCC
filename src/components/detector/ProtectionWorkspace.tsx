@@ -401,7 +401,18 @@ export function ProtectionWorkspace(props: Props) {
   ] as (WorkspaceNotice | null)[]).filter((item): item is WorkspaceNotice => item !== null && !(item.tone === 'warning' && dismissedNotices.includes(item.id)));
   const noticeTone = noticeItems.some((item) => item.tone === 'error') ? 'error' : noticeItems.some((item) => item.tone === 'warning') ? 'warning' : 'info';
 
-  const flowHasError = Boolean(error || !connected || tunUnavailable || tun?.guardError || report?.phase === 'restore_failed' || report?.phase === 'restart_required' || timezoneMismatch);
+  const circuitBreakActive = Boolean(connected && exitPolicy?.circuitBreak?.active);
+  const protectionHealthy = Boolean(
+    connected
+    && protectionEnabled
+    && !tunUnavailable
+    && !tun?.guardError
+    && !circuitBreakActive
+    && report?.phase !== 'restart_required'
+    && report?.phase !== 'restore_failed'
+    && !timezoneMismatch,
+  );
+  const flowHasError = Boolean(error || !connected || tunUnavailable || tun?.guardError || circuitBreakActive || report?.phase === 'restore_failed' || report?.phase === 'restart_required' || timezoneMismatch);
   const flowTone = flowHasError ? 'danger' : protectionEnabled ? 'ok' : 'muted';
   const flowStatusTitle = !connected
     ? text('本机服务未连接', 'Local service disconnected')
@@ -633,8 +644,34 @@ export function ProtectionWorkspace(props: Props) {
         <div id="panel-basic" role="tabpanel" aria-labelledby="tab-basic" tabIndex={0} hidden={tab !== 'basic'}>
           <section className="workspace-panel workspace-hero">
             <div className="workspace-hero__content">
-              <span className="netcore-pill" data-tone={protectionEnabled ? 'ok' : 'muted'}>{protectionEnabled ? text('环境防护运行中', 'Environment protection is on') : text('环境防护未开启', 'Environment protection is off')}</span>
-              <h2>{starting ? text('正在启动环境防护', 'Starting environment protection') : stopping ? text('正在关闭并恢复配置', 'Stopping and restoring settings') : protectionEnabled ? (noticeItems.length ? text(`防护已开启，有 ${noticeItems.length} 项运行提醒`, `Protection is on, with ${noticeItems.length} notices`) : text('防护已开启，查看检测结果确认状态', 'Protection is on; review results to verify')) : text('开启防护，适配当前出口环境', 'Enable protection for your current exit')}</h2>
+              <span className="netcore-pill" data-tone={protectionHealthy ? 'ok' : (!connected || protectionEnabled || circuitBreakActive || report?.phase === 'restore_failed') ? 'danger' : 'muted'}>
+                {!connected
+                  ? text('本机服务未连接', 'Local service disconnected')
+                  : protectionHealthy
+                    ? text('环境防护运行中', 'Environment protection is on')
+                    : protectionEnabled
+                      ? text('防护存在异常', 'Protection degraded')
+                      : text('环境防护未开启', 'Environment protection is off')}
+              </span>
+              <h2>{!connected
+                ? text('本机服务未连接', 'Local service disconnected')
+                : starting
+                  ? text('正在启动环境防护', 'Starting environment protection')
+                  : stopping
+                    ? text('正在关闭并恢复配置', 'Stopping and restoring settings')
+                    : report?.phase === 'restore_failed'
+                      ? text('配置恢复未完成，请重试关闭', 'Restoration incomplete; retry stop')
+                      : circuitBreakActive
+                        ? text('出口硬熔断已触发，已合闸拦截', 'Exit circuit breaker tripped')
+                        : protectionEnabled
+                          ? (protectionHealthy
+                              ? (noticeItems.length ? text(`防护已开启，有 ${noticeItems.length} 项运行提醒`, `Protection is on, with ${noticeItems.length} notices`) : text('防护已开启，查看检测结果确认状态', 'Protection is on; review results to verify'))
+                              : tunUnavailable
+                                ? text('保护已开启，但虚拟网卡未就绪', 'Protection is on, but TUN is not ready')
+                                : report?.phase === 'restart_required'
+                                  ? text('出口已变化，请重启保护以重新适配', 'Exit changed; restart protection')
+                                  : text('防护存在异常，请查看上方运行提醒', 'Protection degraded; check notices above'))
+                          : text('开启防护，适配当前出口环境', 'Enable protection for your current exit')}</h2>
               {monitor && (monitor.active || monitor.startedAt || monitor.recentEvents.length > 0) && (
                 <dl className="workspace-hero-metrics" aria-label={text('实时监测摘要', 'Real-time monitoring summary')}>
                   <div>
@@ -755,7 +792,7 @@ export function ProtectionWorkspace(props: Props) {
               <div className="workspace-browser-actions">
                 <button type="button" className="repair-button repair-button--primary" disabled={busy || props.linkingBrowser || !props.onLinkBrowser} onClick={() => props.onLinkBrowser?.()}>{props.linkingBrowser ? text('启动中…', 'Starting…') : text('启动保护浏览器', 'Launch protected browser')}</button>
                 <button type="button" className="repair-button" disabled={busy || !props.onOpenBrowserPicker} onClick={props.onOpenBrowserPicker} aria-haspopup="dialog">{text('选择浏览器', 'Choose browser')}</button>
-                <ClaudeDesktopLaunch locale={locale} connected={connected} protectionEnabled={protectionEnabled} />
+                <ClaudeDesktopLaunch locale={locale} connected={connected} protectionEnabled={protectionHealthy} />
               </div>
             </section>
           </div>

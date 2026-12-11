@@ -387,7 +387,7 @@ export function Detector({ locale = "zh" }: { locale?: LocaleCode }) {
     finally { setManualChecking(false); }
   };
   // 接入并验证浏览器：带 launch 才会拉起受管浏览器；完成后重扫，让浏览器侧信号按新声明刷新。
-  const linkBrowser = async () => {
+  const linkBrowser = async (options: { rethrow?: boolean } = {}) => {
     setLinkingBrowser(true);
     try {
       const report = await synchronizeBrowserCloak({ launch: true, force: true });
@@ -398,6 +398,7 @@ export function Detector({ locale = "zh" }: { locale?: LocaleCode }) {
       await recheck();
     } catch (error) {
       setCheckError(error instanceof Error ? error.message : String(error));
+      if (options.rethrow) throw error;
     } finally { setLinkingBrowser(false); }
   };
   useEffect(() => watchBrowserCloak((report) => setBrowserCloak(report)), []);
@@ -426,7 +427,7 @@ export function Detector({ locale = "zh" }: { locale?: LocaleCode }) {
       onGenerateHealthReport={handleGenerateHealthReport}
       onEnableTun={() => protection.act('enable-tun')}
       cards={<SignalTable signals={visibleSignals} browser={browserSignals} claude={claudeSignals} locale={locale} onSelect={setDetailSignalId} />} />
-    {browserPickerOpen && <BrowserPickerDialog locale={locale} busy={transitioning} onClose={() => setBrowserPickerOpen(false)} onSaved={() => {}} onLink={async () => { await linkBrowser(); }} />}
+    {browserPickerOpen && <BrowserPickerDialog locale={locale} busy={transitioning} onClose={() => setBrowserPickerOpen(false)} onSaved={() => {}} onLink={async () => { await linkBrowser({ rethrow: true }); }} />}
     {detailSignal && <RepairDialog key={detailSignal.id} signal={detailSignal} browser={browserSignals.find((item) => item.id === detailSignal.id)} claude={claudeSignals.find((item) => item.id === detailSignal.id)} signals={allSignals} locale={locale} target={target} protectionEnabled={protection.report?.enabled} loading={loading || transitioning || cloakBusy || protection.report?.phase === "restart_required"} onClose={() => setDetailSignalId(null)} onRecheck={() => runSignal(detailSignal.id)} onRuntimeRecheck={runAll} onApplyGateway={(choice) => runSignal(detailSignal.id, choice)} />}
   </>;
 }

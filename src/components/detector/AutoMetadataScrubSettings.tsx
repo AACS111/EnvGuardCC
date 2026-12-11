@@ -22,22 +22,42 @@ function formatBytes(value: number) {
 export function AutoMetadataScrubSettings({ locale, connected }: Props) {
   const zh = locale.startsWith('zh');
   const text = (cn: string, en: string) => (zh ? cn : en);
+  const [prevConnected, setPrevConnected] = useState(connected);
   const [status, setStatus] = useState<MetadataScrubStatusResponse | null>(null);
+  const [loadError, setLoadError] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+
+  if (prevConnected !== connected) {
+    setPrevConnected(connected);
+    setStatus(null);
+    setLoadError('');
+    setError('');
+  }
 
   useEffect(() => {
     if (!connected) return;
     let alive = true;
     void metadataScrubStatusRequest()
       .then((res) => {
-        if (alive) setStatus(res);
+        if (alive) {
+          setStatus(res);
+          setLoadError('');
+        }
       })
-      .catch(() => {});
+      .catch((failure) => {
+        if (alive) setLoadError(failure instanceof Error ? failure.message : String(failure));
+      });
     return () => {
       alive = false;
     };
   }, [connected]);
+
+  const effectiveStatus = connected ? status : null;
+  const effectiveLoadError = connected ? loadError : '';
+  const clipboard = effectiveStatus?.clipboard ?? null;
+  const gateway = effectiveStatus?.gateway ?? null;
+  const displayError = error || effectiveLoadError || (clipboard?.lastError ? text(`剪贴板清洗异常：${clipboard.lastError}`, `Clipboard scrub error: ${clipboard.lastError}`) : '');
 
   async function toggleAutoClipboard(nextEnabled: boolean) {
     if (!connected || saving) return;
@@ -69,14 +89,20 @@ export function AutoMetadataScrubSettings({ locale, connected }: Props) {
         <div>
           <dt>{text('Claude Code 网关自动清洗', 'Gateway auto-scrub')}</dt>
           <dd>
-            {status?.gateway
-              ? status.gateway.enabled
-                ? text(
-                    `运行中 · 已扫描 ${status.gateway.scannedCount} 个附件，清洗 ${status.gateway.scrubbedCount} 个（移除 ${formatBytes(status.gateway.bytesRemoved)}）`,
-                    `Active · Scanned ${status.gateway.scannedCount}, scrubbed ${status.gateway.scrubbedCount} (${formatBytes(status.gateway.bytesRemoved)} removed)`,
-                  )
-                : text('随模拟保护暂停（开启环境防护后自动恢复）', 'Paused while cloak protection is off')
-              : text('随本地网关自动运行，转发 /v1/messages 前自动清洗附件', 'Runs automatically on the local gateway before forwarding /v1/messages')}
+            {!connected
+              ? text('本机服务未连接', 'Local service disconnected')
+              : effectiveLoadError && !effectiveStatus
+                ? text('无法读取清洗状态', 'Failed to read scrub status')
+                : !effectiveStatus
+                  ? text('正在读取清洗状态…', 'Reading scrub status…')
+                  : gateway
+                    ? gateway.enabled
+                      ? text(
+                          `运行中 · 已扫描 ${gateway.scannedCount} 个附件，清洗 ${gateway.scrubbedCount} 个（移除 ${formatBytes(gateway.bytesRemoved)}）`,
+                          `Active · Scanned ${gateway.scannedCount}, scrubbed ${gateway.scrubbedCount} (${formatBytes(gateway.bytesRemoved)} removed)`,
+                        )
+                      : text('随模拟保护暂停（开启环境防护后自动恢复）', 'Paused while cloak protection is off')
+                    : text('网关状态未知（尚未收到网关统计）', 'Gateway stats unavailable')}
           </dd>
         </div>
         <div>
@@ -87,25 +113,44 @@ export function AutoMetadataScrubSettings({ locale, connected }: Props) {
                 type="checkbox"
                 role="switch"
                 aria-label={text('系统剪贴板静默自动清洗', 'Clipboard auto-scrub')}
-                checked={status?.clipboard.autoClipboard ?? true}
-                disabled={!connected || saving || status?.clipboard.supported === false}
+                checked={Boolean(clipboard?.autoClipboard)}
+                disabled={!connected || saving || !clipboard || clipboard.supported === false}
                 onChange={(event) => void toggleAutoClipboard(event.target.checked)}
               />
               <span>
-                {status?.clipboard.supported === false
-                  ? text('当前系统暂不支持', 'Unsupported on this OS')
-                  : status?.clipboard.autoClipboard === false
-                    ? text('已关闭', 'Off')
-                    : text(
-                        `监听中 · 已清洗 ${status?.clipboard.scrubbedCount ?? 0} 次（移除 ${formatBytes(status?.clipboard.bytesRemoved ?? 0)}）`,
-                        `Watching · Scrubbed ${status?.clipboard.scrubbedCount ?? 0}x (${formatBytes(status?.clipboard.bytesRemoved ?? 0)} removed)`,
-                      )}
+                {!connected
+                  ? text('本机服务未连接', 'Local service disconnected')
+                  : effectiveLoadError && !clipboard
+                    ? text('无法读取剪贴板状态', 'Failed to read clipboard status')
+                    : !clipboard
+                      ? text('读取中…', 'Loading…')
+                      : clipboard.supported === false
+                        ? text('当前系统暂不支持', 'Unsupported on this OS')
+                        : !clipboard.autoClipboard
+                          ? text('已关闭', 'Off')
+                          : !clipboard.active
+                            ? text('已开启但监听未运行', 'Enabled but watcher inactive')
+                            : text(
+                                `监听中 · 已清洗 ${clipboard.scrubbedCount} 次（移除 ${formatBytes(clipboard.bytesRemoved)}）`,
+                                `Watching · Scrubbed ${clipboard.scrubbedCount}x (${formatBytes(clipboard.bytesRemoved)} removed)`,
+                              )}
               </span>
             </label>
+            {connected && clipboard?.autoClipboard && !clipboard.active && (
+              <button
+                type="button"
+                className="repair-button repair-button--quiet"
+                style={{ marginLeft: 8 }}
+                disabled={saving}
+                onClick={() => void toggleAutoClipboard(true)}
+              >
+                {text('重试监听', 'Retry watcher')}
+              </button>
+            )}
           </dd>
         </div>
       </dl>
-      {error && <p className="workspace-alert" data-tone="error" role="alert" style={{ marginTop: 10 }}>{error}</p>}
+      {displayError && <p className="workspace-alert" data-tone="error" role="alert" style={{ marginTop: 10 }}>{displayError}</p>}
     </section>
   );
 }

@@ -195,11 +195,15 @@ const providers: Provider[] = [
       const timezone = nested(data, "timezone");
       const countryCode = text(data, "country_code")?.toUpperCase().slice(0, 2) ?? null;
       const cityRaw = text(data, "city");
+      const rawAsn = typeof connection.asn === "number" && Number.isFinite(connection.asn)
+        ? String(connection.asn)
+        : text(connection, "asn");
+      const asn = rawAsn ? (rawAsn.toUpperCase().startsWith("AS") ? rawAsn.toUpperCase() : `AS${rawAsn}`) : null;
       return {
         source: "ipwho.is", ip: text(data, "ip"), countryCode, countryName: countryDisplayName(countryCode, locale),
         regionName: text(data, "region"), city: cityDisplayName(cityRaw, locale),
         latitude: coord(data.latitude, 90), longitude: coord(data.longitude, 180),
-        asn: text(connection, "asn") ? `AS${text(connection, "asn")}` : null,
+        asn,
         org: text(connection, "org") ?? text(connection, "isp"), timezone: text(timezone, "id"), error: null,
       };
     },
@@ -260,7 +264,7 @@ export async function collectBrowserIpIntel(locale: LocaleCode): Promise<Browser
   const org = primary?.org ?? null;
   return {
     sources: results, okSources, primary, ipv4, ipv6, countries,
-    consistentCountry: countries.length > 1 ? countries.length === 1 : null,
+    consistentCountry: okSources.length > 1 ? countries.length === 1 : null,
     datacenter: org ? DATACENTER_PATTERN.test(org) : null,
     riskCountries: countries.filter((code) => RISK_COUNTRIES.includes(code)),
     checkedAt: new Date().toISOString(),
