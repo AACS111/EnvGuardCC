@@ -115,12 +115,13 @@ export function ExternalProxyPanel({ locale, connected, busy, monitoring, onChan
       const checked = await proxyRequest({ action: 'probe' });
       setReport(checked);
       onAddress(checked.address);
-      if (checked.exitError) {
+      if (checked.exitError || checked.state === 'unavailable') {
         setSaveNotice('');
       } else {
         setSaveNotice(text('代理设置已生效。', 'Proxy settings applied.'));
       }
     } catch (error) {
+      setSaveNotice('');
       setSaveError(error instanceof Error ? error.message : String(error));
     } finally {
       actionLock.current = false;

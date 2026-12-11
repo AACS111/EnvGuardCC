@@ -17,6 +17,7 @@ export function useProtection() {
   const wasConnected = useRef(false);
   const wakePending = useRef(false);
   const wakeVersion = useRef(0);
+  const stickyActionError = useRef<string | null>(null);
   const recovery = useRef({ needed: false, retryAt: 0, delay: 3000 });
   const refresh = useCallback(async () => {
     if (pending.current || mutating.current) return;
@@ -27,15 +28,20 @@ export function useProtection() {
       let next = await protectionRequest();
       statusRead = true;
       if (!alive.current || mutating.current || current !== version.current) return;
+      if (!wasConnected.current) stickyActionError.current = null;
+      const reachedTargetState = stickyActionError.current === 'stop'
+        ? (!next.enabled && next.phase === 'idle')
+        : (stickyActionError.current === 'start' && next.enabled && next.phase === 'active');
+      if (reachedTargetState) stickyActionError.current = null;
       if (!wasConnected.current && !next.enabled) recovery.current.needed = true;
       wasConnected.current = true; setConnected(true); setReport(next);
       const wanted = next.desiredEnabled ?? next.enabled;
-      if (!wanted || (next.enabled && !wakePending.current)) { wakePending.current = false; recovery.current = { needed: false, retryAt: 0, delay: 3000 }; setError(''); return; }
+      if (!wanted || (next.enabled && !wakePending.current)) { wakePending.current = false; recovery.current = { needed: false, retryAt: 0, delay: 3000 }; if (!stickyActionError.current) setError(''); return; }
       if (!next.enabled && next.tun && next.tun.state !== 'ready') {
         // 代理客户端（如 FlClash）尚未开启虚拟网卡时，等待 TUN 就绪再自动恢复，
         // 避免反复触发 resume 报错和指数退避，TUN 就绪后下一次轮询立即拉起保护。
         recovery.current = { needed: true, retryAt: 0, delay: 3000 };
-        setError('');
+        if (!stickyActionError.current) setError('');
         return;
       }
       if (next.phase === 'idle') recovery.current.needed = true;
@@ -49,6 +55,7 @@ export function useProtection() {
         if (next.testState !== 'passed' && !next.testing && (next.desiredEnabled ?? next.enabled)) throw new Error(next.testError || '自动重连检测尚未完成');
         wakePending.current = wakeVersion.current !== resumingWake;
         recovery.current = { needed: wakePending.current, retryAt: 0, delay: 3000 };
+        stickyActionError.current = null;
         setError('');
       } finally { if (current === version.current) { mutating.current = false; if (alive.current) setBusy(false); } }
     } catch (failure) {
@@ -58,6 +65,7 @@ export function useProtection() {
       recovery.current.delay = Math.min(recovery.current.delay * 2, 30000);
       if (alive.current) {
         if (!statusRead || failure instanceof TypeError || failure instanceof DOMException) { wasConnected.current = false; setConnected(false); }
+        stickyActionError.current = null;
         setError(failure instanceof Error ? failure.message : String(failure));
       }
     }
@@ -96,13 +104,13 @@ export function useProtection() {
     actionController.current?.abort();
     const controller = new AbortController();
     actionController.current = controller;
-    mutating.current = true; setBusy(true); setError('');
+    mutating.current = true; setBusy(true); stickyActionError.current = null; setError('');
     if (action === 'stop') { wakePending.current = false; recovery.current = { needed: false, retryAt: 0, delay: 3000 }; }
     try {
       const next = await protectionRequest(action, data, controller.signal);
       if (alive.current && current === version.current) { setReport(next); setConnected(true); wasConnected.current = true; }
       return next;
-    } catch (failure) { if (action !== 'enable-tun' && current === version.current && alive.current) setError(failure instanceof Error ? failure.message : String(failure)); throw failure; }
+    } catch (failure) { if (action !== 'enable-tun' && current === version.current && alive.current) { stickyActionError.current = action; setError(failure instanceof Error ? failure.message : String(failure)); } throw failure; }
     finally { if (current === version.current) { actionController.current = null; mutating.current = false; if (alive.current) setBusy(false); void refresh(); } }
   };
   return { report, connected, error, busy, refresh, act };
