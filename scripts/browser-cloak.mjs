@@ -57,7 +57,7 @@ export class BrowserCloakController {
       if (!kinds.includes("web")) execution.results.unshift({ target: "web", state: "unverified", detail: "独立浏览器未运行，可点击接入浏览器模拟保护。", pages: 0 });
       requestProbe = await this.runtime.probeBrowserHeaders(this.gatewayUrl);
       const browser = execution.results.find((item) => item.target === "web");
-      if (browser?.state === "verified" && requestProbe.state !== "verified") { browser.state = "unverified"; browser.detail = requestProbe.detail; }
+      if (browser?.state === "verified" && requestProbe.state !== "verified" && !requestProbe.skippedNoLocalTab) { browser.state = "unverified"; browser.detail = requestProbe.detail; }
     }
     if (opEpoch !== this.epoch) return this.report;
     const after = await this.gatewayState(origin);

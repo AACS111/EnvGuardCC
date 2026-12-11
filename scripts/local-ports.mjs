@@ -39,7 +39,11 @@ function ownerFromLsof(output) {
 export async function findPortOwner(port, { platform = process.platform, exec = run } = {}) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("端口无效。");
   try {
-    if (platform === "win32") return ownerOnWin32(await exec("netstat.exe", ["-ano", "-p", "TCP"]), port);
+    if (platform === "win32") {
+      const tcpOwner = ownerOnWin32(await exec("netstat.exe", ["-ano", "-p", "TCP"]), port);
+      if (tcpOwner !== null) return tcpOwner;
+      return ownerOnWin32(await exec("netstat.exe", ["-ano", "-p", "TCPv6"]), port);
+    }
     if (platform === "darwin") return ownerFromLsof(await exec("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN"]));
     // Linux：ss 比 lsof 更常见。
     const output = await exec("ss", ["-ltnp", `sport = :${port}`]);

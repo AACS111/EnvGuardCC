@@ -16,6 +16,14 @@ export const COMMON_WINDOW_SIZES = Object.freeze([
 const STORE_FILE = "account-profiles.json";
 const ALLOWED_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks5:", "socks5h:"]);
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const operations = new Map();
+const serialize = (stateDir, action) => {
+  const key = path.resolve(stateDir);
+  const next = (operations.get(key) ?? Promise.resolve()).catch(() => {}).then(action);
+  operations.set(key, next);
+  void next.finally(() => { if (operations.get(key) === next) operations.delete(key); }).catch(() => {});
+  return next;
+};
 
 export function validateProfileProxyUrl(raw) {
   if (raw === null || raw === undefined || raw === "") return null;
@@ -230,12 +238,26 @@ async function saveStore(stateDir, store) {
   return store;
 }
 
-export async function loadAccountProfiles(stateDir) {
+async function loadAccountProfilesUnlocked(stateDir) {
   let raw = null;
+  let existed = true;
   try {
     raw = JSON.parse(await readFile(path.join(stateDir, STORE_FILE), "utf8"));
-  } catch {
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      throw Object.assign(
+        new Error("读取账号配置列表失败（可能已损坏或无权限），为避免丢失代理或出口绑定配置，已中止默认覆盖。", { cause: error }),
+        error instanceof SyntaxError ? { code: "ACCOUNT_PROFILES_CORRUPTED" } : {},
+      );
+    }
+    existed = false;
     raw = null;
+  }
+  if (existed && (!raw || typeof raw !== "object" || Array.isArray(raw) || !Array.isArray(raw.profiles))) {
+    throw Object.assign(
+      new Error("账号配置列表文件结构无效，为避免丢失代理或出口绑定配置，已中止默认覆盖。"),
+      { code: "ACCOUNT_PROFILES_CORRUPTED" },
+    );
   }
   const seen = new Set();
   const profiles = [];
@@ -252,13 +274,18 @@ export async function loadAccountProfiles(stateDir) {
   return { activeId, profiles };
 }
 
+export async function loadAccountProfiles(stateDir) {
+  await operations.get(path.resolve(stateDir))?.catch(() => {});
+  return loadAccountProfilesUnlocked(stateDir);
+}
+
 export async function getActiveProfile(stateDir) {
   const store = await loadAccountProfiles(stateDir);
   return store.profiles.find((p) => p.id === store.activeId) ?? store.profiles[0];
 }
 
-export async function createAccountProfile(stateDir, { name, proxyUrl = null, clashGroup = null, clashNode = null, boundExitIp = null, boundExitLabel = null, windowSize = null } = {}) {
-  const store = await loadAccountProfiles(stateDir);
+async function createAccountProfileUnlocked(stateDir, { name, proxyUrl = null, clashGroup = null, clashNode = null, boundExitIp = null, boundExitLabel = null, windowSize = null } = {}) {
+  const store = await loadAccountProfilesUnlocked(stateDir);
   if (store.profiles.length >= 20) throw new Error("最多支持创建 20 个账号配置。");
   const validatedName = cleanName(name, "");
   if (!validatedName) throw new Error("请输入账号配置名称。");
@@ -293,50 +320,57 @@ export async function createAccountProfile(stateDir, { name, proxyUrl = null, cl
   return { ...store, created };
 }
 
-export async function updateAccountProfile(stateDir, id, patch = {}) {
-  const store = await loadAccountProfiles(stateDir);
-  const target = store.profiles.find((p) => p.id === id);
-  if (!target) throw new Error("未找到指定的账号配置。");
-  if (patch.name !== undefined) {
-    const nextName = cleanName(patch.name, "");
-    if (!nextName) throw new Error("配置名称不能为空。");
-    target.name = nextName;
-  }
-  if (patch.proxyUrl !== undefined) {
-    target.proxyUrl = validateProfileProxyUrl(patch.proxyUrl);
-    delete target.invalidProxyUrl;
-    delete target.proxyError;
-  }
-  if (patch.clashGroup !== undefined || patch.clashNode !== undefined) {
-    const nextGroup = cleanClashField(patch.clashGroup);
-    const nextNode = nextGroup ? cleanClashField(patch.clashNode) : null;
-    target.clashGroup = nextNode ? nextGroup : null;
-    target.clashNode = nextNode;
-  }
-  if (patch.boundExitIp !== undefined) {
-    const prevIp = target.boundExitIp ?? null;
-    const nextIp = validateBoundExitIp(patch.boundExitIp);
-    target.boundExitIp = nextIp;
-    if (!nextIp) {
-      target.boundExitLabel = null;
-    } else if (patch.boundExitLabel !== undefined) {
-      target.boundExitLabel = cleanBoundExitLabel(patch.boundExitLabel);
-    } else if (nextIp !== prevIp) {
-      target.boundExitLabel = null;
-    }
-  } else if (patch.boundExitLabel !== undefined) {
-    target.boundExitLabel = target.boundExitIp ? cleanBoundExitLabel(patch.boundExitLabel) : null;
-  }
-  if (patch.windowSize !== undefined) {
-    target.windowSize = validateWindowSize(patch.windowSize);
-  }
-  target.updatedAt = new Date().toISOString();
-  await saveStore(stateDir, store);
-  return { ...store, updated: target };
+export function createAccountProfile(stateDir, options = {}) {
+  return serialize(stateDir, () => createAccountProfileUnlocked(stateDir, options));
 }
 
-export async function switchAccountProfile(stateDir, id) {
-  const store = await loadAccountProfiles(stateDir);
+export function updateAccountProfile(stateDir, id, patch = {}) {
+  return serialize(stateDir, async () => {
+    const store = await loadAccountProfilesUnlocked(stateDir);
+    const target = store.profiles.find((p) => p.id === id);
+    if (!target) throw new Error("未找到指定的账号配置。");
+    if (patch.name !== undefined) {
+      const nextName = cleanName(patch.name, "");
+      if (!nextName) throw new Error("配置名称不能为空。");
+      target.name = nextName;
+    }
+    if (patch.proxyUrl !== undefined) {
+      target.proxyUrl = validateProfileProxyUrl(patch.proxyUrl);
+      delete target.invalidProxyUrl;
+      delete target.proxyError;
+    }
+    if (patch.clashGroup !== undefined || patch.clashNode !== undefined) {
+      const nextGroup = patch.clashGroup !== undefined ? cleanClashField(patch.clashGroup) : cleanClashField(target.clashGroup);
+      const rawNode = patch.clashNode !== undefined ? cleanClashField(patch.clashNode) : cleanClashField(target.clashNode);
+      const nextNode = nextGroup ? rawNode : null;
+      target.clashGroup = nextNode ? nextGroup : null;
+      target.clashNode = nextNode;
+    }
+    if (patch.boundExitIp !== undefined) {
+      const prevIp = target.boundExitIp ?? null;
+      const nextIp = validateBoundExitIp(patch.boundExitIp);
+      target.boundExitIp = nextIp;
+      if (!nextIp) {
+        target.boundExitLabel = null;
+      } else if (patch.boundExitLabel !== undefined) {
+        target.boundExitLabel = cleanBoundExitLabel(patch.boundExitLabel);
+      } else if (nextIp !== prevIp) {
+        target.boundExitLabel = null;
+      }
+    } else if (patch.boundExitLabel !== undefined) {
+      target.boundExitLabel = target.boundExitIp ? cleanBoundExitLabel(patch.boundExitLabel) : null;
+    }
+    if (patch.windowSize !== undefined) {
+      target.windowSize = validateWindowSize(patch.windowSize);
+    }
+    target.updatedAt = new Date().toISOString();
+    await saveStore(stateDir, store);
+    return { ...store, updated: target };
+  });
+}
+
+async function switchAccountProfileUnlocked(stateDir, id) {
+  const store = await loadAccountProfilesUnlocked(stateDir);
   const target = store.profiles.find((p) => p.id === id);
   if (!target) throw new Error("未找到指定的账号配置。");
   store.activeId = target.id;
@@ -344,29 +378,57 @@ export async function switchAccountProfile(stateDir, id) {
   return { ...store, active: target };
 }
 
-export async function deleteAccountProfile(stateDir, id) {
-  if (id === DEFAULT_PROFILE_ID) throw new Error("默认配置不可删除。");
-  const store = await loadAccountProfiles(stateDir);
-  const index = store.profiles.findIndex((p) => p.id === id);
-  if (index < 0) throw new Error("未找到指定的账号配置。");
-  store.profiles.splice(index, 1);
-  if (store.activeId === id) store.activeId = DEFAULT_PROFILE_ID;
-  await saveStore(stateDir, store);
-  await rm(path.join(stateDir, "profiles", id), { recursive: true, force: true }).catch(() => {});
-  return store;
+export function switchAccountProfile(stateDir, id) {
+  return serialize(stateDir, () => switchAccountProfileUnlocked(stateDir, id));
 }
 
-export async function rotateAccountProfile(stateDir, { baseName = "重置后配置" } = {}) {
-  const current = await getActiveProfile(stateDir);
-  const windowSize = pickRandomWindowSize(current?.windowSize ?? null);
-  const stamp = new Date().toISOString().slice(5, 16).replace("T", " ");
-  const { created } = await createAccountProfile(stateDir, {
-    name: `${baseName} (${stamp})`,
-    proxyUrl: null,
-    windowSize,
+export function deleteAccountProfile(stateDir, id) {
+  if (id === DEFAULT_PROFILE_ID) return Promise.reject(new Error("默认配置不可删除。"));
+  return serialize(stateDir, async () => {
+    const store = await loadAccountProfilesUnlocked(stateDir);
+    const index = store.profiles.findIndex((p) => p.id === id);
+    if (index < 0) throw new Error("未找到指定的账号配置。");
+    store.profiles.splice(index, 1);
+    if (store.activeId === id) store.activeId = DEFAULT_PROFILE_ID;
+    await saveStore(stateDir, store);
+    await rm(path.join(stateDir, "profiles", id), { recursive: true, force: true }).catch(() => {});
+    return store;
   });
-  const switched = await switchAccountProfile(stateDir, created.id);
-  return { ...switched, rotated: created, windowSize };
+}
+
+export function rotateAccountProfile(stateDir, { baseName = "重置后配置" } = {}) {
+  return serialize(stateDir, async () => {
+    const store = await loadAccountProfilesUnlocked(stateDir);
+    if (store.profiles.length >= 20) throw new Error("最多支持创建 20 个账号配置。");
+    const current = store.profiles.find((p) => p.id === store.activeId) ?? store.profiles[0];
+    const windowSize = pickRandomWindowSize(current?.windowSize ?? null);
+    const stamp = new Date().toISOString().slice(5, 16).replace("T", " ");
+    const validatedName = cleanName(`${baseName} (${stamp})`, "");
+    const id = `profile-${randomUUID().slice(0, 8)}`;
+    const dirs = profileDirs(stateDir, id);
+    const now = new Date().toISOString();
+    const created = {
+      id,
+      name: validatedName,
+      builtin: false,
+      proxyUrl: null,
+      clashGroup: null,
+      clashNode: null,
+      boundExitIp: null,
+      boundExitLabel: null,
+      windowSize,
+      browserProfileDir: dirs.browserProfileDir,
+      claudeConfigDir: dirs.claudeConfigDir,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await mkdir(created.browserProfileDir, { recursive: true });
+    await mkdir(created.claudeConfigDir, { recursive: true });
+    store.profiles.push(created);
+    store.activeId = created.id;
+    await saveStore(stateDir, store);
+    return { ...store, active: created, rotated: created, windowSize };
+  });
 }
 
 export function resolveProfileProxy(profile, fallbackProxy = null) {

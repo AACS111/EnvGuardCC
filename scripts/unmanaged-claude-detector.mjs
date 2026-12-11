@@ -79,6 +79,7 @@ export function inspectClaudeProcesses(rows, { stateDir = '', managedPids = [] }
       name: String(row?.Name ?? row?.name ?? ''),
       executablePath: String(row?.ExecutablePath ?? row?.executablePath ?? ''),
       commandLine: String(row?.CommandLine ?? row?.commandLine ?? ''),
+      fallback: row?.Fallback === true || row?.fallback === true,
     }))
     .filter((row) => Number.isInteger(row.pid) && row.pid > 0 && row.name.toLowerCase() === 'claude.exe');
 
@@ -110,9 +111,12 @@ export function inspectClaudeProcesses(rows, { stateDir = '', managedPids = [] }
       .map((row) => row.pid),
   );
 
-  // Exclude child helper processes spawned by an unmanaged root desktop process in the same snapshot.
+  // Exclude child helper processes spawned by an unmanaged root desktop process in the same snapshot,
+  // and avoid false-flagging fallback rows without CommandLine/ParentProcessId when a managed Desktop is active.
   const desktopRootCandidates = allDesktopRows.filter(
-    (row) => !managedSet.has(row.pid) && !unmanagedSubprocesses.has(row.pid),
+    (row) => !managedSet.has(row.pid)
+      && !unmanagedSubprocesses.has(row.pid)
+      && !(row.fallback && managedSet.size > 0),
   );
   const candidatePids = new Set(desktopRootCandidates.map((row) => row.pid));
   const unmanagedRoots = desktopRootCandidates.filter((row) => !candidatePids.has(row.parentPid));
@@ -185,7 +189,7 @@ $items = @(
       Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine
   } catch {
     Get-Process -Name Claude -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session } |
-      ForEach-Object { @{ ProcessId = $_.Id; Name = 'Claude.exe'; ExecutablePath = $_.Path } }
+      ForEach-Object { @{ ProcessId = $_.Id; Name = 'Claude.exe'; ExecutablePath = $_.Path; Fallback = $true } }
   }
 )
 ConvertTo-Json -InputObject $items -Compress`;

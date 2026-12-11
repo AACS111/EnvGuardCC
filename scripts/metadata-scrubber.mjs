@@ -20,7 +20,7 @@ export function detectFormat(buffer) {
   return null;
 }
 
-export function scrubPng(buffer) {
+export function scrubPng(buffer, { keepIcc = true } = {}) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 8 || !buffer.subarray(0, 8).equals(PNG_SIGNATURE)) {
     throw new Error("无效的 PNG 文件格式。");
   }
@@ -35,7 +35,8 @@ export function scrubPng(buffer) {
       throw new Error(`PNG 数据块 ${type} 长度异常，文件可能已损坏。`);
     }
     const chunkSlice = buffer.subarray(offset, offset + chunkTotal);
-    if (PNG_STRIP_CHUNKS.has(type)) {
+    const stripIcc = !keepIcc && type === "iCCP";
+    if (PNG_STRIP_CHUNKS.has(type) || stripIcc) {
       let detail = "";
       if (type === "tEXt" || type === "iTXt") {
         const payload = buffer.subarray(offset + 8, offset + 8 + Math.min(length, 64));
@@ -45,7 +46,7 @@ export function scrubPng(buffer) {
       }
       removed.push({
         kind: type,
-        label: detail ? `PNG ${type} (${detail})` : `PNG ${type}`,
+        label: stripIcc ? "PNG iCCP (ICC)" : (detail ? `PNG ${type} (${detail})` : `PNG ${type}`),
         bytes: chunkTotal,
       });
     } else {
@@ -88,6 +89,13 @@ export function scrubJpeg(buffer, { keepIcc = true } = {}) {
     // Standalone markers without length
     if (marker === 0xd9) {
       kept.push(buffer.subarray(offset, nextOffset));
+      if (nextOffset < buffer.length) {
+        removed.push({
+          kind: "JPEG TRAILER",
+          label: "JPEG EOI 后附加数据",
+          bytes: buffer.length - nextOffset,
+        });
+      }
       break;
     }
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
@@ -95,10 +103,36 @@ export function scrubJpeg(buffer, { keepIcc = true } = {}) {
       offset = nextOffset;
       continue;
     }
-    // Start of Scan (SOS): copy entropy-coded image stream to end of file
+    // Start of Scan (SOS): copy SOS header + entropy-coded data up to next marker, preserving multi-scan progressive JPEGs while still stripping trailing segments & post-EOI trailers.
     if (marker === 0xda) {
-      kept.push(buffer.subarray(offset));
-      break;
+      let scanPos = nextOffset;
+      if (nextOffset + 2 <= buffer.length) {
+        const sosLen = buffer.readUInt16BE(nextOffset);
+        if (sosLen >= 2 && nextOffset + sosLen <= buffer.length) {
+          scanPos = nextOffset + sosLen;
+        }
+      }
+      while (scanPos < buffer.length) {
+        if (buffer[scanPos] !== 0xff) {
+          scanPos++;
+          continue;
+        }
+        let nextMarkerPos = scanPos;
+        while (nextMarkerPos < buffer.length && buffer[nextMarkerPos] === 0xff) nextMarkerPos++;
+        if (nextMarkerPos >= buffer.length) {
+          scanPos = buffer.length;
+          break;
+        }
+        const m = buffer[nextMarkerPos];
+        if (m === 0x00 || (m >= 0xd0 && m <= 0xd7)) {
+          scanPos = nextMarkerPos + 1;
+          continue;
+        }
+        break;
+      }
+      kept.push(buffer.subarray(offset, scanPos));
+      offset = scanPos;
+      continue;
     }
 
     if (nextOffset + 2 > buffer.length) {
@@ -169,6 +203,41 @@ const PDF_SENSITIVE_KEYS = [
   "Keywords",
 ];
 
+function findPdfBinaryStreams(latin) {
+  const ranges = [];
+  const streamRe = /\bstream\r?\n/g;
+  let match;
+  while ((match = streamRe.exec(latin)) !== null) {
+    const start = match.index + match[0].length;
+    const endIdx = latin.indexOf("endstream", start);
+    if (endIdx < 0) break;
+    ranges.push([start, endIdx]);
+    streamRe.lastIndex = endIdx + 9;
+  }
+  return ranges;
+}
+
+function insideRanges(pos, ranges) {
+  for (const [start, end] of ranges) {
+    if (pos >= start && pos < end) return true;
+    if (pos < start) break;
+  }
+  return false;
+}
+
+function isInsideOutlineDict(latin, keyIndex) {
+  const windowStart = Math.max(0, keyIndex - 1024);
+  const openIdx = latin.lastIndexOf("<<", keyIndex);
+  if (openIdx < windowStart) return false;
+  const closeBetween = latin.indexOf(">>", openIdx + 2);
+  if (closeBetween >= 0 && closeBetween < keyIndex) return false;
+  const closeIdx = latin.indexOf(">>", keyIndex);
+  const dictSlice = latin.slice(openIdx, closeIdx >= 0 ? Math.min(closeIdx + 2, keyIndex + 1024) : Math.min(latin.length, keyIndex + 1024));
+  // Strip literal parenthesized strings before checking outline dictionary keys so title text cannot trigger false positives.
+  const strippedSlice = dictSlice.replace(/\((?:\\.|[^\\)])*\)/g, "()");
+  return /\/(?:Parent|Next|Prev|First|Last|Dest|A)\b/.test(strippedSlice);
+}
+
 // 原位等长空格覆写，不改变 PDF 内部 xref 偏移表，确保清洗后的 PDF 100% 可正常打开。
 export function scrubPdf(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 5 || buffer.subarray(0, 5).toString("latin1") !== "%PDF-") {
@@ -176,21 +245,37 @@ export function scrubPdf(buffer) {
   }
   const out = Buffer.from(buffer);
   const latin = out.toString("latin1");
+  const streamRanges = findPdfBinaryStreams(latin);
   const removed = [];
   let scrubbedBytes = 0;
 
-  // 1. 清理 /Info 字典中的敏感字段（括号字符串 (...) 或十六进制字符串 <...>）
-  for (const key of PDF_SENSITIVE_KEYS) {
-    const parenRegex = new RegExp(`/${key}\\s*\\((?:\\\\.|[^\\\\)])*\\)`, "g");
-    let match;
-    while ((match = parenRegex.exec(latin)) !== null) {
-      const full = match[0];
-      const openIdx = full.indexOf("(");
-      const closeIdx = full.lastIndexOf(")");
-      if (openIdx >= 0 && closeIdx > openIdx + 1) {
-        const start = match.index + openIdx + 1;
-        const len = closeIdx - openIdx - 1;
-        out.fill(0x20, start, start + len);
+  // 1. 清理 /Info 字典中的敏感字段（括号嵌套字符串 (...) 或十六进制字符串 <...>），跳过二进制 stream 与 /Outlines 书签标题
+  const keyPattern = new RegExp(`/(${PDF_SENSITIVE_KEYS.join("|")})(?=[\\s(<])\\s*([(<])`, "g");
+  let match;
+  while ((match = keyPattern.exec(latin)) !== null) {
+    if (insideRanges(match.index, streamRanges)) continue;
+    const key = match[1];
+    if (key === "Title" && isInsideOutlineDict(latin, match.index)) continue;
+    const delim = match[2];
+    const openIdx = match.index + match[0].length - 1;
+    if (delim === "(") {
+      let depth = 1;
+      let cursor = openIdx + 1;
+      while (cursor < latin.length && depth > 0) {
+        const ch = latin[cursor];
+        if (ch === "\\") {
+          cursor += 2;
+          continue;
+        }
+        if (ch === "(") depth++;
+        else if (ch === ")") depth--;
+        cursor++;
+      }
+      if (depth !== 0) continue;
+      const closeIdx = cursor - 1;
+      const len = closeIdx - openIdx - 1;
+      if (len > 0) {
+        out.fill(0x20, openIdx + 1, closeIdx);
         scrubbedBytes += len;
         removed.push({
           kind: `PDF /${key}`,
@@ -198,16 +283,13 @@ export function scrubPdf(buffer) {
           bytes: len,
         });
       }
-    }
-    const hexRegex = new RegExp(`/${key}\\s*<[0-9a-fA-F\\s]+>`, "g");
-    while ((match = hexRegex.exec(latin)) !== null) {
-      const full = match[0];
-      const openIdx = full.indexOf("<");
-      const closeIdx = full.lastIndexOf(">");
-      if (openIdx >= 0 && closeIdx > openIdx + 1) {
-        const start = match.index + openIdx + 1;
-        const len = closeIdx - openIdx - 1;
-        out.fill(0x20, start, start + len);
+    } else {
+      let cursor = openIdx + 1;
+      while (cursor < latin.length && /[0-9a-fA-F\s]/.test(latin[cursor])) cursor++;
+      if (cursor >= latin.length || latin[cursor] !== ">") continue;
+      const len = cursor - openIdx - 1;
+      if (len > 0) {
+        out.fill(0x20, openIdx + 1, cursor);
         scrubbedBytes += len;
         removed.push({
           kind: `PDF /${key}`,
@@ -218,7 +300,7 @@ export function scrubPdf(buffer) {
     }
   }
 
-  // 2. 清理 XMP 元数据块（常含 +08:00 时区、工具名与本机用户路径）
+  // 2. 清理 XMP 元数据块（常含 +08:00 时区、工具名与本机用户路径；真实 PDF 中 XMP 常位于未压缩的 XML Metadata stream 内，不可跳过）
   const xmpRegex = /<x:xmpmeta[\s\S]*?<\/x:xmpmeta>/gi;
   let xmpMatch;
   while ((xmpMatch = xmpRegex.exec(latin)) !== null) {
@@ -245,7 +327,7 @@ export function scrubPdf(buffer) {
 
 export function scrubFileBuffer(buffer, { keepIcc = true } = {}) {
   const format = detectFormat(buffer);
-  if (format === "png") return scrubPng(buffer);
+  if (format === "png") return scrubPng(buffer, { keepIcc });
   if (format === "jpeg") return scrubJpeg(buffer, { keepIcc });
   if (format === "pdf") return scrubPdf(buffer);
   throw new Error("暂不支持该文件格式，当前支持 PNG、JPEG 与 PDF。");
@@ -523,6 +605,9 @@ export function createClipboardAutoScrubber({
   const supported = platform === "win32" || platform === "darwin" || typeof customWatcher === "function";
   let settings = { ...defaultMetadataScrubSettings };
   let active = false;
+  let watcherGeneration = 0;
+  let controlGeneration = 0;
+  let settingsQueue = Promise.resolve();
   let stopHandle = null;
   let lastCleanHash = null;
   let lastCleanAt = 0;
@@ -533,7 +618,10 @@ export function createClipboardAutoScrubber({
   let lastError = null;
   let processing = Promise.resolve();
 
-  async function processRawPng(rawBuffer) {
+  async function processRawPng(rawBuffer, expectedGeneration = null) {
+    if (expectedGeneration !== null && expectedGeneration !== watcherGeneration) {
+      return { scrubbed: false, staleWatcher: true };
+    }
     if (!Buffer.isBuffer(rawBuffer) || rawBuffer.length < 8) return { scrubbed: false };
     const hash = sha256(rawBuffer);
     // 防死循环：如果是自己刚刚写回的干净图，直接跳过
@@ -542,13 +630,16 @@ export function createClipboardAutoScrubber({
     }
     let result;
     try {
-      result = scrubPng(rawBuffer);
+      result = scrubPng(rawBuffer, { keepIcc: settings.keepIcc });
     } catch {
       return { scrubbed: false };
     }
     if (result.bytesRemoved <= 0) {
       // 本身不含敏感元数据，无需重写剪贴板，完全不打扰用户
       return { scrubbed: false, alreadyClean: true };
+    }
+    if (expectedGeneration !== null && expectedGeneration !== watcherGeneration) {
+      return { scrubbed: false, staleWatcher: true };
     }
     await writeClean(result.cleanBuffer);
     lastCleanHash = sha256(result.cleanBuffer);
@@ -561,14 +652,17 @@ export function createClipboardAutoScrubber({
     return { scrubbed: true, result };
   }
 
-  function enqueuePng(rawBuffer) {
+  function enqueuePng(rawBuffer, expectedGeneration = null) {
+    if (expectedGeneration !== null && expectedGeneration !== watcherGeneration) {
+      return processing;
+    }
     processing = processing
-      .then(() => processRawPng(rawBuffer))
+      .then(() => processRawPng(rawBuffer, expectedGeneration))
       .catch((error) => { lastError = error instanceof Error ? error.message : String(error); });
     return processing;
   }
 
-  function startWindowsWatcher() {
+  function startWindowsWatcher(generation) {
     const psExe = windowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe");
     const pollMs = Math.max(400, Number(intervalMs) || 1000);
     const watchDir = path.join(tmpdir(), `envguard-clipwatch-${randomUUID()}`);
@@ -628,8 +722,9 @@ export function createClipboardAutoScrubber({
         if (!filePath) continue;
         void (async () => {
           try {
+            if (generation !== watcherGeneration) return;
             const raw = await readFile(filePath);
-            await enqueuePng(raw);
+            await enqueuePng(raw, generation);
           } catch {
             // ignore transient file errors
           } finally {
@@ -639,10 +734,12 @@ export function createClipboardAutoScrubber({
       }
     });
     child.on("error", (error) => {
+      if (generation !== watcherGeneration) return;
       lastError = error.message;
       active = false;
     });
     child.on("exit", () => {
+      if (generation !== watcherGeneration) return;
       active = false;
     });
     return () => {
@@ -651,12 +748,12 @@ export function createClipboardAutoScrubber({
     };
   }
 
-  function startMacWatcher() {
+  function startMacWatcher(generation) {
     let lastCount = null;
     let busy = false;
     const pollMs = Math.max(800, Number(intervalMs) || 3000);
     const timer = setInterval(() => {
-      if (busy || !active) return;
+      if (busy || !active || generation !== watcherGeneration) return;
       busy = true;
       void (async () => {
         const tmpFile = path.join(tmpdir(), `envguard-mac-clip-${randomUUID()}.png`);
@@ -685,9 +782,9 @@ export function createClipboardAutoScrubber({
             const tag = out.slice(0, sep);
             const nextCount = Number(out.slice(sep + 1));
             if (Number.isFinite(nextCount)) lastCount = nextCount;
-            if (tag === "SAVED") {
+            if (tag === "SAVED" && generation === watcherGeneration) {
               const raw = await readFile(tmpFile);
-              await enqueuePng(raw);
+              await enqueuePng(raw, generation);
             }
           }
         } catch (error) {
@@ -704,18 +801,20 @@ export function createClipboardAutoScrubber({
 
   function start() {
     if (!supported || !settings.autoClipboard || active) return;
+    const generation = ++watcherGeneration;
     active = true;
     lastError = null;
     if (typeof customWatcher === "function") {
-      stopHandle = customWatcher((rawBuffer) => enqueuePng(rawBuffer));
+      stopHandle = customWatcher((rawBuffer) => enqueuePng(rawBuffer, generation));
     } else if (platform === "win32") {
-      stopHandle = startWindowsWatcher();
+      stopHandle = startWindowsWatcher(generation);
     } else if (platform === "darwin") {
-      stopHandle = startMacWatcher();
+      stopHandle = startMacWatcher(generation);
     }
   }
 
-  function stop() {
+  function stopWatcherOnly() {
+    watcherGeneration++;
     active = false;
     if (typeof stopHandle === "function") {
       try { stopHandle(); } catch { /* ignore */ }
@@ -723,18 +822,37 @@ export function createClipboardAutoScrubber({
     }
   }
 
+  function stop() {
+    controlGeneration++;
+    stopWatcherOnly();
+  }
+
+  const serializeSettings = (task) => {
+    const next = settingsQueue.then(task, task);
+    settingsQueue = next.catch(() => {});
+    return next;
+  };
+
   return {
-    async load() {
-      settings = await readMetadataScrubSettings(stateDir);
-      if (settings.autoClipboard) start();
-      else stop();
-      return this.status();
+    load() {
+      const opControl = controlGeneration;
+      return serializeSettings(async () => {
+        settings = await readMetadataScrubSettings(stateDir);
+        if (opControl !== controlGeneration) return this.status();
+        if (settings.autoClipboard) start();
+        else stopWatcherOnly();
+        return this.status();
+      });
     },
-    async updateSettings(patch) {
-      settings = await saveMetadataScrubSettings(stateDir, patch);
-      if (settings.autoClipboard) start();
-      else stop();
-      return this.status();
+    updateSettings(patch) {
+      const opControl = controlGeneration;
+      return serializeSettings(async () => {
+        settings = await saveMetadataScrubSettings(stateDir, patch);
+        if (opControl !== controlGeneration) return this.status();
+        if (settings.autoClipboard) start();
+        else stopWatcherOnly();
+        return this.status();
+      });
     },
     processRawPng,
     start,

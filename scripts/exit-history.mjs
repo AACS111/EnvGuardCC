@@ -2,6 +2,7 @@
 // 频繁换 IP 本身就是风险画像的一部分，因此这里记录 48h 内的出口变化，而不是只看当前值。
 // 只保存 IP 与时间，不保存任何账号信息。
 
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { isIP } from "node:net";
@@ -28,12 +29,12 @@ function isValidIp(value) {
 async function write(stateDir, entries) {
   const target = file(stateDir);
   await mkdir(path.dirname(target), { recursive: true });
-  const temporary = `${target}.${process.pid}.tmp`;
+  const temporary = `${target}.${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, `${JSON.stringify({ entries }, null, 2)}\n`, { mode: 0o600 });
     await rename(temporary, target);
   } finally {
-    await rm(temporary, { force: true });
+    await rm(temporary, { force: true }).catch(() => {});
   }
 }
 
@@ -66,10 +67,14 @@ export function recordExit(stateDir, ip, { now = Date.now(), windowMs = DEFAULT_
   });
 }
 
-export async function readExitHistory(stateDir, { now = Date.now(), windowMs = DEFAULT_WINDOW_MS } = {}) {
-  await operations.get(path.resolve(stateDir))?.catch(() => {});
+async function readExitHistoryUnlocked(stateDir, { now = Date.now(), windowMs = DEFAULT_WINDOW_MS } = {}) {
   const entries = (await read(stateDir)).filter((entry) => entry.at <= now && now - entry.at <= windowMs).sort((a, b) => a.at - b.at);
   return summarize(entries, { windowMs, current: entries.at(-1)?.ip ?? null });
+}
+
+export async function readExitHistory(stateDir, { now = Date.now(), windowMs = DEFAULT_WINDOW_MS } = {}) {
+  await operations.get(path.resolve(stateDir))?.catch(() => {});
+  return readExitHistoryUnlocked(stateDir, { now, windowMs });
 }
 
 function summarize(entries, { windowMs, current }) {
@@ -105,30 +110,32 @@ function preResetFile(stateDir) {
 }
 
 /** 记录重置前使用过的历史出口 IP 快照，用于封号重置后的旧 IP 撞车警告。 */
-export async function recordPreResetExitSnapshot(stateDir, { extraIps = [], now = Date.now() } = {}) {
-  if (!stateDir) return null;
-  const history = await readExitHistory(stateDir, { now });
-  const existing = await readPreResetExitSnapshot(stateDir);
-  const merged = new Set([
-    ...(existing?.ips ?? []),
-    ...(history.ips ?? []),
-    ...(history.current ? [history.current] : []),
-    ...extraIps.filter(isValidIp).map((ip) => String(ip).trim()),
-  ]);
-  const snapshot = {
-    recordedAt: new Date(now).toISOString(),
-    ips: [...merged].slice(-32),
-  };
-  const target = preResetFile(stateDir);
-  await mkdir(path.dirname(target), { recursive: true });
-  const temporary = `${target}.${process.pid}.tmp`;
-  try {
-    await writeFile(temporary, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600 });
-    await rename(temporary, target);
-  } finally {
-    await rm(temporary, { force: true }).catch(() => {});
-  }
-  return snapshot;
+export function recordPreResetExitSnapshot(stateDir, { extraIps = [], now = Date.now() } = {}) {
+  if (!stateDir) return Promise.resolve(null);
+  return serialize(stateDir, async () => {
+    const history = await readExitHistoryUnlocked(stateDir, { now });
+    const existing = await readPreResetExitSnapshot(stateDir);
+    const merged = new Set([
+      ...(existing?.ips ?? []),
+      ...(history.ips ?? []),
+      ...(history.current ? [history.current] : []),
+      ...extraIps.filter(isValidIp).map((ip) => String(ip).trim()),
+    ]);
+    const snapshot = {
+      recordedAt: new Date(now).toISOString(),
+      ips: [...merged].slice(-32),
+    };
+    const target = preResetFile(stateDir);
+    await mkdir(path.dirname(target), { recursive: true });
+    const temporary = `${target}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temporary, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600 });
+      await rename(temporary, target);
+    } finally {
+      await rm(temporary, { force: true }).catch(() => {});
+    }
+    return snapshot;
+  });
 }
 
 export async function readPreResetExitSnapshot(stateDir) {
