@@ -12,6 +12,15 @@ import {
 } from "../src/detection/exit-policy.mjs";
 
 const policyFile = (stateDir) => path.join(stateDir, "exit-policy.json");
+const operations = new Map();
+const serialize = (stateDir, action) => {
+  if (!stateDir) return Promise.resolve().then(action);
+  const key = path.resolve(stateDir);
+  const next = (operations.get(key) ?? Promise.resolve()).catch(() => {}).then(action);
+  operations.set(key, next);
+  void next.finally(() => { if (operations.get(key) === next) operations.delete(key); }).catch(() => {});
+  return next;
+};
 
 function isValidStoredPolicyShape(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
@@ -47,6 +56,12 @@ async function backupCorruptedPolicy(stateDir) {
 
 export async function readExitPolicy(stateDir) {
   if (!stateDir) return defaultExitPolicy();
+  await operations.get(path.resolve(stateDir))?.catch(() => {});
+  return readExitPolicyUnlocked(stateDir);
+}
+
+async function readExitPolicyUnlocked(stateDir) {
+  if (!stateDir) return defaultExitPolicy();
   try {
     const raw = JSON.parse(await readFile(policyFile(stateDir), "utf8"));
     if (!isValidStoredPolicyShape(raw)) {
@@ -65,14 +80,14 @@ export async function readExitPolicy(stateDir) {
 
 async function readPolicyWithRecoveryState(stateDir) {
   try {
-    return { policy: await readExitPolicy(stateDir), corrupted: false };
+    return { policy: await readExitPolicyUnlocked(stateDir), corrupted: false };
   } catch (error) {
     if (error?.code !== "EXIT_POLICY_CORRUPTED") throw error;
     return { policy: defaultExitPolicy(), corrupted: true };
   }
 }
 
-export async function saveExitPolicy(stateDir, input) {
+async function saveExitPolicyUnlocked(stateDir, input) {
   const normalized = normalizeExitPolicy(input);
   if (!stateDir) return normalized;
   const file = policyFile(stateDir);
@@ -87,63 +102,80 @@ export async function saveExitPolicy(stateDir, input) {
   return normalized;
 }
 
-export async function updateExitPolicySettings(stateDir, patch = {}) {
-  const allowCorruptRecovery = patch?.clearAnchor === true;
-  const { policy: current, corrupted } = allowCorruptRecovery
-    ? await readPolicyWithRecoveryState(stateDir)
-    : { policy: await readExitPolicy(stateDir), corrupted: false };
-  const next = normalizeExitPolicy({
-    ...current,
-    ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
-    ...(patch.autoCircuitBreak !== undefined ? { autoCircuitBreak: patch.autoCircuitBreak } : {}),
-    ...(patch.closeBrowserOnBreak !== undefined ? { closeBrowserOnBreak: patch.closeBrowserOnBreak } : {}),
-    ...(patch.clearAnchor === true ? { anchor: null, circuitBreak: null } : {}),
+export function saveExitPolicy(stateDir, input) {
+  return serialize(stateDir, () => saveExitPolicyUnlocked(stateDir, input));
+}
+
+export function updateExitPolicySettings(stateDir, patch = {}) {
+  return serialize(stateDir, async () => {
+    const allowCorruptRecovery = patch?.clearAnchor === true;
+    const { policy: current, corrupted } = allowCorruptRecovery
+      ? await readPolicyWithRecoveryState(stateDir)
+      : { policy: await readExitPolicyUnlocked(stateDir), corrupted: false };
+    const next = normalizeExitPolicy({
+      ...current,
+      ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
+      ...(patch.autoCircuitBreak !== undefined ? { autoCircuitBreak: patch.autoCircuitBreak } : {}),
+      ...(patch.closeBrowserOnBreak !== undefined ? { closeBrowserOnBreak: patch.closeBrowserOnBreak } : {}),
+      ...(patch.clearAnchor === true ? { anchor: null, circuitBreak: null } : {}),
+    });
+    if (next.mode === "static" && next.anchor && !next.anchor.ip) {
+      throw new Error("切换到静态出口模式前请清除缺少 IP 的旧锚点或重新确认当前出口。");
+    }
+    if (corrupted) await backupCorruptedPolicy(stateDir);
+    return saveExitPolicyUnlocked(stateDir, next);
   });
-  if (next.mode === "static" && next.anchor && !next.anchor.ip) {
-    throw new Error("切换到静态出口模式前请清除缺少 IP 的旧锚点或重新确认当前出口。");
-  }
-  if (corrupted) await backupCorruptedPolicy(stateDir);
-  return saveExitPolicy(stateDir, next);
 }
 
-export async function confirmExitAnchor(stateDir, exit) {
-  const anchor = createAnchorFromExit(exit);
-  if (!anchor) throw new Error("缺少有效的出口信息，无法绑定新锚点。");
-  if (anchor.ip && isIP(anchor.ip) === 0) {
-    throw new Error("出口 IP 格式无效，无法绑定新锚点。");
-  }
-  const current = await readExitPolicy(stateDir);
-  if (current.mode === "static" && !anchor.ip) {
-    throw new Error("静态出口模式需要有效的出口 IP，无法绑定新锚点。");
-  }
-  const next = {
-    ...current,
-    anchor,
-    circuitBreak: null,
-  };
-  return saveExitPolicy(stateDir, next);
+export function confirmExitAnchor(stateDir, exit) {
+  return serialize(stateDir, async () => {
+    const anchor = createAnchorFromExit(exit);
+    if (!anchor) throw new Error("缺少有效的出口信息，无法绑定新锚点。");
+    if (anchor.ip && isIP(anchor.ip) === 0) {
+      throw new Error("出口 IP 格式无效，无法绑定新锚点。");
+    }
+    const current = await readExitPolicyUnlocked(stateDir);
+    if (current.mode === "static" && !anchor.ip) {
+      throw new Error("静态出口模式需要有效的出口 IP，无法绑定新锚点。");
+    }
+    const next = {
+      ...current,
+      anchor,
+      circuitBreak: null,
+    };
+    return saveExitPolicyUnlocked(stateDir, next);
+  });
 }
 
-export async function ensureExitAnchorBound(stateDir, exit) {
-  const current = await readExitPolicy(stateDir);
-  const bound = bindAnchorIfEmpty(current, exit);
-  if (bound.anchor !== current.anchor) {
-    return saveExitPolicy(stateDir, bound);
-  }
-  return current;
+export function ensureExitAnchorBound(stateDir, exit) {
+  return serialize(stateDir, async () => {
+    const current = await readExitPolicyUnlocked(stateDir);
+    if (current.anchor) return current;
+    const candidate = createAnchorFromExit(exit);
+    if (current.mode === "static" && (!candidate?.ip || isIP(candidate.ip) === 0)) {
+      throw new Error("静态出口模式需要有效的出口 IP，无法自动绑定锚点。");
+    }
+    const bound = bindAnchorIfEmpty(current, exit);
+    if (bound.anchor !== current.anchor) {
+      return saveExitPolicyUnlocked(stateDir, bound);
+    }
+    return current;
+  });
 }
 
-export async function recordExitCircuitBreak(stateDir, evaluation) {
-  const current = await readExitPolicy(stateDir);
-  return saveExitPolicy(stateDir, {
-    ...current,
-    circuitBreak: {
-      active: true,
-      triggeredAt: new Date().toISOString(),
-      violation: evaluation.violation || "drift",
-      reason: evaluation.reason || "检测到出口策略违约，已触发熔断。",
-      observedExit: evaluation.current || null,
-    },
+export function recordExitCircuitBreak(stateDir, evaluation) {
+  return serialize(stateDir, async () => {
+    const current = await readExitPolicyUnlocked(stateDir);
+    return saveExitPolicyUnlocked(stateDir, {
+      ...current,
+      circuitBreak: {
+        active: true,
+        triggeredAt: new Date().toISOString(),
+        violation: evaluation.violation || "drift",
+        reason: evaluation.reason || "检测到出口策略违约，已触发熔断。",
+        observedExit: evaluation.current || null,
+      },
+    });
   });
 }
 

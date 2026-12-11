@@ -135,8 +135,8 @@ export function normalizeCustomDomain(input) {
   if (!raw || raw.length > 253 || isIP(raw) !== 0 || !DOMAIN_PATTERN.test(raw)) {
     throw new Error(`无效域名：${input}`);
   }
-  const tld = raw.split('.').pop();
-  if (INTERNAL_SUFFIXES.has(raw) || INTERNAL_SUFFIXES.has(tld)) {
+  const isInternal = [...INTERNAL_SUFFIXES].some((suffix) => raw === suffix || raw.endsWith(`.${suffix}`));
+  if (isInternal) {
     throw new Error(`不允许添加本机或内网域名：${input}`);
   }
   return raw;

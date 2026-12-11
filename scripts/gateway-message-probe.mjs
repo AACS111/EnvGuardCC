@@ -11,12 +11,18 @@ export async function probeLiveGateway(server, targets) {
   const body = JSON.stringify({ model: "checkcc-local-simulation", max_tokens: 16, messages: [{ role: "user", content: "本地模拟消息验证" }] });
   let received;
   const receiver = http.createServer(async (request, response) => {
-    let text = "";
-    for await (const chunk of request) text += chunk;
-    const safeKeys = ["accept-language", "x-checkcc-target-locale", "user-agent", "anthropic-version", "content-type", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-ch-ua", "sec-ch-ua-platform", "x-stainless-os", "x-stainless-runtime", "x-stainless-arch"];
-    received = { headers: Object.fromEntries(safeKeys.filter((key) => typeof request.headers[key] === "string").map((key) => [key, request.headers[key]])), headersIntegrity: request.headers["x-api-key"] === "checkcc-local-dummy-key" && request.headers["anthropic-version"] === "2023-06-01" && !request.headers["x-checkcc-simulation"], language: request.headers["accept-language"] ?? "", locale: request.headers["x-checkcc-target-locale"] ?? "", body: text };
-    response.writeHead(200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify({ type: "message", role: "assistant", content: [{ type: "text", text: "local simulation received" }] }));
+    try {
+      let text = "";
+      for await (const chunk of request) text += chunk;
+      const safeKeys = ["accept-language", "x-checkcc-target-locale", "user-agent", "anthropic-version", "content-type", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-ch-ua", "sec-ch-ua-platform", "x-stainless-os", "x-stainless-runtime", "x-stainless-arch"];
+      received = { headers: Object.fromEntries(safeKeys.filter((key) => typeof request.headers[key] === "string").map((key) => [key, request.headers[key]])), headersIntegrity: request.headers["x-api-key"] === "checkcc-local-dummy-key" && request.headers["anthropic-version"] === "2023-06-01" && !request.headers["x-checkcc-simulation"], language: request.headers["accept-language"] ?? "", locale: request.headers["x-checkcc-target-locale"] ?? "", body: text };
+      if (!response.destroyed) {
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ type: "message", role: "assistant", content: [{ type: "text", text: "local simulation received" }] }));
+      }
+    } catch {
+      if (!response.destroyed) response.destroy();
+    }
   });
   try {
     await new Promise((resolve, reject) => {

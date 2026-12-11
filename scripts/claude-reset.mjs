@@ -4,6 +4,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { recordPreResetExitSnapshot } from './exit-history.mjs';
+import { windowsSystemExecutable } from './windows-timezone.mjs';
 
 const exec = promisify(execFile);
 const bundle = 'com.anthropic.claudefordesktop';
@@ -629,13 +630,44 @@ function isPidAlive(pid) {
   }
 }
 
-export async function isManagedBrowserRunning({ stateDir = '', pidAlive = isPidAlive } = {}) {
+async function defaultVerifyManagedPid(pid, stateDir, platform = process.platform, run = exec) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    let cmdline = '';
+    if (platform === 'win32') {
+      const psExe = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
+      const script = `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue; if ($p) { "$($p.Name) $($p.CommandLine)" }`;
+      const { stdout } = await run(psExe, ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, timeout: 3000, maxBuffer: 65536 });
+      cmdline = String(stdout ?? '');
+    } else if (platform === 'darwin' || platform === 'linux') {
+      const { stdout } = await run(platform === 'darwin' ? '/bin/ps' : 'ps', ['-p', String(pid), '-o', 'args='], { timeout: 3000, maxBuffer: 65536 });
+      cmdline = String(stdout ?? '');
+    } else {
+      return true;
+    }
+    const norm = cmdline.replace(/[\\/]+/g, '/').toLowerCase();
+    const normState = stateDir.trim().replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase();
+    if (normState && norm.includes(normState)) return true;
+    return /--user-data-dir=/i.test(cmdline) && /(?:protected-(?:web|desktop)|profiles[\\/])/i.test(cmdline);
+  } catch {
+    return false;
+  }
+}
+
+export async function isManagedBrowserRunning({ stateDir = '', pidAlive = isPidAlive, verifyPid = null, platform = process.platform, run = exec } = {}) {
   if (typeof stateDir !== 'string' || !stateDir.trim()) return false;
   for (const name of ['managed-web.pid', 'managed-desktop.pid']) {
     try {
       const raw = await readFile(path.join(stateDir, name), 'utf8');
       const pid = Number.parseInt(raw.trim(), 10);
-      if (pidAlive(pid)) return true;
+      if (!pidAlive(pid)) continue;
+      if (typeof verifyPid === 'function') {
+        if (await verifyPid(pid, stateDir)) return true;
+      } else if (pidAlive === isPidAlive) {
+        if (await defaultVerifyManagedPid(pid, stateDir, platform, run)) return true;
+      } else {
+        return true;
+      }
     } catch { /* ignore missing or unreadable pid file */ }
   }
   return false;

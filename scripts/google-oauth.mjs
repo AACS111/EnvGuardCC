@@ -100,6 +100,7 @@ export function openExternalUrl(url, { platform = process.platform, run = spawn 
     } else {
       child = run("xdg-open", [url], { detached: true, stdio: "ignore" });
     }
+    child?.on?.("error", () => {});
     child?.unref?.();
     return true;
   } catch {
@@ -157,9 +158,13 @@ async function readJsonFile(filePath) {
 
 async function writeJsonFile(filePath, value) {
   await mkdir(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp`;
-  await writeFile(tmp, JSON.stringify(value, null, 2), { mode: 0o600 });
-  await rename(tmp, filePath);
+  const tmp = `${filePath}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify(value, null, 2), { mode: 0o600 });
+    await rename(tmp, filePath);
+  } finally {
+    await rm(tmp, { force: true }).catch(() => {});
+  }
 }
 
 export function createGoogleOAuthService({
@@ -179,6 +184,12 @@ export function createGoogleOAuthService({
 
   let activeFlow = null; // { id, state, nonce, verifier, redirectUri, authUrl, startedAt, server, timer, status, error, opened }
   let lastFlowSummary = { status: "idle", authUrl: null, redirectUri: null, startedAt: null, completedAt: null, error: null, opened: false };
+  let accountQueue = Promise.resolve();
+  const serializeAccount = (task) => {
+    const next = accountQueue.then(task, task);
+    accountQueue = next.catch(() => {});
+    return next;
+  };
 
   async function resolveCredentials() {
     const envId = normalizeClientId(env.CHECKCC_GOOGLE_OAUTH_CLIENT_ID);
@@ -221,7 +232,10 @@ export function createGoogleOAuthService({
     if (!validClientId(normalizedId)) {
       throw new Error("请输入有效的 Google OAuth Client ID（通常以 .apps.googleusercontent.com 结尾）。");
     }
-    const existing = await readJsonFile(configFile);
+    const existing = await readJsonFile(configFile).catch((error) => {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    });
     const nextSecret = clearSecret
       ? ""
       : (typeof clientSecret === "string" && clientSecret.trim() ? clientSecret.trim() : normalizeClientSecret(existing?.clientSecret));
@@ -242,10 +256,11 @@ export function createGoogleOAuthService({
     return readJsonFile(accountFile);
   }
 
-  async function closeActiveServer({ force = true } = {}) {
+  async function closeActiveServer({ force = true, flowId = null } = {}) {
     const flow = activeFlow;
-    activeFlow = null;
     if (!flow) return;
+    if (flowId && flow.id !== flowId) return;
+    activeFlow = null;
     if (flow.timer) clearTimeout(flow.timer);
     if (flow.server?.listening) {
       if (force) flow.server.closeAllConnections?.();
@@ -269,7 +284,7 @@ export function createGoogleOAuthService({
 
   async function logout() {
     await closeActiveServer();
-    await rm(accountFile, { force: true });
+    await serializeAccount(() => rm(accountFile, { force: true }));
     lastFlowSummary = { status: "idle", authUrl: null, redirectUri: null, startedAt: null, completedAt: null, error: null, opened: false };
     return snapshot();
   }
@@ -310,58 +325,73 @@ export function createGoogleOAuthService({
     }
 
     const userinfo = userinfoRes.data;
+    const userinfoSub = typeof userinfo.sub === "string" ? userinfo.sub.trim() : "";
+    if (!userinfoSub) {
+      throw new Error("Google UserInfo 缺少有效的用户标识（sub），已拒绝本次登录。");
+    }
     const decodedIdToken = decodeJwtUnverified(tokenData.id_token);
     const claims = decodedIdToken.payload && typeof decodedIdToken.payload === "object" ? decodedIdToken.payload : null;
-    if (claims?.nonce && claims.nonce !== flow.nonce) {
-      throw new Error("Google 返回的 id_token nonce 校验不一致，已拒绝本次登录。");
-    }
-    if (claims?.aud && claims.aud !== creds.clientId) {
-      throw new Error("Google 返回的 id_token aud 与当前 Client ID 不一致，已拒绝本次登录。");
+    if (tokenData.id_token) {
+      if (!claims || claims.nonce !== flow.nonce) {
+        throw new Error("Google 返回的 id_token 缺少有效 nonce 或校验不一致，已拒绝本次登录。");
+      }
+      const validAud = claims.aud === creds.clientId || (Array.isArray(claims.aud) && claims.aud.includes(creds.clientId));
+      if (!validAud) {
+        throw new Error("Google 返回的 id_token aud 与当前 Client ID 不一致，已拒绝本次登录。");
+      }
+      if (claims.sub !== userinfoSub) {
+        throw new Error("Google UserInfo 与 id_token 的用户标识（sub）不一致，已拒绝本次登录。");
+      }
     }
 
-    const now = new Date().toISOString();
-    const existing = await readAccount();
-    const sub = String(userinfo.sub || claims?.sub || "");
-    const sameAccount = Boolean(existing?.profile?.sub && sub && existing.profile.sub === sub);
-    const grantedScopes = typeof tokenData.scope === "string"
-      ? tokenData.scope.split(/\s+/).filter(Boolean)
-      : [...CLAUDE_LIKE_SCOPES];
+    return serializeAccount(async () => {
+      if (activeFlow?.id !== flow.id) {
+        throw new Error("本次 Google 授权流程已取消或被新流程取代。");
+      }
+      const now = new Date().toISOString();
+      const existing = await readAccount();
+      const sub = userinfoSub;
+      const sameAccount = Boolean(existing?.profile?.sub && sub && existing.profile.sub === sub);
+      const grantedScopes = typeof tokenData.scope === "string"
+        ? tokenData.scope.split(/\s+/).filter(Boolean)
+        : [...CLAUDE_LIKE_SCOPES];
 
-    const accountRecord = {
-      provider: "google",
-      registeredAt: sameAccount && existing.registeredAt ? existing.registeredAt : now,
-      lastLoginAt: now,
-      loginCount: sameAccount && Number.isInteger(existing.loginCount) ? existing.loginCount + 1 : 1,
-      profile: {
-        sub,
-        email: typeof userinfo.email === "string" ? userinfo.email : (typeof claims?.email === "string" ? claims.email : ""),
-        email_verified: typeof userinfo.email_verified === "boolean" ? userinfo.email_verified : (typeof claims?.email_verified === "boolean" ? claims.email_verified : null),
-        name: typeof userinfo.name === "string" ? userinfo.name : (typeof claims?.name === "string" ? claims.name : ""),
-        given_name: typeof userinfo.given_name === "string" ? userinfo.given_name : (typeof claims?.given_name === "string" ? claims.given_name : ""),
-        family_name: typeof userinfo.family_name === "string" ? userinfo.family_name : (typeof claims?.family_name === "string" ? claims.family_name : ""),
-        picture: typeof userinfo.picture === "string" ? userinfo.picture : (typeof claims?.picture === "string" ? claims.picture : ""),
-        locale: typeof userinfo.locale === "string" ? userinfo.locale : (typeof claims?.locale === "string" ? claims.locale : ""),
-        hd: typeof userinfo.hd === "string" ? userinfo.hd : (typeof claims?.hd === "string" ? claims.hd : ""),
-      },
-      inspection: {
-        requestedScopes: [...CLAUDE_LIKE_SCOPES],
-        grantedScopes,
-        userinfo,
-        idTokenHeader: decodedIdToken.header,
-        idTokenClaims: claims,
-        tokenMeta: {
-          token_type: typeof tokenData.token_type === "string" ? tokenData.token_type : "Bearer",
-          expires_in: Number.isFinite(tokenData.expires_in) ? tokenData.expires_in : null,
-          has_id_token: Boolean(tokenData.id_token),
-          has_access_token: Boolean(tokenData.access_token),
-          has_refresh_token: Boolean(tokenData.refresh_token),
+      const accountRecord = {
+        provider: "google",
+        registeredAt: sameAccount && existing.registeredAt ? existing.registeredAt : now,
+        lastLoginAt: now,
+        loginCount: sameAccount && Number.isInteger(existing.loginCount) ? existing.loginCount + 1 : 1,
+        profile: {
+          sub,
+          email: typeof userinfo.email === "string" ? userinfo.email : (typeof claims?.email === "string" ? claims.email : ""),
+          email_verified: typeof userinfo.email_verified === "boolean" ? userinfo.email_verified : (typeof claims?.email_verified === "boolean" ? claims.email_verified : null),
+          name: typeof userinfo.name === "string" ? userinfo.name : (typeof claims?.name === "string" ? claims.name : ""),
+          given_name: typeof userinfo.given_name === "string" ? userinfo.given_name : (typeof claims?.given_name === "string" ? claims.given_name : ""),
+          family_name: typeof userinfo.family_name === "string" ? userinfo.family_name : (typeof claims?.family_name === "string" ? claims.family_name : ""),
+          picture: typeof userinfo.picture === "string" ? userinfo.picture : (typeof claims?.picture === "string" ? claims.picture : ""),
+          locale: typeof userinfo.locale === "string" ? userinfo.locale : (typeof claims?.locale === "string" ? claims.locale : ""),
+          hd: typeof userinfo.hd === "string" ? userinfo.hd : (typeof claims?.hd === "string" ? claims.hd : ""),
         },
-        viaProxy: proxy ? { mode: "http-connect", source: proxy.source, address: proxy.url.origin } : { mode: "direct", source: "direct", address: null },
-        completedAt: now,
-      },
-    };
-    await writeJsonFile(accountFile, accountRecord);
-    return accountRecord;
+        inspection: {
+          requestedScopes: [...CLAUDE_LIKE_SCOPES],
+          grantedScopes,
+          userinfo,
+          idTokenHeader: decodedIdToken.header,
+          idTokenClaims: claims,
+          tokenMeta: {
+            token_type: typeof tokenData.token_type === "string" ? tokenData.token_type : "Bearer",
+            expires_in: Number.isFinite(tokenData.expires_in) ? tokenData.expires_in : null,
+            has_id_token: Boolean(tokenData.id_token),
+            has_access_token: Boolean(tokenData.access_token),
+            has_refresh_token: Boolean(tokenData.refresh_token),
+          },
+          viaProxy: proxy ? { mode: "http-connect", source: proxy.source, address: proxy.url.origin } : { mode: "direct", source: "direct", address: null },
+          completedAt: now,
+        },
+      };
+      await writeJsonFile(accountFile, accountRecord);
+      return accountRecord;
+    });
   }
 
   async function startFlow({ open = true } = {}) {
@@ -387,12 +417,13 @@ export function createGoogleOAuthService({
       server: null,
       timer: null,
       opened: false,
+      handled: false,
     };
 
     const callbackServer = http.createServer(async (req, res) => {
       const sendHtml = (status, html, closeAfter = false) => {
         if (closeAfter) {
-          res.once("finish", () => { void closeActiveServer({ force: false }); });
+          res.once("finish", () => { void closeActiveServer({ force: false, flowId: flow.id }); });
         }
         res.writeHead(status, {
           "Content-Type": "text/html; charset=utf-8",
@@ -406,13 +437,19 @@ export function createGoogleOAuthService({
         if (req.method !== "GET" || reqUrl.pathname !== "/oauth/google/callback") {
           return sendHtml(404, callbackHtml({ ok: false, title: "无效回调路径", detail: "请返回 EnvGuardCC 重新发起授权。" }));
         }
+        if (flow.handled || activeFlow?.id !== flow.id) {
+          return sendHtml(409, callbackHtml({ ok: false, title: "授权回调已处理", detail: "本次授权回调已完成或已失效，请返回 EnvGuardCC。" }));
+        }
+        flow.handled = true;
         const returnedState = reqUrl.searchParams.get("state");
         const errorParam = reqUrl.searchParams.get("error");
         const errorDesc = reqUrl.searchParams.get("error_description");
         const code = reqUrl.searchParams.get("code");
 
         if (!returnedState || returnedState !== flow.state) {
-          lastFlowSummary = { ...lastFlowSummary, status: "error", error: "OAuth state 校验失败，已忽略该回调。", completedAt: new Date().toISOString() };
+          if (activeFlow?.id === flow.id) {
+            lastFlowSummary = { ...lastFlowSummary, status: "error", error: "OAuth state 校验失败，已忽略该回调。", completedAt: new Date().toISOString() };
+          }
           sendHtml(400, callbackHtml({ ok: false, title: "安全校验失败", detail: "OAuth state 不匹配，请回到 EnvGuardCC 重新发起登录。" }), true);
           return;
         }
@@ -421,23 +458,31 @@ export function createGoogleOAuthService({
           const message = cancelled
             ? "你在 Google 同意页取消了授权。"
             : `Google 返回错误：${errorParam}${errorDesc ? `（${errorDesc}）` : ""}`;
-          lastFlowSummary = { ...lastFlowSummary, status: cancelled ? "cancelled" : "error", error: message, completedAt: new Date().toISOString() };
+          if (activeFlow?.id === flow.id) {
+            lastFlowSummary = { ...lastFlowSummary, status: cancelled ? "cancelled" : "error", error: message, completedAt: new Date().toISOString() };
+          }
           sendHtml(200, callbackHtml({ ok: false, title: cancelled ? "已取消授权" : "授权未完成", detail: `${message} 可以关闭此页面并返回 EnvGuardCC。` }), true);
           return;
         }
         if (!code) {
-          lastFlowSummary = { ...lastFlowSummary, status: "error", error: "回调中缺少授权码（code）。", completedAt: new Date().toISOString() };
+          if (activeFlow?.id === flow.id) {
+            lastFlowSummary = { ...lastFlowSummary, status: "error", error: "回调中缺少授权码（code）。", completedAt: new Date().toISOString() };
+          }
           sendHtml(400, callbackHtml({ ok: false, title: "缺少授权码", detail: "未从 Google 收到授权码，请返回 EnvGuardCC 重试。" }), true);
           return;
         }
 
         lastFlowSummary = { ...lastFlowSummary, status: "exchanging", error: null };
         await exchangeCodeAndPersist(flow, code);
-        lastFlowSummary = { ...lastFlowSummary, status: "succeeded", error: null, completedAt: new Date().toISOString() };
+        if (activeFlow?.id === flow.id) {
+          lastFlowSummary = { ...lastFlowSummary, status: "succeeded", error: null, completedAt: new Date().toISOString() };
+        }
         sendHtml(200, callbackHtml({ ok: true, title: "Google 授权成功", detail: "已获取 Google 返回的身份信息并同步到 EnvGuardCC，现在可以关闭此标签页。" }), true);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        lastFlowSummary = { ...lastFlowSummary, status: "error", error: message, completedAt: new Date().toISOString() };
+        if (activeFlow?.id === flow.id) {
+          lastFlowSummary = { ...lastFlowSummary, status: "error", error: message, completedAt: new Date().toISOString() };
+        }
         sendHtml(500, callbackHtml({ ok: false, title: "获取 Google 信息失败", detail: `${message} 请返回 EnvGuardCC 查看详情或检查网络代理。` }), true);
       }
     });

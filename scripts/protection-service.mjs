@@ -140,7 +140,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     engagePromise = current;
     return current;
   };
-  const browserErrors = report => [...report.results.filter(result => result.state !== "verified").map(result => result.detail), ...(report.requestProbe?.state !== "verified" ? [report.requestProbe?.detail || "浏览器实际请求尚未验证。"] : [])];
+  const browserErrors = report => [...report.results.filter(result => result.state !== "verified").map(result => result.detail), ...(report.requestProbe?.state !== "verified" && !report.requestProbe?.skippedNoLocalTab ? [report.requestProbe?.detail || "浏览器实际请求尚未验证。"] : [])];
   const session = new ProtectionSession({
     stateDir, canTest,
     tunStatus: tun && (() => ({ ...tun.status(), guardError, guardPending })),
@@ -255,7 +255,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       issues.push(...browserIssues);
       return issues;
     },
-    restore: async (baseline, origin, { shutdown = false } = {}) => {
+    restore: async (baseline, origin, { shutdown = false, skipGuardShutdown = false } = {}) => {
       const issues = [];
       // Attempt every restoration even when another target is unavailable.
       const attempt = async (name, operation) => { try { await operation(); } catch (error) { issues.push(name + '：' + error.message); } };
@@ -288,13 +288,13 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
         await attempt('Claude Code 语言恢复', () => claudeLocaleSettings.restore());
       }
       if (localGuard) {
-        if (shutdown) {
+        if (shutdown && !skipGuardShutdown) {
           if (localGuard.getLockOnExit?.()) {
             await attempt('本地防误连保持锁定', () => localGuard.engage());
           } else {
             await attempt('本地防误连释放', () => localGuard.release());
           }
-        } else if (!tun && localGuard.isEnabled()) {
+        } else if (!shutdown && !tun && localGuard.isEnabled()) {
           await attempt('本地防误连启用', () => localGuard.engage());
         }
       }

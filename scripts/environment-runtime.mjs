@@ -1,7 +1,9 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import net from "node:net";
+import { promisify } from "node:util";
+import { windowsSystemExecutable } from "./windows-timezone.mjs";
 import { selectedProxy } from "./gateway-proxy.mjs";
 import { proxyAddress } from './proxy-settings.mjs';
 import { createDesktopGateway } from "./desktop-gateway.mjs";
@@ -68,8 +70,15 @@ export class DebugConnection {
     else for (const listener of this.listeners) listener(message);
   }
   send(method, params = {}, sessionId) {
+    if (this.closed) {
+      return Promise.reject(new Error("环境连接已关闭"));
+    }
     const id = ++this.counter;
     return new Promise((resolve, reject) => {
+      if (this.closed) {
+        reject(new Error("环境连接已关闭"));
+        return;
+      }
       // 7s 在慢机器/首次导航时容易误判超时；默认 20s，可用环境变量覆盖。
       const timeoutMs = Number(process.env.CHECKCC_CDP_TIMEOUT || 20000);
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`客户端没有响应：${method}`)); }, timeoutMs);
@@ -173,7 +182,41 @@ export function browserNetworkArgs(proxy = selectedProxy(), { protectedWeb = fal
   ];
 }
 
+const execFileAsync = promisify(execFile);
 const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+export async function inspectProcessCommandLine(pid, { platform = process.platform, run = execFileAsync } = {}) {
+  if (!Number.isInteger(pid) || pid <= 1) return "";
+  try {
+    if (platform === "win32") {
+      const psExe = windowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe");
+      const script = `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue; if ($p) { "$($p.Name) $($p.CommandLine)" }`;
+      const { stdout } = await run(psExe, ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, timeout: 3000, maxBuffer: 65536 });
+      return String(stdout ?? "").trim();
+    }
+    const { stdout } = await run("ps", ["-p", String(pid), "-o", "args="], { timeout: 3000, maxBuffer: 65536 });
+    return String(stdout ?? "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function isManagedBrowserCmdline(cmdline, profile = "") {
+  if (typeof cmdline !== "string" || !cmdline.trim()) return false;
+  const userDataDirMatch = cmdline.match(/(?:^|\s)["']?--user-data-dir=(?:"([^"]+)"|'([^']+)'|([^\s"']+))/i);
+  if (!userDataDirMatch) return false;
+  const extracted = (userDataDirMatch[1] || userDataDirMatch[2] || userDataDirMatch[3] || "")
+    .trim()
+    .replace(/[\\/]+/g, "/")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+  if (!extracted) return false;
+  const normProfile = typeof profile === "string" && profile.trim()
+    ? profile.trim().replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase()
+    : "";
+  if (normProfile) return extracted === normProfile;
+  return /(?:^|\/)(?:protected-(?:web|desktop)|profiles\/[^/]+\/browser)$/i.test(extracted);
+}
 
 /**
  * 清掉上一次遗留的受管进程。
@@ -181,15 +224,24 @@ const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { r
  * （可执行文件路径、--host-resolver-rules 里的 * / ~NOTFOUND / EXCLUDE / 127.0.0.1 / localhost）
  * 当成 URL 逐个打开。所以每次接入前必须先确保旧实例已退出。
  */
-async function clearStaleManaged(pidFile) {
+export async function clearStaleManaged(pidFile, {
+  profile = "",
+  platform = process.platform,
+  inspectProcess = inspectProcessCommandLine,
+  isAlive = pidAlive,
+  killPid = (pid) => process.kill(pid),
+} = {}) {
   let stale = null;
   try { stale = Number((await readFile(pidFile, "utf8")).trim()); }
   catch { /* 没有记录：首次接入或已被清理 */ }
-  if (Number.isInteger(stale) && stale > 1 && pidAlive(stale)) {
-    try { process.kill(stale); } catch { /* 已被别的途径结束 */ }
-    const deadline = Date.now() + 3000;
-    while (Date.now() < deadline && pidAlive(stale)) await new Promise((resolve) => setTimeout(resolve, 100));
-    if (pidAlive(stale)) throw new Error("上一次的受管浏览器仍在运行，请先手动关闭它再接入。");
+  if (Number.isInteger(stale) && stale > 1 && isAlive(stale)) {
+    const cmdline = await inspectProcess(stale, { platform });
+    if (isManagedBrowserCmdline(cmdline, profile)) {
+      try { killPid(stale); } catch { /* 已被别的途径结束 */ }
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && isAlive(stale)) await new Promise((resolve) => setTimeout(resolve, 100));
+      if (isAlive(stale)) throw new Error("上一次的受管浏览器仍在运行，请先手动关闭它再接入。");
+    }
   }
   await rm(pidFile, { force: true }).catch(() => {});
 }
@@ -281,7 +333,7 @@ export class EnvironmentRuntime {
           });
           const client = new DebugConnection((text) => socket.send(text), () => socket.close());
           socket.addEventListener("message", (event) => client.receive(event.data));
-          socket.addEventListener("close", () => { if (this.clients.get(kind)?.client === client) this.clients.delete(kind); });
+          socket.addEventListener("close", () => { if (this.clients.get(kind)?.client === client) this.clients.delete(kind); client.disconnect(); });
           const instance = { kind, child: null, client, origin, networkKey: expectedNetworkKey, reused: true, sessions: new Map(), tasks: new Set(), errors: [] };
           client.listeners.add((event) => {
             if (event.method === "Target.detachedFromTarget") instance.sessions.delete(event.params.sessionId);
@@ -315,7 +367,7 @@ export class EnvironmentRuntime {
     // 同 profile 的旧实例会委托接管本次启动，并把命令行当成 URL 打开（会刷出一堆垃圾标签页）。
     const pidFile = path.join(this.stateDir, `managed-${kind}.pid`);
     const debugMetaFile = path.join(profile, "checkcc-debug.json");
-    await clearStaleManaged(pidFile);
+    await clearStaleManaged(pidFile, { profile });
     await rm(debugMetaFile, { force: true }).catch(() => {});
     // 受管 profile 里若残留上次的会话，下次打开会把那些垃圾标签页恢复回来。
     for (const name of ["Current Session", "Current Tabs", "Last Session", "Last Tabs"]) {
@@ -419,7 +471,7 @@ export class EnvironmentRuntime {
         await new Promise((resolve, reject) => { const timeout = setTimeout(() => { socket.close(); reject(new Error(kind === "web" ? "受管浏览器接入超时" : "桌面端接入超时")); }, 3000); socket.addEventListener("open", () => { clearTimeout(timeout); resolve(); }, { once: true }); socket.addEventListener("error", () => { clearTimeout(timeout); reject(new Error(kind === "web" ? "受管浏览器接入失败" : "桌面端接入失败")); }, { once: true }); });
         client = new DebugConnection((text) => socket.send(text), () => socket.close());
         socket.addEventListener("message", (event) => client.receive(event.data));
-        socket.addEventListener("close", () => { if (this.clients.get(kind)?.client === client) this.clients.delete(kind); });
+        socket.addEventListener("close", () => { if (this.clients.get(kind)?.client === client) this.clients.delete(kind); client.disconnect(); });
         if (kind === "web" && !options.incognito && !proxyRelay) {
           await writeFile(debugMetaFile, JSON.stringify({ port, networkKey: expectedNetworkKey }), { mode: 0o600 }).catch(() => {});
         }
@@ -615,18 +667,47 @@ export class EnvironmentRuntime {
   async probeBrowserHeaders(gatewayUrl) {
     const instance = this.clients.get("web");
     if (!instance) return { state: "unverified", detail: "受控浏览器未连接，无法验证实际请求头。" };
+    let foundLocalTab = false;
     for (const sessionId of instance.sessions.keys()) {
       try {
         const report = await instance.client.send("Runtime.evaluate", {
-          expression: `(async () => { if (location.origin !== ${JSON.stringify(instance.origin)}) return null; const r = await fetch(${JSON.stringify(gatewayUrl + "/__checkcc/browser-probe")}, {headers:{'X-CheckCC-Client':'gateway-ui'},cache:'no-store'}); if (!r.ok) throw new Error('HTTP '+r.status); return await r.json(); })()`,
+          expression: `(() => { if (location.origin !== ${JSON.stringify(instance.origin)}) return null; return (async () => { try { const r = await fetch(${JSON.stringify(gatewayUrl + "/__checkcc/browser-probe")}, {headers:{'X-CheckCC-Client':'gateway-ui'},cache:'no-store'}); if (!r.ok) return { localTab: true, httpError: r.status }; const data = await r.json(); return { localTab: true, ...data }; } catch { return { localTab: true, probeError: true }; } })(); })()`,
           awaitPromise: true, returnByValue: true,
         }, sessionId);
+        if (report.exceptionDetails) {
+          try {
+            const originCheck = await instance.client.send("Runtime.evaluate", {
+              expression: `location.origin === ${JSON.stringify(instance.origin)}`,
+              returnByValue: true,
+            }, sessionId);
+            if (originCheck?.result?.value === true) foundLocalTab = true;
+          } catch { /* ignore */ }
+          continue;
+        }
         const value = report.result?.value;
         if (!value) continue;
+        foundLocalTab = true;
+        if (value.httpError || value.probeError) continue;
         const expected = this.policy.languages?.[0];
         const verified = value.kind === "browser-headers-probe" && Boolean(expected) && value.receivedLanguage?.split(",")[0].trim().toLowerCase() === expected.toLowerCase();
         return { state: verified ? "verified" : "unverified", receivedLanguage: value.receivedLanguage ?? "", sampledAt: value.sampledAt, detail: verified ? "网关受控接收端已收到浏览器实际发出的目标语言头。" : "收到的浏览器请求语言与目标不一致。" };
-      } catch { /* Another target may still have the local verification page. */ }
+      } catch {
+        // Distinguish unreachable/timed-out probe on an active local tab vs non-local tabs.
+        try {
+          const originCheck = await instance.client.send("Runtime.evaluate", {
+            expression: `location.origin === ${JSON.stringify(instance.origin)}`,
+            returnByValue: true,
+          }, sessionId);
+          if (originCheck?.result?.value === true) foundLocalTab = true;
+        } catch { /* session closed or unresponsive */ }
+      }
+    }
+    if (!this.headless && !foundLocalTab && instance.sessions.size > 0) {
+      return {
+        state: "unverified",
+        skippedNoLocalTab: true,
+        detail: "受控浏览器当前未打开本机检测页，已通过 CDP 应用请求头覆盖（打开本机检测页可复核实际请求头）。",
+      };
     }
     return { state: "unverified", detail: "受控浏览器中未找到可执行接收端验证的本机页面，请保留启动器打开的检测页。" };
   }
