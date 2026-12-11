@@ -692,3 +692,144 @@ test('ProtectionSession.recover() 隔离结构非法的会话文件（如 {} 或
   assert.equal(report.phase, 'idle');
   assert.equal(session.pending, null);
 });
+
+test('Batch-2 回归: 活跃保护期内检测到直连绕行时中止放行并合闸；休眠中止 starting；IPv6 直连路由仅在关闭防漏时告警', async t => {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'checkcc-batch2-bypass-sleep-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+
+  let engageCalls = 0;
+  let releaseCalls = 0;
+  let proxyBlocked = 0;
+  let tunDropped = 0;
+  let blockIpv6Setting = false;
+  let ipv6Exposed = true;
+  const tun = {
+    status: () => ({
+      state: 'ready',
+      ...(ipv6Exposed ? { ipv6DirectRoute: { exposed: true, interfaceAlias: 'Ethernet' } } : {}),
+    }),
+    refresh: async () => tun.status(),
+    subscribe: () => () => {},
+  };
+  const localGuard = {
+    inspect: async () => ({ active: true }),
+    engage: async () => { engageCalls++; return { active: true }; },
+    release: async () => { releaseCalls++; return { active: false }; },
+    blockProxy: async () => { proxyBlocked++; },
+    getBlockIpv6: () => blockIpv6Setting,
+    isEnabled: () => true,
+  };
+  let detectGate;
+  let detectPaused = false;
+  const detectPausedSignal = new Promise(resolve => { detectGate = { signal: resolve }; });
+  let releaseDetect;
+  const runtime = { policy: {}, enabled: false, clients: new Map(), load: async () => {}, restore: async () => ({ results: [] }), close: async () => ({ results: [] }) };
+  const browserCloak = { sync: async () => ({ results: [], requestProbe: { state: 'verified' } }), close: async () => {} };
+
+  const service = createProtectionService({
+    stateDir,
+    runtime,
+    browserCloak,
+    tun,
+    localGuard,
+    platform: 'win32',
+    currentZone: async () => 'UTC',
+    setZone: async () => {},
+    restoreTimezone: async () => {},
+    detectExit: async () => ({ primary: { ip: '203.0.113.55', countryCode: 'JP', timezone: 'Asia/Tokyo', windowsTimezone: 'Tokyo Standard Time' } }),
+    gatewayRequest: async () => ({ cloak: { enabled: true } }),
+    onTunDropped: () => { tunDropped++; },
+  });
+  service.test = async () => ({ state: 'passed' });
+
+  // 1. Idle + tunReady -> remediateDirectBypass still skips to honor existing contract
+  const idleSkipped = await service.remediateDirectBypass([{ remote: '1.2.3.4', port: 443 }]);
+  assert.equal(idleSkipped.skipped, true);
+  assert.equal(engageCalls, 0);
+
+  // 2. Start protection on win32 with ipv6DirectRoute.exposed && blockIpv6=false -> IPv6 issue surfaced
+  const started = await service.start('http://localhost:3000');
+  assert.equal(started.enabled, true);
+  assert.ok(started.issues.some(msg => /IPv6/.test(msg)));
+
+  // 3. Active protection + bypass socket detected even while tunReady() === true -> remediates & stops session
+  const remediated = await service.remediateDirectBypass([{ remote: '160.79.104.10', port: 443 }]);
+  assert.equal(remediated.ok, true);
+  assert.equal(Boolean(remediated.skipped), false);
+  assert.equal(service.report().enabled, false);
+  assert.ok(engageCalls >= 2); // initial beforeActivate + bypass remediate (+ beforeRestore)
+  assert.ok(proxyBlocked >= 1);
+  assert.ok(tunDropped >= 1);
+
+  // 4. Starting phase interrupted by suspendForSleep aborts activation & prevents releaseGuard after pause
+  // Also verify blockIpv6=true with ipv6DirectRoute.exposed does NOT emit redundant warning
+  // AND prior idle remediateDirectBypass does NOT throttle an immediately following active bypass remediation
+  const slowDir = await mkdtemp(path.join(os.tmpdir(), 'checkcc-batch2-slow-'));
+  t.after(() => rm(slowDir, { recursive: true, force: true }));
+  blockIpv6Setting = true;
+  ipv6Exposed = true;
+  const idleMissingTun = { state: 'missing' };
+  const activeReadyTun = {
+    status: () => ({ state: 'ready', ipv6DirectRoute: { exposed: true, interfaceAlias: 'Ethernet' } }),
+    refresh: async () => activeReadyTun.status(),
+    subscribe: () => () => {},
+  };
+  let useMissingTun = true;
+  const switchTun = {
+    status: () => (useMissingTun ? idleMissingTun : activeReadyTun.status()),
+    refresh: async () => switchTun.status(),
+    subscribe: () => () => {},
+  };
+  const ipv6CleanService = createProtectionService({
+    stateDir: slowDir,
+    runtime,
+    browserCloak,
+    tun: switchTun,
+    localGuard,
+    platform: 'win32',
+    currentZone: async () => 'UTC',
+    setZone: async () => {},
+    restoreTimezone: async () => {},
+    detectExit: async () => ({ primary: { ip: '203.0.113.55', countryCode: 'JP', timezone: 'Asia/Tokyo', windowsTimezone: 'Tokyo Standard Time' } }),
+    gatewayRequest: async () => ({ cloak: { enabled: true } }),
+  });
+  ipv6CleanService.test = async () => ({ state: 'passed' });
+  const idleBypass = await ipv6CleanService.remediateDirectBypass([{ remote: '160.79.104.10', port: 443 }]);
+  assert.equal(idleBypass.ok, true);
+  assert.equal(Boolean(idleBypass.skipped), false);
+  useMissingTun = false;
+  const cleanStarted = await ipv6CleanService.start('http://localhost:3000');
+  assert.equal(cleanStarted.issues.some(msg => /IPv6/.test(msg)), false);
+  const bypassNotThrottled = await ipv6CleanService.remediateDirectBypass([{ remote: '160.79.104.10', port: 443 }]);
+  assert.equal(bypassNotThrottled.ok, true);
+  assert.equal(ipv6CleanService.report().enabled, false);
+  const prevReleaseBeforeSleep = releaseCalls;
+  const slowService = createProtectionService({
+    stateDir: slowDir,
+    runtime,
+    browserCloak,
+    tun,
+    localGuard,
+    platform: 'win32',
+    currentZone: async () => 'UTC',
+    setZone: async () => {},
+    restoreTimezone: async () => {},
+    detectExit: () => new Promise(resolve => {
+      detectPaused = true;
+      detectGate.signal();
+      releaseDetect = () => resolve({ primary: { ip: '203.0.113.55', countryCode: 'JP', timezone: 'Asia/Tokyo', windowsTimezone: 'Tokyo Standard Time' } });
+    }),
+    gatewayRequest: async () => ({ cloak: { enabled: true } }),
+    onTunDropped: () => { tunDropped++; },
+  });
+  slowService.test = async () => ({ state: 'passed' });
+  const startP = slowService.start('http://localhost:3000');
+  const rejectedStartP = assert.rejects(startP, { name: 'AbortError' });
+  await detectPausedSignal;
+  assert.equal(detectPaused, true);
+  assert.equal(slowService.report().phase, 'starting');
+  await slowService.suspendForSleep();
+  releaseDetect();
+  await rejectedStartP;
+  assert.equal(releaseCalls, prevReleaseBeforeSleep, '休眠中止 starting 后不得调用 releaseGuard 放行');
+});

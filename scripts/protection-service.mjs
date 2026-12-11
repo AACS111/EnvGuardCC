@@ -253,6 +253,9 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       const report = await browserCloak.sync(origin, { launch: false, force: true });
       browserIssues = browserErrors(report);
       issues.push(...browserIssues);
+      if (platform === 'win32' && tun?.status?.().ipv6DirectRoute?.exposed && localGuard?.getBlockIpv6?.() === false) {
+        issues.push('检测到本机存在公网 IPv6 直连路由且已关闭 IPv6 防火墙阻断，Claude CLI 等进程可能经 IPv6 绕过 TUN 泄漏。');
+      }
       return issues;
     },
     restore: async (baseline, origin, { shutdown = false } = {}) => {
@@ -330,18 +333,52 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   let lastBypassRemediationAt = 0;
   session.remediateDirectBypass = async (findings = []) => {
     if (stopped || !Array.isArray(findings) || findings.length === 0) return { ok: false, skipped: true };
-    if (tun && tunReady()) return { ok: false, skipped: true };
+    const activeOrStarting = isProtectionActiveOrStarting();
+    if (tun && tunReady() && !activeOrStarting) return { ok: false, skipped: true };
     const now = Date.now();
-    if (now - lastBypassRemediationAt < 15_000) return { ok: false, skipped: true };
+    if (!activeOrStarting && now - lastBypassRemediationAt < 15_000) return { ok: false, skipped: true };
+    const first = findings[0];
+    const target = first?.remote ? `${first.remote}${first.port ? `:${first.port}` : ''}` : '公网地址';
+    if (activeOrStarting) {
+      const triggerVersion = session.intentVersion;
+      const sameBypassIntent = () => !stopped && triggerVersion === session.intentVersion;
+      releaseEpoch++;
+      session.cancelActiveWork?.();
+      let blockProxyErr = null;
+      const [engaged] = await Promise.all([
+        engageGuardSafely('检测到绕过直连', { preferCachedTargets: false, canEngage: sameBypassIntent }),
+        sameBypassIntent() ? Promise.resolve().then(() => localGuard?.blockProxy?.()).catch((err) => { blockProxyErr = err; }) : Promise.resolve(),
+        sameBypassIntent() ? Promise.resolve().then(() => onTunDropped?.()).catch(() => {}) : Promise.resolve(),
+      ]);
+      const stillSameIntent = sameBypassIntent();
+      let stopError = null;
+      if (stillSameIntent && (session.state.enabled || session.pending)) {
+        try {
+          const stoppedReport = await session.stop({ preserveIntent: false });
+          if (stoppedReport?.phase === 'restore_failed') {
+            stopError = new Error(stoppedReport.issues?.join('；') || '关闭保护放行未完成');
+          }
+        } catch (err) {
+          stopError = err;
+        }
+      }
+      if (sameBypassIntent()) {
+        if (stopError) {
+          session.event(`检测到 Claude 绕过代理直连（${target}），尝试中止保护失败：${stopError?.message || stopError}`);
+        } else if (engaged.ok && !engaged.skipped) {
+          const proxyNote = blockProxyErr ? `（代理阻断异常：${blockProxyErr?.message || blockProxyErr}）` : '';
+          session.event(`检测到 Claude 绕过代理直连（${target}），已关闭保护放行并重新合闸，尝试断开现有连接${proxyNote}`);
+        }
+      }
+      return engaged;
+    }
     lastBypassRemediationAt = now;
-    const canStillRemediate = () => !stopped && !(tun && tunReady()) && !session.state.enabled;
+    const canStillRemediate = () => !stopped && !(tun && tunReady()) && !isProtectionActiveOrStarting();
     const [engaged] = await Promise.all([
       engageGuardSafely('检测到绕过直连', { preferCachedTargets: false, canEngage: canStillRemediate }),
       canStillRemediate() ? localGuard?.blockProxy?.() : Promise.resolve(),
     ]);
     if (engaged.ok && !engaged.skipped && canStillRemediate()) {
-      const first = findings[0];
-      const target = first?.remote ? `${first.remote}${first.port ? `:${first.port}` : ''}` : '公网地址';
       session.event(`检测到 Claude 绕过代理直连（${target}），已重新合闸，并尝试断开现有连接`);
     }
     return engaged;
@@ -445,16 +482,19 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     return tunnelCheck;
   };
   session.suspendForSleep = async () => {
-    if (stopped || (!session.state.enabled && !session.desiredEnabled)) return session.report();
+    if (stopped || (!session.state.enabled && !session.desiredEnabled && session.state.phase !== 'starting')) return session.report();
     sleepSuspended = true;
+    releaseEpoch++;
+    session.cancelActiveWork?.();
     if (tun && session.desiredEnabled) {
       tunnelRecoveryVersion = session.intentVersion;
     }
     const [engaged] = await Promise.all([
       engageGuardSafely('系统休眠'),
       localGuard?.blockProxy?.(),
+      Promise.resolve().then(() => onTunDropped?.()).catch(() => {}),
     ]);
-    if (engaged.ok) {
+    if (engaged.ok && !engaged.skipped) {
       session.event('系统即将休眠，已提前合上防误连保护，唤醒后将在虚拟网卡就绪时自动恢复');
     }
     return session.report();
@@ -495,10 +535,13 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   session.triggerExitCircuitBreak = async (evaluation, { closeBrowser = false, stopSession = true } = {}) => {
     const reason = evaluation?.reason || '检测到出口偏离锚点或命中中国大陆网段，已触发硬熔断。';
     session.event(`出口硬熔断：${reason}`);
+    releaseEpoch++;
+    if (stopSession) session.cancelActiveWork?.();
     await recordExitCircuitBreak(stateDir, evaluation || { violation: 'drift', reason }).catch(() => {});
     const tasks = [
       engageGuardSafely('出口硬熔断'),
       localGuard?.blockProxy?.(),
+      Promise.resolve().then(() => onTunDropped?.()).catch(() => {}),
       sessionMonitor?.recordCircuitBreak?.(evaluation || { violation: 'drift', reason })?.catch?.(() => {}),
     ];
     if (closeBrowser) {

@@ -1112,8 +1112,9 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
       const bypassEvents = (claudeInstances.desktop > 0 || claudeInstances.claudeCode > 0)
         ? await detectBypassSockets({ platform: process.platform }).catch(() => [])
         : [];
+      const latestReport = protection?.report?.() ?? report;
       const tunState = tun?.status?.().state ?? "unknown";
-      if (bypassEvents.length > 0 && tun && tunState !== "ready") {
+      if (bypassEvents.length > 0 && tun && (tunState !== "ready" || latestReport?.enabled || latestReport?.phase === "starting")) {
         void protection?.remediateDirectBypass?.(bypassEvents)?.catch?.(() => {});
       }
       if (cachedSampleConflicts.tunState !== tunState || now - cachedSampleConflicts.at >= 120_000) {
