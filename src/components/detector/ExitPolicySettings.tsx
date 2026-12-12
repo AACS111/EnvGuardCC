@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   confirmExitAnchorRequest,
   exitPolicyRequest,
@@ -19,23 +19,37 @@ type Props = {
 export function ExitPolicySettings({ locale, connected, busy, onChanged }: Props) {
   const zh = locale.startsWith('zh');
   const text = (cn: string, en: string) => (zh ? cn : en);
+  const requestVersionRef = useRef(0);
   const [policy, setPolicy] = useState<ExitPolicyConfig | null>(null);
+  const [loadingPolicy, setLoadingPolicy] = useState(false);
   const [pending, setPending] = useState(false);
   const [savedNotice, setSavedNotice] = useState('');
   const [error, setError] = useState('');
 
   useEffect(() => {
-    if (!connected) return;
+    if (!connected) {
+      requestVersionRef.current += 1;
+      return;
+    }
     let alive = true;
-    void exitPolicyRequest()
+    const version = ++requestVersionRef.current;
+    void Promise.resolve()
+      .then(() => {
+        if (!alive || version !== requestVersionRef.current) return null;
+        setLoadingPolicy(true);
+        return exitPolicyRequest();
+      })
       .then((value) => {
-        if (!alive) return;
+        if (!value || !alive || version !== requestVersionRef.current) return;
         setPolicy(value);
         setError('');
       })
       .catch((failure) => {
-        if (!alive) return;
+        if (!alive || version !== requestVersionRef.current) return;
         setError(failure instanceof Error ? failure.message : String(failure));
+      })
+      .finally(() => {
+        if (alive && version === requestVersionRef.current) setLoadingPolicy(false);
       });
     return () => {
       alive = false;
@@ -43,7 +57,8 @@ export function ExitPolicySettings({ locale, connected, busy, onChanged }: Props
   }, [connected]);
 
   async function save(patch: Parameters<typeof updateExitPolicyRequest>[0]) {
-    if (pending) return;
+    if (pending || loadingPolicy) return;
+    requestVersionRef.current += 1;
     setPending(true);
     setError('');
     setSavedNotice('');
@@ -60,7 +75,8 @@ export function ExitPolicySettings({ locale, connected, busy, onChanged }: Props
   }
 
   async function confirmAnchor() {
-    if (pending) return;
+    if (pending || loadingPolicy) return;
+    requestVersionRef.current += 1;
     setPending(true);
     setError('');
     setSavedNotice('');
@@ -76,7 +92,7 @@ export function ExitPolicySettings({ locale, connected, busy, onChanged }: Props
     }
   }
 
-  const disabled = !connected || busy || pending || !policy;
+  const disabled = !connected || busy || pending || loadingPolicy || !policy;
   const modes: Array<{ value: ExitPolicyConfig['mode']; label: string }> = [
     { value: 'any', label: text('仅限支持地区（离线拦截大陆 IP）', 'Supported regions only (CN CIDR veto)') },
     { value: 'country', label: text('锁定国家（跨国漂移熔断）', 'Lock country (break on drift)') },

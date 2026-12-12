@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { copyText } from '@/detection/local-helper';
+import { sameIpAddress } from '@/detection/client-engine';
 import {
   accountProfilesAction,
   accountProfilesRequest,
@@ -62,6 +63,64 @@ function decodeClashNode(value: string): { clashGroup: string | null; clashNode:
   return { clashGroup: null, clashNode: null };
 }
 
+function ClashNodeSelect({
+  value,
+  onChange,
+  clashProxies,
+  connected,
+  pending,
+  loadingProxies,
+  zh,
+  currentGroup,
+  currentNode,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  clashProxies: ClashProxiesResponse | null;
+  connected: boolean;
+  pending: boolean;
+  loadingProxies: boolean;
+  zh: boolean;
+  currentGroup?: string | null;
+  currentNode?: string | null;
+}) {
+  const groups = clashProxies?.groups ?? [];
+  const hasCurrentInList = Boolean(
+    currentGroup && currentNode && groups.some((g) => g.name === currentGroup && g.nodes.includes(currentNode)),
+  );
+  return (
+    <select
+      className="workspace-proxy-address workspace-clash-select"
+      aria-label={zh ? '选择 Clash / VPN 代理节点' : 'Select Clash / VPN proxy node'}
+      value={value}
+      disabled={!connected || pending || loadingProxies}
+      onChange={(event) => onChange(event.target.value)}
+    >
+      <option value="">
+        {loadingProxies
+          ? (zh ? '正在读取 Clash 代理节点…' : 'Loading Clash proxy nodes…')
+          : groups.length > 0
+            ? (zh ? '选择 Clash 代理节点（默认跟随当前）' : 'Select Clash proxy node (follow current)')
+            : (zh ? '未读取到代理节点（跟随当前代理）' : 'No Clash nodes found (follow current)')}
+      </option>
+      {!hasCurrentInList && currentGroup && currentNode && (
+        <option value={encodeClashNode(currentGroup, currentNode)}>
+          {`${currentGroup} · ${currentNode}`}
+        </option>
+      )}
+      {groups.map((group) => (
+        <optgroup key={group.name} label={group.name}>
+          {group.nodes.map((node) => (
+            <option key={`${group.name}::${node}`} value={encodeClashNode(group.name, node)}>
+              {node}{group.now === node ? (zh ? '（当前）' : ' (current)') : ''}
+            </option>
+          ))}
+        </optgroup>
+      ))}
+    </select>
+  );
+}
+
 export function AccountProfilesDialog({
   locale,
   connected,
@@ -83,14 +142,35 @@ export function AccountProfilesDialog({
     onProfilesChangedRef.current = onProfilesChanged;
   }, [onProfilesChanged]);
 
+  const listVersionRef = useRef(0);
+  const connEpochRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const initialLoadRef = useRef<Promise<{ ok: boolean; state: AccountProfilesState | null; cancelled?: boolean }> | null>(null);
+  const initialLoadFailedRef = useRef(false);
+  const pendingRef = useRef(false);
   const [viewMode, setViewMode] = useState<AccountDialogMode>(mode);
   const [state, setState] = useState<AccountProfilesState | null>(initialState);
+  const stateRef = useRef(state);
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
   const [clashProxies, setClashProxies] = useState<ClashProxiesResponse | null>(null);
   const [loadingProxies, setLoadingProxies] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
   const [clashSelectionDraft, setClashSelectionDraft] = useState('');
-  const [editing, setEditing] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+  const editingProfileIdRef = useRef<string | null>(null);
+  const editDirtyRef = useRef({ name: false, clash: false, boundIp: false });
+  useEffect(() => {
+    editingProfileIdRef.current = editingProfileId;
+  }, [editingProfileId]);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
   const [editClashSelection, setEditClashSelection] = useState('');
   const [editBoundIp, setEditBoundIp] = useState('');
@@ -118,21 +198,53 @@ export function AccountProfilesDialog({
   }, []);
 
   useEffect(() => {
-    if (!connected) return;
+    const epoch = ++connEpochRef.current;
+    if (!connected) {
+      initialLoadRef.current = null;
+      initialLoadFailedRef.current = false;
+      return;
+    }
     let alive = true;
-    void accountProfilesRequest()
+    initialLoadFailedRef.current = false;
+    const version = ++listVersionRef.current;
+    const req: Promise<{ ok: boolean; state: AccountProfilesState | null; cancelled?: boolean }> = accountProfilesRequest()
       .then((res) => {
-        if (!alive) return;
+        if (!alive || epoch !== connEpochRef.current) return { ok: false, state: null, cancelled: true };
+        if (version !== listVersionRef.current) return { ok: true, state: stateRef.current };
+        initialLoadFailedRef.current = false;
+        stateRef.current = res;
         setState(res);
+        setEditingProfileId((prev) => (prev && res.profiles.some((p) => p.id === prev) ? prev : null));
+        if (editingProfileIdRef.current) {
+          const refreshed = res.profiles.find((p) => p.id === editingProfileIdRef.current);
+          if (refreshed) {
+            if (!editDirtyRef.current.name) setEditName(refreshed.name);
+            if (!editDirtyRef.current.clash) setEditClashSelection(encodeClashNode(refreshed.clashGroup, refreshed.clashNode));
+            if (!editDirtyRef.current.boundIp) setEditBoundIp(refreshed.boundExitIp || '');
+          } else {
+            editingProfileIdRef.current = null;
+          }
+        }
+        setConfirmDeleteId((prev) => (prev && res.profiles.some((p) => p.id === prev) ? prev : null));
         onProfilesChangedRef.current?.(res);
         setError('');
+        return { ok: true, state: res };
       })
       .catch((failure) => {
-        if (!alive) return;
+        if (!alive || epoch !== connEpochRef.current) return { ok: false, state: null, cancelled: true };
+        if (version !== listVersionRef.current) return { ok: true, state: stateRef.current };
+        initialLoadFailedRef.current = true;
         setError(failure instanceof Error ? failure.message : String(failure));
+        return { ok: false, state: null };
+      })
+      .finally(() => {
+        if (initialLoadRef.current === req) initialLoadRef.current = null;
       });
+    initialLoadRef.current = req;
     return () => {
       alive = false;
+      connEpochRef.current += 1;
+      if (initialLoadRef.current === req) initialLoadRef.current = null;
     };
   }, [connected]);
 
@@ -175,28 +287,43 @@ export function AccountProfilesDialog({
     };
   }, [connected]);
 
-  async function runAction<T = AccountProfilesState>(payload: Record<string, unknown>, onSuccess?: (res: T) => void) {
-    if (pending) return;
+  function applyProfilesState(next: AccountProfilesState, expectedEpoch?: number): boolean {
+    if (!mountedRef.current || (expectedEpoch !== undefined && expectedEpoch !== connEpochRef.current)) return false;
+    initialLoadFailedRef.current = false;
+    listVersionRef.current += 1;
+    stateRef.current = next;
+    setState(next);
+    onProfilesChanged?.(next);
+    return true;
+  }
+
+  async function runAction<T = AccountProfilesState>(payload: Record<string, unknown>, onSuccess?: (res: T, epoch: number) => void | Promise<void>) {
+    if (pendingRef.current) return;
+    const startEpoch = connEpochRef.current;
+    pendingRef.current = true;
     setPending(true);
     setError('');
     setStatusMessage('');
     try {
       const res = await accountProfilesAction<T>(payload);
-      if (onSuccess) onSuccess(res);
-      else {
-        const next = res as unknown as AccountProfilesState;
-        setState(next);
-        onProfilesChanged?.(next);
-      }
+      if (!mountedRef.current || connEpochRef.current !== startEpoch) return;
+      if (onSuccess) await onSuccess(res, startEpoch);
+      else applyProfilesState(res as unknown as AccountProfilesState, startEpoch);
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure));
+      if (mountedRef.current && connEpochRef.current === startEpoch) {
+        setError(failure instanceof Error ? failure.message : String(failure));
+      }
     } finally {
-      setPending(false);
+      pendingRef.current = false;
+      if (mountedRef.current) setPending(false);
     }
   }
 
   function startEdit(profile: AccountProfile) {
-    setEditing(true);
+    setConfirmDeleteId(null);
+    editDirtyRef.current = { name: false, clash: false, boundIp: false };
+    editingProfileIdRef.current = profile.id;
+    setEditingProfileId(profile.id);
     setEditName(profile.name);
     setEditClashSelection(encodeClashNode(profile.clashGroup, profile.clashNode));
     setEditBoundIp(profile.boundExitIp || '');
@@ -212,9 +339,8 @@ export function AccountProfilesDialog({
         clashGroup,
         clashNode,
       },
-      (res) => {
-        setState(res);
-        onProfilesChanged?.(res);
+      (res, startEpoch) => {
+        if (!applyProfilesState(res, startEpoch)) return;
         setNameDraft('');
         setClashSelectionDraft('');
         if (res.created) {
@@ -233,29 +359,72 @@ export function AccountProfilesDialog({
   }
 
   async function saveEdit(id: string) {
-    const { clashGroup, clashNode } = decodeClashNode(editClashSelection);
-    await runAction(
-      {
+    if (!connected || pendingRef.current) return;
+    const startEpoch = connEpochRef.current;
+    const capturedLoad = initialLoadRef.current;
+    const dirty = { ...editDirtyRef.current };
+    const draft = { name: editName, clash: editClashSelection, boundIp: editBoundIp };
+    pendingRef.current = true;
+    setPending(true);
+    setError('');
+    setStatusMessage('');
+    try {
+      const loaded = capturedLoad ? await capturedLoad : null;
+      if (!mountedRef.current) return;
+      if (connEpochRef.current !== startEpoch || (loaded && !loaded.ok) || initialLoadFailedRef.current) {
+        setError(
+          connEpochRef.current !== startEpoch || loaded?.cancelled
+            ? text('连接状态已变化，请确认最新配置后再保存。', 'Connection changed while syncing; review the latest profile and save again.')
+            : text('未能同步最新账号配置，请重新打开弹窗后再保存。', 'Failed to sync latest profile settings; reopen and retry.'),
+        );
+        return;
+      }
+      if (editingProfileIdRef.current !== id) return;
+      const loadedState = loaded?.state ?? stateRef.current;
+      const currentProfile = loadedState?.profiles.find((p) => p.id === id) ?? stateRef.current?.profiles.find((p) => p.id === id);
+      if (!currentProfile) {
+        editingProfileIdRef.current = null;
+        setEditingProfileId(null);
+        return;
+      }
+      const nextName = dirty.name ? draft.name.trim() : currentProfile.name;
+      const { clashGroup, clashNode } = dirty.clash
+        ? decodeClashNode(draft.clash)
+        : { clashGroup: currentProfile.clashGroup ?? null, clashNode: currentProfile.clashNode ?? null };
+      const nextBoundIp = dirty.boundIp
+        ? (draft.boundIp.trim() || null)
+        : (currentProfile.boundExitIp ?? null);
+      const res = await accountProfilesAction<AccountProfilesState>({
         action: 'update',
         id,
-        name: editName.trim(),
+        name: nextName,
         clashGroup,
         clashNode,
-        boundExitIp: editBoundIp.trim() || null,
-      },
-      (res) => {
-        setState(res);
-        onProfilesChanged?.(res);
-        setEditing(false);
-        setStatusMessage(text('已保存配置修改。', 'Profile updated.'));
-      },
-    );
+        boundExitIp: nextBoundIp,
+      });
+      if (!applyProfilesState(res, startEpoch)) return;
+      editingProfileIdRef.current = null;
+      setEditingProfileId(null);
+      setExitByProfile((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      setStatusMessage(text('已保存配置修改。', 'Profile updated.'));
+    } catch (failure) {
+      if (mountedRef.current && connEpochRef.current === startEpoch) {
+        setError(failure instanceof Error ? failure.message : String(failure));
+      }
+    } finally {
+      pendingRef.current = false;
+      if (mountedRef.current) setPending(false);
+    }
   }
 
   async function bindCurrentExit(profile: AccountProfile) {
-    await runAction<AccountProfilesState & { verifiedExit?: VerifiedExitInfo }>({ action: 'bind-current-exit', id: profile.id }, (res) => {
-      setState(res);
-      onProfilesChanged?.(res);
+    await runAction<AccountProfilesState & { verifiedExit?: VerifiedExitInfo }>({ action: 'bind-current-exit', id: profile.id }, (res, startEpoch) => {
+      if (!applyProfilesState(res, startEpoch)) return;
       if (res?.verifiedExit) {
         setExitByProfile((prev) => ({ ...prev, [profile.id]: res.verifiedExit! }));
       }
@@ -265,9 +434,8 @@ export function AccountProfilesDialog({
   }
 
   async function switchProfile(profile: AccountProfile) {
-    await runAction<AccountProfilesState & { verifiedExit?: VerifiedExitInfo }>({ action: 'switch', id: profile.id }, (res) => {
-      setState(res);
-      onProfilesChanged?.(res);
+    await runAction<AccountProfilesState & { verifiedExit?: VerifiedExitInfo }>({ action: 'switch', id: profile.id }, (res, startEpoch) => {
+      if (!applyProfilesState(res, startEpoch)) return;
       onProfileSwitched?.(res, profile);
       if (res?.verifiedExit) {
         setExitByProfile((prev) => ({ ...prev, [profile.id]: res.verifiedExit! }));
@@ -283,11 +451,47 @@ export function AccountProfilesDialog({
     });
   }
 
-  async function verifyProfileExit(id: string) {
-    await runAction<{ exit?: { primary?: VerifiedExitInfo } }>({ action: 'verify-exit', id }, (res) => {
+  async function verifyProfileExit(profile: AccountProfile) {
+    const { id } = profile;
+    const startEpoch = connEpochRef.current;
+    const capturedLoad = initialLoadRef.current;
+    setExitByProfile((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    await runAction<{ exit?: { primary?: VerifiedExitInfo } }>({ action: 'verify-exit', id }, async (res, actionEpoch) => {
+      const loaded = capturedLoad ? await capturedLoad : null;
+      if (!mountedRef.current) return;
+      if (connEpochRef.current !== startEpoch || actionEpoch !== startEpoch || (loaded && !loaded.ok) || initialLoadFailedRef.current) {
+        setError(
+          connEpochRef.current !== startEpoch || actionEpoch !== startEpoch || loaded?.cancelled
+            ? text('连接状态已变化，请确认最新配置后再核验。', 'Connection changed while syncing; review the latest profile and verify again.')
+            : text('未能同步最新账号配置，请重新打开弹窗后再核验。', 'Failed to sync latest profile settings; reopen and retry.'),
+        );
+        return;
+      }
+      const loadedState = loaded?.state ?? stateRef.current;
+      const latestProfile = loadedState?.profiles.find((p) => p.id === id) ?? stateRef.current?.profiles.find((p) => p.id === id);
+      if (!latestProfile) {
+        setError(text('该账号配置已不存在，请刷新后重试。', 'This profile no longer exists.'));
+        return;
+      }
       const primary = res?.exit?.primary;
       if (primary) {
         setExitByProfile((prev) => ({ ...prev, [id]: primary }));
+        const boundIp = latestProfile.boundExitIp?.trim();
+        const actualIp = primary.ip?.trim();
+        if (boundIp && (!actualIp || !sameIpAddress(actualIp, boundIp))) {
+          setError(
+            text(
+              `出口 IP 不一致：绑定 ${boundIp}，当前实测 ${actualIp || '未知'} (${primary.countryCode || '?'})`,
+              `Exit IP mismatch: bound ${boundIp}, measured ${actualIp || 'unknown'} (${primary.countryCode || '?'})`,
+            ),
+          );
+          return;
+        }
         setStatusMessage(text(`核验成功：${primary.ip || '—'} (${primary.countryCode || '?'})`, `Verified exit: ${primary.ip || '—'} (${primary.countryCode || '?'})`));
       }
     });
@@ -303,10 +507,13 @@ export function AccountProfilesDialog({
   }
 
   async function deleteProfile(profile: AccountProfile) {
-    setConfirmDelete(false);
-    await runAction({ action: 'delete', id: profile.id }, (res) => {
-      setState(res);
-      onProfilesChanged?.(res);
+    if (confirmDeleteId !== profile.id || !state?.profiles.some((p) => p.id === profile.id)) {
+      setConfirmDeleteId(null);
+      return;
+    }
+    setConfirmDeleteId(null);
+    await runAction({ action: 'delete', id: profile.id }, (res, startEpoch) => {
+      if (!applyProfilesState(res, startEpoch)) return;
       onClose();
     });
   }
@@ -327,49 +534,6 @@ export function AccountProfilesDialog({
         ? (primaryLocalAccount?.email || primaryLocalAccount?.displayName || text('账号 1', 'Account 1'))
         : selectedProfile.name)
     : text('账号信息与配置', 'Account Details');
-
-  const renderClashNodeSelect = (
-    value: string,
-    onChange: (next: string) => void,
-    currentGroup?: string | null,
-    currentNode?: string | null,
-  ) => {
-    const groups = clashProxies?.groups ?? [];
-    const hasCurrentInList = Boolean(
-      currentGroup && currentNode && groups.some((g) => g.name === currentGroup && g.nodes.includes(currentNode)),
-    );
-    return (
-      <select
-        className="workspace-proxy-address workspace-clash-select"
-        aria-label={text('选择 Clash / VPN 代理节点', 'Select Clash / VPN proxy node')}
-        value={value}
-        disabled={!connected || pending || loadingProxies}
-        onChange={(event) => onChange(event.target.value)}
-      >
-        <option value="">
-          {loadingProxies
-            ? text('正在读取 Clash 代理节点…', 'Loading Clash proxy nodes…')
-            : groups.length > 0
-              ? text('选择 Clash 代理节点（默认跟随当前）', 'Select Clash proxy node (follow current)')
-              : text('未读取到代理节点（跟随当前代理）', 'No Clash nodes found (follow current)')}
-        </option>
-        {!hasCurrentInList && currentGroup && currentNode && (
-          <option value={encodeClashNode(currentGroup, currentNode)}>
-            {`${currentGroup} · ${currentNode}`}
-          </option>
-        )}
-        {groups.map((group) => (
-          <optgroup key={group.name} label={group.name}>
-            {group.nodes.map((node) => (
-              <option key={`${group.name}::${node}`} value={encodeClashNode(group.name, node)}>
-                {node}{group.now === node ? text('（当前）', ' (current)') : ''}
-              </option>
-            ))}
-          </optgroup>
-        ))}
-      </select>
-    );
-  };
 
   return (
     <dialog
@@ -443,7 +607,15 @@ export function AccountProfilesDialog({
                 disabled={!connected || pending}
                 onChange={(event) => setNameDraft(event.target.value)}
               />
-              {renderClashNodeSelect(clashSelectionDraft, setClashSelectionDraft)}
+              <ClashNodeSelect
+                value={clashSelectionDraft}
+                onChange={setClashSelectionDraft}
+                clashProxies={clashProxies}
+                connected={connected}
+                pending={pending}
+                loadingProxies={loadingProxies}
+                zh={zh}
+              />
               <button
                 type="button"
                 className="repair-button repair-button--primary"
@@ -574,33 +746,57 @@ export function AccountProfilesDialog({
                 </div>
               </div>
 
-              {editing ? (
+              {editingProfileId === selectedProfile.id ? (
                 <div className="workspace-proxy-actions" style={{ marginTop: 12 }}>
                   <input
                     type="text"
                     className="workspace-proxy-address"
                     aria-label={text('编辑配置名称', 'Edit profile name')}
                     value={editName}
-                    onChange={(event) => setEditName(event.target.value)}
+                    disabled={pending}
+                    onChange={(event) => {
+                      editDirtyRef.current.name = true;
+                      setEditName(event.target.value);
+                    }}
                   />
-                  {renderClashNodeSelect(
-                    editClashSelection,
-                    setEditClashSelection,
-                    selectedProfile.clashGroup,
-                    selectedProfile.clashNode,
-                  )}
+                  <ClashNodeSelect
+                    value={editClashSelection}
+                    onChange={(next) => {
+                      editDirtyRef.current.clash = true;
+                      setEditClashSelection(next);
+                    }}
+                    clashProxies={clashProxies}
+                    connected={connected}
+                    pending={pending}
+                    loadingProxies={loadingProxies}
+                    zh={zh}
+                    currentGroup={selectedProfile.clashGroup}
+                    currentNode={selectedProfile.clashNode}
+                  />
                   <input
                     type="text"
                     className="workspace-proxy-address"
                     aria-label={text('编辑绑定出口 IP', 'Edit bound exit IP')}
                     placeholder={text('绑定出口 IP（留空表示解绑）', 'Bound exit IP (empty = unbind)')}
                     value={editBoundIp}
-                    onChange={(event) => setEditBoundIp(event.target.value)}
+                    disabled={pending}
+                    onChange={(event) => {
+                      editDirtyRef.current.boundIp = true;
+                      setEditBoundIp(event.target.value);
+                    }}
                   />
-                  <button type="button" className="repair-button repair-button--primary" disabled={pending} onClick={() => void saveEdit(selectedProfile.id)}>
+                  <button type="button" className="repair-button repair-button--primary" disabled={!connected || pending} onClick={() => void saveEdit(editingProfileId)}>
                     {text('保存', 'Save')}
                   </button>
-                  <button type="button" className="repair-button repair-button--quiet" disabled={pending} onClick={() => setEditing(false)}>
+                  <button
+                    type="button"
+                    className="repair-button repair-button--quiet"
+                    disabled={pending}
+                    onClick={() => {
+                      editingProfileIdRef.current = null;
+                      setEditingProfileId(null);
+                    }}
+                  >
                     {text('取消', 'Cancel')}
                   </button>
                 </div>
@@ -610,7 +806,7 @@ export function AccountProfilesDialog({
                     <button type="button" className="repair-button" disabled={!connected || pending} onClick={() => void bindCurrentExit(selectedProfile)}>
                       {selectedProfile.boundExitIp ? text('更新绑定 IP', 'Rebind current IP') : text('绑定当前出口 IP', 'Bind current exit IP')}
                     </button>
-                    <button type="button" className="repair-button" disabled={!connected || pending} onClick={() => void verifyProfileExit(selectedProfile.id)}>
+                    <button type="button" className="repair-button" disabled={!connected || pending} onClick={() => void verifyProfileExit(selectedProfile)}>
                       {text('核验出口 IP', 'Verify exit IP')}
                     </button>
                     <button type="button" className="repair-button" disabled={!connected || pending} onClick={() => void launchOAuth(selectedProfile.id)}>
@@ -620,7 +816,7 @@ export function AccountProfilesDialog({
                       {text('编辑', 'Edit')}
                     </button>
                     {!selectedProfile.builtin && (
-                      confirmDelete ? (
+                      confirmDeleteId === selectedProfile.id ? (
                         <>
                           <button
                             type="button"
@@ -631,12 +827,12 @@ export function AccountProfilesDialog({
                           >
                             {text('确认删除', 'Confirm delete')}
                           </button>
-                          <button type="button" className="repair-button repair-button--quiet" disabled={pending} onClick={() => setConfirmDelete(false)}>
+                          <button type="button" className="repair-button repair-button--quiet" disabled={pending} onClick={() => setConfirmDeleteId(null)}>
                             {text('取消', 'Cancel')}
                           </button>
                         </>
                       ) : (
-                        <button type="button" className="repair-button repair-button--quiet" disabled={!connected || pending} onClick={() => setConfirmDelete(true)}>
+                        <button type="button" className="repair-button repair-button--quiet" disabled={!connected || pending} onClick={() => { setEditingProfileId(null); setConfirmDeleteId(selectedProfile.id); }}>
                           {text('删除', 'Delete')}
                         </button>
                       )

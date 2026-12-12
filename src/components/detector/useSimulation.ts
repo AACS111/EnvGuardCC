@@ -32,6 +32,7 @@ export function useSimulation() {
   const run = useCallback(async () => {
     if (posting.current || latest.current?.running) return;
     posting.current = true;
+    reading.current = null;
     const current = ++version.current;
     setStarting(true);
     setError("");

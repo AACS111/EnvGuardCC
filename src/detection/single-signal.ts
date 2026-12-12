@@ -22,7 +22,8 @@ export function mergePointSignals(previous: SignalResult[], sample: SignalResult
 export function mergePointCheckSignals(previous: GatewayCheck | null, next: GatewayCheck, sample?: SignalResult) {
   const matches = previous?.cloak?.updatedAt === next.cloak?.updatedAt && previous?.report?.profile?.updatedAt === next.report?.profile?.updatedAt;
   const preserved = nativeClientSignals(previous?.signals ?? [], matches);
-  if (!sample) return preserved.length ? preserved : next.signals;
   const refreshed = next.signals.filter((signal) => next.report?.testedSignals?.includes(signal.id));
-  return [...refreshed, sample].reduce((signals, signal) => mergePointSignals(signals, signal, next.signals), preserved);
+  const updates = sample ? [...refreshed, sample] : refreshed;
+  if (!updates.length) return preserved.length ? preserved : next.signals;
+  return updates.reduce((signals, signal) => mergePointSignals(signals, signal, next.signals), preserved);
 }
