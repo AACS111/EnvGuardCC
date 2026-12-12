@@ -110,9 +110,7 @@ function fetchRelayRelease(endpointUrl, { installedVersion, platform, arch }) {
 export function createUpdateChecker({
   currentVersion,
   repository = process.env.CHECKCC_UPDATE_REPOSITORY || defaultRepository,
-  endpoint = process.env.CHECKCC_UPDATE_ENDPOINT !== undefined
-    ? process.env.CHECKCC_UPDATE_ENDPOINT
-    : (runtimeEndpoint() ?? defaultUpdateEndpoint),
+  endpoint,
   platform = process.platform, arch = process.arch,
   loadRelease = fetchLatestRelease,
   loadRelayRelease = fetchRelayRelease,
@@ -121,7 +119,14 @@ export function createUpdateChecker({
 } = {}) {
   let cached = null, inFlight = null;
   const validRepository = typeof repository === 'string' && /^[\w.-]+\/[\w.-]+$/.test(repository) && !repository.split('/').some(part => /^\.+$/.test(part));
-  const normalizedEndpoint = normalizeEndpoint(endpoint);
+  const configuredEndpoint = endpoint !== undefined
+    || process.env.CHECKCC_UPDATE_ENDPOINT !== undefined
+    || Boolean(runtimeEndpoint());
+  const effectiveEndpoint = endpoint !== undefined
+    ? endpoint
+    : (process.env.CHECKCC_UPDATE_ENDPOINT !== undefined ? process.env.CHECKCC_UPDATE_ENDPOINT : (runtimeEndpoint() ?? defaultUpdateEndpoint));
+  const normalizedEndpoint = normalizeEndpoint(effectiveEndpoint);
+  const useRelay = Boolean(normalizedEndpoint) && (repository === defaultRepository || configuredEndpoint);
   const releasesUrl = validRepository ? `https://github.com/${repository}/releases` : null;
   const inspect = (release, installedVersion) => {
     if (release === null) return { status: 'no-release' };
@@ -158,12 +163,14 @@ export function createUpdateChecker({
         const installedVersion = currentVersion ?? runtimeVersion();
         let result;
         try {
-          if (!validRepository || !versionParts(installedVersion)) throw new Error('configuration');
-          if (normalizedEndpoint) {
+          if (!validRepository || !versionParts(installedVersion) || normalizedEndpoint === false) throw new Error('configuration');
+          if (useRelay) {
             try {
-              result = inspect(await loadRelayRelease(normalizedEndpoint, { repository, installedVersion, platform, arch }), installedVersion);
+              const relayRelease = await loadRelayRelease(normalizedEndpoint, { repository, installedVersion, platform, arch });
+              if (relayRelease === null) throw new Error('network');
+              result = inspect(relayRelease, installedVersion);
             } catch {
-              // Relay errors or invalid payloads transparently fall back to GitHub Releases.
+              // Relay errors, 404/null responses, or invalid payloads transparently fall back to GitHub Releases.
               result = inspect(await loadRelease(repository), installedVersion);
             }
           } else {

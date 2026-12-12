@@ -38,11 +38,21 @@ get('issue-form').addEventListener('submit', async (event) => {
   finally { get('issue').disabled = false; get('issue').textContent = '生成授权码'; get('issue-form').removeAttribute('aria-busy'); get('account').readOnly = false; get('days').readOnly = false; }
 });
 get('copy').addEventListener('click', async () => {
-  if (!issued) return;
+  const target = issued;
+  if (!target) return;
   get('copy').disabled = true;
-  try { await navigator.clipboard.writeText(issued.code); get('copy-status').textContent = '授权码已复制。'; }
-  catch { get('license').focus(); get('license').select(); get('copy-status').textContent = '无法自动复制，已选中授权码，请按 Ctrl+C。'; }
-  finally { get('copy').disabled = false; }
+  try {
+    await navigator.clipboard.writeText(target.code);
+    if (issued?.id === target.id) get('copy-status').textContent = '授权码已复制。';
+  } catch {
+    if (issued?.id === target.id) {
+      get('license').focus();
+      get('license').select();
+      get('copy-status').textContent = '无法自动复制，已选中授权码，请按 Ctrl+C。';
+    }
+  } finally {
+    get('copy').disabled = false;
+  }
 });
 get('download').addEventListener('click', () => {
   if (issued) saveFile(`EnvGuardCC-${issued.id}.license.json`, JSON.stringify(issued, null, 2), 'application/json');
