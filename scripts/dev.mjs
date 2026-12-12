@@ -16,7 +16,9 @@ async function closeServer(server) {
 
 export async function startGateway(port = 3010, options = {}) {
   const url = `http://127.0.0.1:${port}`;
-  const server = createGateway({ upstreamBase: process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com", ...options });
+  const upstreamBase = options.upstreamBase ?? (process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com");
+  const expectedUpstream = new URL(upstreamBase).href;
+  const server = createGateway({ upstreamBase, ...options });
   try {
     await new Promise((resolve, reject) => {
       server.once("error", reject);
@@ -30,10 +32,12 @@ export async function startGateway(port = 3010, options = {}) {
     try {
       const response = await fetch(`${url}/__checkcc/status`, {
         headers: { "X-CheckCC-Client": "gateway-ui", Origin: "http://localhost:3000" },
+        redirect: "error",
         signal: AbortSignal.timeout(2000),
       });
       const report = await response.json();
-      if (response.ok && report.version === 1 && report.networkMode === "external-proxy" && typeof report.upstream === "string") {
+      if (response.ok && report.version === 1 && report.networkMode === "external-proxy"
+        && typeof report.upstream === "string" && new URL(report.upstream).href === expectedUpstream) {
         return { server: null, url };
       }
     } catch { /* 被其他服务占用或网关未就绪时明确报错。 */ }

@@ -64,12 +64,14 @@ export function timezoneInstallScript(source, daemonHash, plistSource, plistHash
   return `set -eu
 umask 077
 /bin/mkdir -p /Library/PrivilegedHelperTools /Library/LaunchDaemons
-test ! -L /Library/PrivilegedHelperTools && test ! -L /Library/LaunchDaemons
+test ! -L /Library/PrivilegedHelperTools
+test ! -L /Library/LaunchDaemons
 test "$(/usr/bin/stat -f %u /Library/PrivilegedHelperTools)" = 0
 test "$(/usr/bin/stat -f %u /Library/LaunchDaemons)" = 0
 test "$((0$(/usr/bin/stat -f %Lp /Library/PrivilegedHelperTools) & 022))" = 0
 test "$((0$(/usr/bin/stat -f %Lp /Library/LaunchDaemons) & 022))" = 0
-test ! -L ${quote(binary)} && test ! -L ${quote(plist)}
+test ! -L ${quote(binary)}
+test ! -L ${quote(plist)}
 stage=$(/usr/bin/mktemp -d /Library/PrivilegedHelperTools/.envguardcc-timezone.XXXXXX)
 had_old=0
 committed=0
@@ -138,17 +140,24 @@ export async function removeTimezoneService() {
 }
 async function applyWithService(args, failure, { isSupported = supported, allowInstall = true, install = installTimezoneService, request = call } = {}) {
   if (!isSupported()) return false;
-  let status = await (request === call ? serviceHealth() : request(['status']));
+  const readStatus = () => (request === call ? serviceHealth() : request(['status']));
+  let status = await readStatus();
   if (status.state !== 'ready' || !status.ok) {
     if (!allowInstall) return false;
     if (request === call && !await directory()) return false;
-    if (!installation) {
-      if (authorizationAttempted) throw new Error('系统服务尚未获得授权，原始备份已保留。请关闭保护后重新开启以重试授权。');
+    if (installation) {
+      await installation;
+    } else if (authorizationAttempted) {
+      status = await readStatus();
+      if (status.state !== 'ready' || !status.ok) {
+        throw new Error('系统服务尚未获得授权，原始备份已保留。请关闭保护后重新开启以重试授权。');
+      }
+    } else {
       authorizationAttempted = true;
       installation = Promise.resolve().then(install).finally(() => { installation = undefined; });
+      await installation;
     }
-    await installation;
-    status = await (request === call ? serviceHealth() : request(['status']));
+    status = await readStatus();
     if (status.state !== 'ready' || !status.ok) throw new Error('系统时区服务尚未就绪，原始备份已保留。');
   }
   const result = await request(args);
