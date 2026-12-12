@@ -3,7 +3,9 @@ import path from 'node:path';
 import { projectRoot as root, run, tauriCli, buildEnvironment } from './tauri-tools.mjs';
 
 const output = path.join(root, 'node_modules/.checkcc-dist');
-const version = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8')).version;
+const pkg = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
+const version = pkg.version;
+const productName = pkg.productName || 'EnvGuardCC';
 const isMac = process.platform === 'darwin' && process.arch === 'arm64';
 const platformName = isMac ? 'macOS-arm64' : 'Windows-x64';
 const build = JSON.parse(await readFile(path.join(output, `tauri-build-${platformName}.json`), 'utf8'));
@@ -28,13 +30,17 @@ if (isMac) {
 } else {
   if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('安装包需要 Windows x64 或 macOS arm64。');
   // The NSIS bundler consumes the compiled executable, not the optional portable copy.
-  await access(path.join(root, 'src-tauri/target/release/EnvGuardCC.exe'));
+  const cargoTarget = process.env.CARGO_TARGET_DIR ? path.resolve(process.env.CARGO_TARGET_DIR) : path.join(root, 'src-tauri/target');
+  await access(path.join(cargoTarget, 'release/EnvGuardCC.exe'));
   const temporary = path.join(root, 'node_modules/.tauri-tools/tmp');
   await mkdir(temporary, { recursive: true });
   // Keep NSIS extraction and tool cache on the target drive (Windows rename is not cross-volume).
   await run(process.execPath, [tauriCli(), 'bundle', '--bundles', 'nsis', '--config', JSON.stringify({ bundle: { useLocalToolsDir: true } })], { env: buildEnvironment({ TEMP: temporary, TMP: temporary }) });
-  const directory = path.join(root, 'src-tauri/target/release/bundle/nsis');
-  const names = (await readdir(directory)).filter(name => name.endsWith('.exe') && name.includes(version));
+  const directory = path.join(cargoTarget, 'release/bundle/nsis');
+  const escapedProduct = productName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escapedVersion = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const installerPattern = new RegExp(`^${escapedProduct}_${escapedVersion}_x64-setup\\.exe$`, 'i');
+  const names = (await readdir(directory)).filter(name => installerPattern.test(name));
   if (names.length !== 1) throw new Error('NSIS 安装包缺失或不唯一。');
   const destination = path.join(output, `EnvGuardCC-Setup-${version}.exe`);
   const pending = destination + '.pending';

@@ -30,17 +30,27 @@ export async function loadIssuer(directory) {
   if (privateKey.asymmetricKeyType !== 'ed25519') throw new Error('签发私钥必须为 Ed25519。');
   const publicKey = createPublicKey(privateKey).export({ type: 'spki', format: 'pem' });
   const exportFile = path.join(directory, 'issuer-public.pem');
-  await createExclusive(exportFile, publicKey);
-  if (await readFile(exportFile, 'utf8') !== publicKey) throw new Error('导出公钥与签发私钥不匹配，请检查密钥备份。');
+  let exportedPublic;
+  try {
+    exportedPublic = await readFile(exportFile, 'utf8');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    await createExclusive(exportFile, publicKey);
+    exportedPublic = await readFile(exportFile, 'utf8');
+  }
+  if (exportedPublic !== publicKey) throw new Error('导出公钥与签发私钥不匹配，请检查密钥备份。');
   return { privateKey, publicKey };
 }
 
 export function issueLicense({ accountUuid, usageHours, now = Math.floor(Date.now() / 1000) }, privateKey) {
-  if (typeof usageHours !== 'number' || !Number.isFinite(usageHours) || usageHours < 1 || usageHours * 3600 > MAX_USAGE_SECONDS
-    || !Number.isSafeInteger(usageHours * 3600)) throw new Error('使用时长须为 1 小时至 3650 天，精确到秒。');
+  const rawSeconds = typeof usageHours === 'number' && Number.isFinite(usageHours) ? usageHours * 3600 : NaN;
+  const usageSeconds = Math.abs(rawSeconds - Math.round(rawSeconds)) < 1e-6 ? Math.round(rawSeconds) : rawSeconds;
+  if (!Number.isSafeInteger(usageSeconds) || usageSeconds < 3600 || usageSeconds > MAX_USAGE_SECONDS) {
+    throw new Error('使用时长须为 1 小时至 3650 天，精确到秒。');
+  }
   if (privateKey?.type !== 'private' || privateKey.asymmetricKeyType !== 'ed25519') throw new Error('签发需要 Ed25519 私钥。');
   const claims = validateLicenseClaims({ v: 1, app: 'checkcc', id: randomUUID(), subject: accountSubject(accountUuid),
-    issuedAt: now, activateBefore: now + ACTIVATION_WINDOW_SECONDS, usageSeconds: usageHours * 3600 });
+    issuedAt: now, activateBefore: now + ACTIVATION_WINDOW_SECONDS, usageSeconds });
   const encoded = Buffer.from(JSON.stringify(claims)).toString('base64url');
   const code = `CCL1.${encoded}.${sign(null, Buffer.from(`CCL1.${encoded}`), privateKey).toString('base64url')}`;
   return { code, id: claims.id, issuedAt: new Date(now * 1000).toISOString(), activateBefore: new Date(claims.activateBefore * 1000).toISOString(), usageHours };
