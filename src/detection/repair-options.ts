@@ -1,4 +1,5 @@
 import { getSignalWeight } from "./config";
+import { RISK_COUNTRIES } from "./browser-probes";
 import { windowsTimezoneFor, type ExitTarget } from "./exit-geo";
 import type { SignalResult } from "./types";
 import * as rules from "./signal-rules";
@@ -137,7 +138,8 @@ export function repairChoices(signal: Pick<SignalResult, "id" | "value" | "contr
   } else if (id === "country" || id === "ipCountryRisk" || id === "claudeAccessRisk") {
     // 出口国家属于网络路径设置，网页不能改写；这里只比较“真实目标国出口”与“当前出口”的规则分。
     const targetCountry = id === "country" ? target?.countryName : null;
-    if (targetCountry) add(targetCountry, targetCountry + " · 与出口情报一致", 0, "information", { match: "target" });
+    const targetRisk = target?.countryCode && RISK_COUNTRIES.includes(target.countryCode.toUpperCase()) ? 1 : 0;
+    if (targetCountry) add(targetCountry, targetCountry + " · 与出口情报一致", targetRisk, "information", { match: "target" });
     for (const country of ["未命中高风险国家名单 / outside risk list", "中国大陆 / Mainland China", "俄罗斯 / Russia", "伊朗 / Iran"]) add(country, country, /未命中|outside/.test(country) ? 0 : 1);
   } else if (id === "exitType") {
     for (const value of ["住宅 / 其它网络 / Residential or other network", "数据中心 / 云厂商 / Datacenter or cloud"]) add(value, value, /数据中心/.test(value) ? 1 : 0);
@@ -157,10 +159,10 @@ export function repairChoices(signal: Pick<SignalResult, "id" | "value" | "contr
   for (const choice of choices) choice.current = hasCurrent && repairValueMatches(id, choice.value, signal.settingValue ?? signal.value ?? "");
   if (hasCurrent) for (const choice of choices) {
     const actual = signal.value ?? "";
-    if (id === "timezone") choice.current = effectiveZone(choice.value) === actual;
+    if (id === "timezone") choice.current = (platform === "win32" ? effectiveZone(choice.value) : choice.value) === actual;
     if (id === "timezoneOffset") choice.current = actual === `UTC${rules.timezoneOffset(choice.value) >= 0 ? "+" : ""}${rules.timezoneOffset(choice.value)}`;
     if (id === "webrtcLeak") choice.current = /禁用/.test(choice.value) ? /已屏蔽|blocked|disabled/i.test(actual) : /检测到/.test(choice.value) ? signal.score! > 0 : signal.score === 0 && !/已屏蔽|blocked|disabled/i.test(actual);
-    if (id === "exitType") choice.current = /数据中心|Datacenter/i.test(choice.value) ? /机房|数据中心|云厂商|Datacenter|cloud/i.test(actual) : /住宅|家庭|其它网络|Residential|other network/i.test(actual);
+    if (id === "exitType") choice.current = /数据中心|Datacenter/i.test(choice.value) ? /机房|数据中心|云厂商|Datacenter|cloud/i.test(actual) : /住宅|家庭|家宽|其它网络|Residential|other network/i.test(actual);
     if (id === "domesticBrowser") choice.current = /Matched browser/.test(choice.value) ? signal.score! > 0 : signal.score === 0;
     if (id === "domesticDevice") choice.current = /Other/.test(choice.value) ? signal.score === 0 : actual.toLowerCase().includes(choice.value.toLowerCase());
     if (id === "emojiStyle") choice.current = /Windows/.test(choice.value) ? /Windows/i.test(actual) : /Android/.test(choice.value) ? /Android/i.test(actual) : /Apple|苹果|macOS|iOS/i.test(actual);

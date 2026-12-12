@@ -33,6 +33,7 @@ export function ClaudeSubscriptionDialog({ locale, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const backdropPointerDown = useRef(false);
   const mounted = useRef(true);
+  const requestIdRef = useRef(0);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [snapshot, setSnapshot] = useState<ClaudeSubscriptionsSnapshot | null>(null);
@@ -42,25 +43,26 @@ export function ClaudeSubscriptionDialog({ locale, onClose }: Props) {
   const [copied, setCopied] = useState(false);
 
   const load = useCallback(async (force = true, markLoading = true) => {
+    const reqId = ++requestIdRef.current;
     if (markLoading) setLoading(true);
     setRequestError("");
     try {
       const next = await readClaudeSubscriptions(force, zh);
-      if (!mounted.current) return;
+      if (!mounted.current || reqId !== requestIdRef.current) return;
       setSnapshot(next);
       setSelectedIds((prev) => {
         const pricedIds = new Set(next.items.filter((item) => item.priceNumber !== null).map((item) => item.id));
         return prev.filter((id) => pricedIds.has(id));
       });
     } catch (error) {
-      if (!mounted.current) return;
+      if (!mounted.current || reqId !== requestIdRef.current) return;
       setRequestError(
         error instanceof Error
           ? error.message
           : (zh ? "无法读取本机订阅服务。" : "Unable to reach local subscription service."),
       );
     } finally {
-      if (mounted.current) setLoading(false);
+      if (mounted.current && reqId === requestIdRef.current) setLoading(false);
     }
   }, [zh]);
 

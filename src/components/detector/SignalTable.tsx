@@ -11,7 +11,7 @@ export function SignalTable({ signals, browser, claude, locale, onSelect }: { si
   const text = (cn: string, en: string) => zh ? cn : en;
   const cell = (id: string, sample: SignalView | undefined, applicable: boolean) => {
     const status = applicable ? verificationSampleStatus(sample) : 'not_applicable';
-    return <td><span className="workspace-sample-value">{status === 'not_applicable' ? '—' : sample?.value || text('未采样', 'Not sampled')}</span><span className="workspace-result" data-result={status} title={applicable ? verificationLabel(sample, zh, id) : undefined}>{status === 'not_applicable' ? text('不适用', 'N/A') : status === 'passed' ? sample?.cloaked ? text('保护后通过', 'Protected pass') : text('原生通过', 'Native pass') : verificationLabel(sample, zh, id)}</span></td>;
+    return <td><span className="workspace-sample-value">{status === 'not_applicable' ? '—' : sample?.value || text('未采样', 'Not sampled')}</span><span className="workspace-result" data-result={status} title={applicable ? verificationLabel(sample, zh, id) : undefined}>{status === 'not_applicable' ? text('不适用', 'N/A') : status === 'passed' ? sample?.cloaked ? text('保护后通过', 'Protected pass') : sample?.sampleKind === 'simulation' ? text('模拟验证通过', 'Simulated pass') : text('原生通过', 'Native pass') : verificationLabel(sample, zh, id)}</span></td>;
   };
   return <div className="workspace-results-table workspace-panel">
     <div className="workspace-table-scroll" tabIndex={0} role="region" aria-label={text('检测结果', 'Test results')}>
