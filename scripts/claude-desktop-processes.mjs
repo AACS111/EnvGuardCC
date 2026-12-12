@@ -19,6 +19,17 @@ function Get-ClaudeDesktop {
     -not $exited
   }
 }
+function Get-UnknownClaudeProcess {
+  Get-Process -Name Claude -ErrorAction SilentlyContinue | Where-Object {
+    if ($_.SessionId -ne $session) { return $false }
+    $path = $null
+    try { $path = $_.Path } catch { $path = $null }
+    if ($path) { return $false }
+    $exited = $false
+    try { $exited = $_.HasExited } catch { $exited = $false }
+    -not $exited
+  }
+}
 $desktop = @(Get-ClaudeDesktop)
 foreach ($item in $desktop) {
   try {
@@ -33,7 +44,7 @@ foreach ($item in $remaining) {
   } catch {}
 }
 if ($remaining.Count) { Start-Sleep -Milliseconds 300 }
-if (@(Get-ClaudeDesktop).Count) { exit 21 }
+if (@(Get-ClaudeDesktop).Count -or @(Get-UnknownClaudeProcess).Count) { exit 21 }
 `;
 
 export async function listMacClaudeDesktopPids({ run = exec, uid = process.getuid?.(), configuredPath = process.env.CHECKCC_DESKTOP_PATH } = {}) {
