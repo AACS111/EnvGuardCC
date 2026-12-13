@@ -442,7 +442,7 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
       const interactive = s.dragging || s.burst > 0 || Math.abs(s.velY) > 0.002 || Math.abs(s.velX) > 0.002;
       const minInterval = interactive ? 14 : 32;
       if (lastDrawTime > 0 && now - lastDrawTime < minInterval) {
-        if (s.motion || s.dragging) scheduleFrame();
+        scheduleFrame();
         return;
       }
       const dtScale = lastDrawTime > 0 ? Math.min(3, Math.max(0.5, (now - lastDrawTime) / 16.67)) : 1;
@@ -819,11 +819,13 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
 
   const cityShort = exitCity || exitLabel || (targetTimezone ? targetTimezone.split('/').pop()?.replaceAll('_', ' ') : null);
   const clockSub = active
-    ? (timezoneMismatch
-      ? text('系统时区待对齐', 'System timezone mismatch')
-      : cityShort
-        ? text(`${cityShort} · 已与出口同步`, `${cityShort} · synced to exit`)
-        : text('已与目标地区同步', 'Synced to target region'))
+    ? (!targetTimezone
+      ? text('缺少目标出口时区', 'Target exit timezone unavailable')
+      : timezoneMismatch
+        ? text('系统时区待对齐', 'System timezone mismatch')
+        : cityShort
+          ? text(`${cityShort} · 已与出口同步`, `${cityShort} · synced to exit`)
+          : text('已与目标地区同步', 'Synced to target region'))
     : text('保持本机原始时区', 'Keeping local timezone');
 
   const tone = !connected || hasError || timezoneMismatch ? 'danger' : active ? 'ok' : 'muted';
@@ -891,8 +893,8 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
             onClick={onOpenTests}
           >
             <span className="gflow-card__top">
-              <span>{active ? text('目标地区时间', 'Target region time') : text('本机当前时间', 'Local system time')}</span>
-              <span className="gflow-offset">{active ? (utcOffset || text('已同步', 'Synced')) : text('未同步', 'Unsynced')}</span>
+              <span>{active && targetTimezone ? text('目标地区时间', 'Target region time') : text('本机当前时间', 'Local system time')}</span>
+              <span className="gflow-offset">{active ? (!targetTimezone ? text('未获取目标时区', 'Target timezone unavailable') : timezoneMismatch ? text('未对齐', 'Mismatch') : (utcOffset || text('已同步', 'Synced'))) : text('未同步', 'Unsynced')}</span>
             </span>
             <strong className="gflow-clock-time">{clockText}</strong>
             <small className="gflow-card__sub">{clockSub}</small>

@@ -23,6 +23,7 @@ export function NegativeProbesPanel({ locale, connected }: Props) {
   async function runProbes() {
     if (running || !connected) return;
     setRunning(true);
+    setReport(null);
     setError('');
     try {
       const next = await runNegativeProbesRequest();

@@ -33,10 +33,16 @@ export async function readSystemTimezone({ platform = process.platform, run = ex
 }
 
 export async function readAutomaticTimezone({ run = exec } = {}) {
-  const { stdout } = await run('/usr/bin/defaults', ['read', '/Library/Preferences/com.apple.timezone.auto', 'Active'], { timeout: 5000, maxBuffer: 4096 });
-  const value = stdout.trim().toLowerCase();
-  if (['1', 'true', 'yes'].includes(value)) return true;
-  if (['0', 'false', 'no'].includes(value)) return false;
+  try {
+    const { stdout } = await run('/usr/bin/defaults', ['read', '/Library/Preferences/com.apple.timezone.auto', 'Active'], { timeout: 5000, maxBuffer: 4096 });
+    const value = stdout.trim().toLowerCase();
+    if (['1', 'true', 'yes'].includes(value)) return true;
+    if (['0', 'false', 'no'].includes(value)) return false;
+  } catch (error) {
+    const detail = `${error?.stderr || ''}\n${error?.message || ''}`;
+    if (/does not exist/i.test(detail)) return false;
+    throw error;
+  }
   throw new Error('无法读取 macOS 自动时区设置，未修改系统配置。');
 }
 

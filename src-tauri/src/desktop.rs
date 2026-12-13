@@ -332,8 +332,8 @@ fn native(
                 .collect::<Vec<_>>()
                 .join("\n");
             Ok(json!(app.dialog().message(format!("完全清理本机全部 Claude 相关数据？\n\n将清除下列位置的登录状态、Cookie（含 Stripe 支付痕迹）、本地存储、缓存、设置、MCP 配置、Claude Code 凭据与会话数据：\n• Claude 桌面客户端与 EnvGuardCC 受管浏览器\n• Claude Code 本地目录（~/.claude、~/.claude.json 等）与系统凭据\n• 本机常规浏览器中的 Claude / Anthropic / Stripe 站点数据（保留书签、密码与历史记录）\n\n文件与目录将移至系统废纸篓/回收站，未清空前仍可恢复；浏览器站点 Cookie 与系统凭据将被直接删除。不会修改设备硬件标识。\n\n{detail}"))
-                .title("Claude 完全清理").kind(MessageDialogKind::Warning)
-                .buttons(MessageDialogButtons::OkCancelCustom("完全清理".into(), "取消".into())).blocking_show()))
+                .title("Claude 恢复初始化").kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom("恢复初始化".into(), "取消".into())).blocking_show()))
         }
         // Only the trusted child calls this, after createClaudeReset revalidates its approved plan.
         "trash" => {
@@ -345,12 +345,20 @@ fn native(
     }
 }
 
-fn bridge(ports: &Value) -> String {
+fn bridge(ports: &Value, token: Option<&str>) -> String {
     let origin = origin();
+    let token_line = match token {
+        Some(value) if !value.is_empty() => format!(
+            "globalThis.__CHECKCC_TOKEN__ = {};",
+            serde_json::to_string(value).unwrap_or_else(|_| "null".into())
+        ),
+        _ => String::new(),
+    };
     format!(
         r#"
       if (location.origin === '{origin}' && window === window.top) {{
         globalThis.__CHECKCC_PORTS__ = {ports};
+        {token_line}
         const call = (operation, patch) => window.__TAURI_INTERNALS__.invoke('desktop_call', {{ operation, patch }})
           .catch(error => {{ throw new Error(typeof error === 'string' ? error : error?.message || String(error)); }});
         if (!window.envGuardDesktop) Object.defineProperty(window, 'envGuardDesktop', {{ value: Object.freeze({{
@@ -438,6 +446,7 @@ fn start(app: &tauri::AppHandle, backend: Arc<Backend>) -> Result<(), Box<dyn st
     let reader_backend = backend.clone();
     std::thread::spawn(move || {
         let mut ready = Some(ready_tx);
+        let mut started = false;
         for line in BufReader::new(output).lines() {
             let Ok(line) = line else {
                 break;
@@ -480,6 +489,7 @@ fn start(app: &tauri::AppHandle, backend: Arc<Backend>) -> Result<(), Box<dyn st
                     });
                 }
                 Some("ready") => {
+                    started = true;
                     if let Some(tx) = ready.take() {
                         let _ = tx.send(Ok(message));
                     }
@@ -511,7 +521,10 @@ fn start(app: &tauri::AppHandle, backend: Arc<Backend>) -> Result<(), Box<dyn st
         if let Some(tx) = ready.take() {
             let _ = tx.send(Err("后台在启动时退出。".into()));
         }
-        if !reader_backend.quitting.load(Ordering::SeqCst) {
+        if started
+            && !reader_backend.stopping.load(Ordering::SeqCst)
+            && !reader_backend.quitting.load(Ordering::SeqCst)
+        {
             let message = format!(
                 "本机后台已退出。原始备份已保留，请重新启动应用以恢复配置。\n\n退出码：{status}\n日志：{}",
                 reader_backend.log_hint()
@@ -552,15 +565,16 @@ fn start(app: &tauri::AppHandle, backend: Arc<Backend>) -> Result<(), Box<dyn st
         .inner_size(1440.0, 1000.0)
         .min_inner_size(420.0, 640.0)
         .visible(false)
-        .initialization_script(bridge(&ready["ports"]))
+        .initialization_script(bridge(&ready["ports"], ready["token"].as_str()))
         .on_page_load({
             let ports = ready["ports"].clone();
+            let token = ready["token"].as_str().map(str::to_string);
             move |window, payload| {
                 if payload.event() == tauri::webview::PageLoadEvent::Finished
                     && trusted_url(window.label(), payload.url())
                 {
                     // Retry after navigation has committed so early renderer reads can recover.
-                    let _ = window.eval(bridge(&ports));
+                    let _ = window.eval(bridge(&ports, token.as_deref()));
                     let visible = window.is_visible().unwrap_or(false)
                         && !window.is_minimized().unwrap_or(false);
                     notify_window_visibility(&window, visible);
@@ -623,6 +637,20 @@ mod tests {
     }
 
     #[test]
+    fn bridge_script_injects_token_only_when_present() {
+        let ports = json!({ "api": 3031 });
+        let with_token = bridge(&ports, Some("secret-\"tok\""));
+        assert!(with_token.contains(r#"globalThis.__CHECKCC_TOKEN__ = "secret-\"tok\"";"#));
+        assert!(with_token.contains("globalThis.__CHECKCC_PORTS__ ="));
+
+        let empty_token = bridge(&ports, Some(""));
+        assert!(!empty_token.contains("__CHECKCC_TOKEN__"));
+
+        let no_token = bridge(&ports, None);
+        assert!(!no_token.contains("__CHECKCC_TOKEN__"));
+    }
+
+    #[test]
     fn desktop_permissions_require_exact_main_window_origin() {
         assert!(trusted_url(
             "main",
@@ -646,6 +674,10 @@ mod tests {
 }
 
 fn startup_error(app: &tauri::AppHandle, backend: Arc<Backend>, error: String) {
+    // If quit() or another startup_error already claimed stopping, avoid double shutdown/dialogs.
+    if backend.stopping.swap(true, Ordering::SeqCst) {
+        return;
+    }
     backend.note(&format!("后台启动失败：{error}"));
     let app = app.clone();
     tauri::async_runtime::spawn(async move {

@@ -3,6 +3,7 @@
 // 边界：已经在运行的浏览器无法被接管（没有调试端口）。这里能做的「直接接入」是——
 // 用你选中的浏览器可执行文件拉起一个**受管实例**（独立 user-data-dir + 调试端口），
 // 再在它的渲染进程里注入迷惑层。受管实例关闭后释放，不影响你日常用的那份配置。
+import { randomUUID } from "node:crypto";
 import { access, copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { homedir } from "node:os";
@@ -100,13 +101,12 @@ export async function saveBrowserPreference(stateDir, value) {
   const preference = normalizeBrowserPreference(value);
   const file = browserPreferencePath(stateDir);
   await mkdir(path.dirname(file), { recursive: true });
-  const temporary = `${file}.${process.pid}.tmp`;
+  const temporary = `${file}.${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, `${JSON.stringify(preference, null, 2)}\n`, { mode: 0o600 });
     await rename(temporary, file);
-  } catch (error) {
-    await rm(temporary, { force: true });
-    throw error;
+  } finally {
+    await rm(temporary, { force: true }).catch(() => {});
   }
   return preference;
 }

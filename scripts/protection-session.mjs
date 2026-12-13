@@ -193,35 +193,57 @@ export class ProtectionSession {
   resume(origin, { background = false } = {}) {
     this.cancelTest();
     if (origin) this.origin = origin;
+    const resolvedOrigin = origin ?? this.origin;
     const version = this.intentVersion;
+    const controller = new AbortController();
     return this.serialize(async () => {
       // A queued wake event must never undo an explicit stop.
-      if (version !== this.intentVersion || !this.desiredEnabled || this.state.phase === 'restore_failed') return this.report();
-      const wasEnabled = this.state.enabled;
-      if (!wasEnabled) await this.activate(origin);
+      if (version !== this.intentVersion || controller.signal.aborted || !this.desiredEnabled || this.state.phase === 'restore_failed') return this.report();
+      this.activationController = controller;
       try {
-        if (wasEnabled) await this.beforeActivate();
-        const target = wasEnabled ? await this.detect() : this.state.target;
-        if (!target?.ip || !target.language || !target.locale) throw new Error('网络尚未恢复，等待重新连接。');
-        this.state.phase = 'starting';
-        this.state.runId = null; this.state.score = null; this.state.alarm = false;
-        this.state.testState = 'pending'; this.state.testError = null;
-        if (wasEnabled) {
-          this.state.issues = await this.apply(target, origin);
-          await this.afterApply();
+        const wasEnabled = this.state.enabled;
+        if (!wasEnabled) await this.activate(resolvedOrigin);
+        if (version !== this.intentVersion || controller.signal.aborted || !this.desiredEnabled) return this.report();
+        try {
+          if (wasEnabled) {
+            await this.beforeActivate();
+            if (version !== this.intentVersion || controller.signal.aborted || !this.desiredEnabled) return this.report();
+          }
+          const target = wasEnabled
+            ? await new Promise((resolve, reject) => {
+                const abort = () => reject(controller.signal.reason || new Error('Aborted'));
+                controller.signal.addEventListener('abort', abort, { once: true });
+                Promise.resolve().then(() => { controller.signal.throwIfAborted(); return this.detect({ signal: controller.signal }); })
+                  .then(resolve, reject).finally(() => controller.signal.removeEventListener('abort', abort));
+              })
+            : this.state.target;
+          if (version !== this.intentVersion || controller.signal.aborted || !this.desiredEnabled) return this.report();
+          if (!target?.ip || !target.language || !target.locale) throw new Error('网络尚未恢复，等待重新连接。');
+          this.state.phase = 'starting';
+          this.state.runId = null; this.state.score = null; this.state.alarm = false;
+          this.state.testState = 'pending'; this.state.testError = null;
+          if (wasEnabled) {
+            this.state.issues = await this.apply(target, resolvedOrigin);
+            if (version !== this.intentVersion || controller.signal.aborted || !this.desiredEnabled) return this.report();
+            await this.afterApply({ signal: controller.signal });
+            if (version !== this.intentVersion || controller.signal.aborted || !this.desiredEnabled) return this.report();
+          }
+          this.state.target = target;
+          this.state.phase = this.state.issues.length ? 'partial' : 'active';
+          if (background) void this.performTest(target);
+          else await this.performTest(target);
+          if (this.state.testState === 'passed') this.event('连接已恢复，已重新适配并检测当前环境');
+        } catch (error) {
+          if (version !== this.intentVersion || controller.signal.aborted || !this.desiredEnabled) return this.report();
+          this.state.phase = 'partial'; this.state.runId = null; this.state.score = null; this.state.alarm = false;
+          this.state.testState = 'failed'; this.state.testError = error.message;
+          this.event('自动重连暂未完成：' + error.message);
         }
-        this.state.target = target;
-        this.state.phase = this.state.issues.length ? 'partial' : 'active';
-        if (background) void this.performTest(target);
-        else await this.performTest(target);
-        if (this.state.testState === 'passed') this.event('连接已恢复，已重新适配并检测当前环境');
-      } catch (error) {
-        this.state.phase = 'partial'; this.state.runId = null; this.state.score = null; this.state.alarm = false;
-        this.state.testState = 'failed'; this.state.testError = error.message;
-        this.event('自动重连暂未完成：' + error.message);
+        this.schedule();
+        return this.report();
+      } finally {
+        if (this.activationController === controller) this.activationController = null;
       }
-      this.schedule();
-      return this.report();
     });
   }
   schedule() {
@@ -350,6 +372,7 @@ export class ProtectionSession {
     });
   }
   async restorePending(options = {}) {
+    this.cancelTest();
     let guardError;
     try { await this.beforeRestore(options); }
     catch (error) { guardError = error.message; }
@@ -397,8 +420,14 @@ export class ProtectionSession {
     if (clearIntent) this.desiredEnabled = false;
     clearInterval(this.timer); this.timer = null; this.state.nextTestAt = null;
     return this.serialize(async () => {
-      if (clearIntent) await this.savePreference(false);
-      await this.restorePending(options); return this.report();
+      let prefError = null;
+      if (clearIntent) {
+        try { await this.savePreference(false); }
+        catch (error) { prefError = error; }
+      }
+      await this.restorePending(options);
+      if (prefError) throw prefError;
+      return this.report();
     });
   }
 }

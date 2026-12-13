@@ -20,8 +20,13 @@ const UNKNOWN_PRODUCTS: ProductAccess = {
 };
 
 function includesLower(list: string[], value: string) {
-  const v = value.toLowerCase();
-  return list.some((item) => v.includes(item.toLowerCase()) || item.toLowerCase().includes(v));
+  const v = value.trim().toLowerCase().replace(/_/g, "-");
+  if (!v) return false;
+  return list.some((item) => {
+    const t = item.trim().toLowerCase().replace(/_/g, "-");
+    if (!t) return false;
+    return v === t || v.startsWith(`${t}-`) || t.startsWith(`${v}-`);
+  });
 }
 
 function scoreProfile(profile: RegionProfile, input: Input) {

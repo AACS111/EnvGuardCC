@@ -156,7 +156,10 @@ test('detectUnmanagedClaudeDesktop skips PowerShell when tasklist reports no Cla
       };
     },
   });
-  assert.deepEqual(cimCalls, ['tasklist.exe', 'powershell.exe']);
+  const expectedPsExe = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  assert.equal(cimCalls.length, 2);
+  assert.equal(cimCalls[0], 'tasklist.exe');
+  assert.equal(cimCalls[1].toLowerCase(), expectedPsExe.toLowerCase());
   assert.equal(present.detected, true);
   assert.equal(present.hasZhCnLang, true);
   assert.deepEqual(present.pids, [4100]);

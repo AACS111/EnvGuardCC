@@ -362,3 +362,50 @@ test('windowsClaudeTargets 忽略空的 Appx InstallLocation 且 stopClaudeDeskt
   assert.ok(capturedScript.includes('if (-not $_.Path -or ($_.Path -match $cliPath)) { return $false }'));
   assert.ok(capturedScript.includes('try { $exited = $_.HasExited }'));
 });
+
+test('Batch-3 回归: DesktopLauncher 子进程意外退出后清理 relay、gatewayUrl 并还原语言配置', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'checkcc-launcher-exit-cleanup-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const exe = path.join(root, 'Claude_exit', 'app', 'Claude.exe');
+  await mkdir(path.join(path.dirname(exe), 'resources', 'app'), { recursive: true });
+  await mkdir(path.join(path.dirname(exe), 'locales'), { recursive: true });
+  await writeFile(exe, '');
+  await writeFile(path.join(path.dirname(exe), 'locales', 'ja.pak'), '');
+
+  const child = new EventEmitter();
+  child.stderr = new EventEmitter();
+  Object.assign(child, { pid: 33456, exitCode: null, signalCode: null, unref() {}, kill() { this.exitCode = 0; this.emit('exit', 0, null); return true; } });
+  const launcher = new DesktopLauncher({
+    stateDir: path.join(root, 'state'),
+    platform: 'win32',
+    findExecutable: async () => exe,
+    resolveProxy: () => null,
+    startProcess: () => { queueMicrotask(() => child.emit('spawn')); return child; },
+  });
+  let restoreCalls = 0;
+  const originalRestore = launcher.localeProfile.restore.bind(launcher.localeProfile);
+  launcher.localeProfile.restore = async () => {
+    restoreCalls++;
+    return originalRestore();
+  };
+  t.after(() => launcher.close());
+  const started = await launcher.launch({ locale: 'ja-JP' });
+  assert.equal(started.state, 'running');
+  assert.ok(started.gateway);
+  const relayServer = launcher.relay?.server;
+  assert.equal(Boolean(relayServer?.listening), true);
+
+  child.exitCode = 1;
+  child.emit('exit', 1, null);
+  assert.equal(launcher.snapshot().state, 'exited');
+  await launcher.stop();
+  const afterExit = launcher.snapshot();
+  assert.equal(afterExit.state, 'idle');
+  assert.equal(afterExit.gateway, null);
+  assert.equal(afterExit.startedAt, null);
+  assert.equal(launcher.relay, null);
+  assert.equal(relayServer?.listening, false);
+  assert.equal(restoreCalls, 1);
+  const restoredCfg = JSON.parse(await readFile(path.join(root, 'state', 'managed-claude-desktop', 'config.json'), 'utf8'));
+  assert.equal(restoredCfg.locale, undefined);
+});

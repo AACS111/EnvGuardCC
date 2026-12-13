@@ -11,6 +11,8 @@ export type BrowserCloakExecution = EnvironmentExecution & { enabled: boolean; g
 const storageKey = "checkcc.applied-environment.v1";
 const linkedKey = "checkcc.browser-gateway-linked.v1";
 let helperToken: string | null = null;
+let rejectedRuntimeToken: string | null = null;
+let tokenRefresh: Promise<string> | null = null;
 let revision = 0;
 let mutating = false;
 
@@ -22,14 +24,32 @@ export function installStoredEnvironment() {
   try { if (localStorage.getItem(linkedKey)) return; const policy = JSON.parse(localStorage.getItem(storageKey) ?? "null"); if (policy && typeof policy === "object") { const migrated = migrateRuntimePolicy(policy); installRuntimePolicy(migrated); localStorage.setItem(storageKey, JSON.stringify(migrated)); } } catch { /* Stored settings are optional; an invalid setting is not a pass. */ }
 }
 
-async function executeHelper(path: string, body: object, retry = true): Promise<EnvironmentExecution> {
-  if (!helperToken) helperToken = getRuntimeToken() ?? (await helperRequest("/session?tokenOnly=1")).token;
+async function refreshHelperToken(failedToken?: string | null): Promise<string> {
+  const runtimeToken = getRuntimeToken();
+  if (failedToken && runtimeToken && failedToken === runtimeToken) rejectedRuntimeToken = runtimeToken;
+  if (helperToken && helperToken !== failedToken && helperToken !== rejectedRuntimeToken) return helperToken;
+  if (!tokenRefresh) {
+    helperToken = null;
+    tokenRefresh = helperRequest("/session?tokenOnly=1")
+      .then(({ token }) => {
+        helperToken = token;
+        return token;
+      })
+      .finally(() => {
+        tokenRefresh = null;
+      });
+  }
+  return tokenRefresh;
+}
+
+async function executeHelper(path: string, body: object, retry = true, forcedToken?: string): Promise<EnvironmentExecution> {
+  const token = forcedToken ?? await browserToken();
   const response = await fetch(`${helperUrl}${path}`, {
-    method: "POST", headers: { "Content-Type": "application/json", "X-CheckCC-Client": "repair-ui", "X-CheckCC-Token": helperToken },
+    method: "POST", headers: { "Content-Type": "application/json", "X-CheckCC-Client": "repair-ui", "X-CheckCC-Token": token },
     body: JSON.stringify(body), signal: AbortSignal.timeout(45000), cache: "no-store",
   });
   const result = await response.json();
-  if (response.status === 403 && retry) { helperToken = null; return executeHelper(path, body, false); }
+  if (response.status === 403 && retry) { const nextToken = await refreshHelperToken(token); return executeHelper(path, body, false, nextToken); }
   if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
   return result;
 }
@@ -127,14 +147,20 @@ export type BrowserCatalog = {
 };
 
 async function browserToken() {
-  if (!helperToken) helperToken = getRuntimeToken() ?? (await helperRequest("/session?tokenOnly=1")).token;
+  if (tokenRefresh) return tokenRefresh;
+  if (!helperToken) {
+    const runtimeToken = getRuntimeToken();
+    const usableRuntimeToken = runtimeToken && runtimeToken !== rejectedRuntimeToken ? runtimeToken : null;
+    helperToken = usableRuntimeToken ?? (await refreshHelperToken());
+  }
   return helperToken;
 }
 
-export async function readBrowsers(): Promise<BrowserCatalog> {
-  const token = await browserToken();
+export async function readBrowsers(retry = true, forcedToken?: string): Promise<BrowserCatalog> {
+  const token = forcedToken ?? await browserToken();
   const response = await fetch(`${helperUrl}/browsers`, { headers: { "X-CheckCC-Client": "repair-ui", "X-CheckCC-Token": token }, cache: "no-store", signal: AbortSignal.timeout(8000) });
   const value = await response.json();
+  if (response.status === 403 && retry) { const nextToken = await refreshHelperToken(token); return readBrowsers(false, nextToken); }
   if (!response.ok) throw new Error(value.error ?? `HTTP ${response.status}`);
   return value as BrowserCatalog;
 }

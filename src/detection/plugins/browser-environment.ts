@@ -8,6 +8,6 @@ export const browserEnvironmentPlugin: DetectionPlugin = {
   source: "browser",
   defaultWeight: 0,
   async run(context) {
-    return collectBrowserSignals(context.region, context.text, context.config).signals;
+    return collectBrowserSignals(context.region, context.text, context.config, context.browser).signals;
   },
 };

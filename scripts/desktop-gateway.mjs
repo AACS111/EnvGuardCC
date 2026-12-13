@@ -58,7 +58,7 @@ function parseIpv6Bytes(rawHost) {
 }
 
 function isLoopbackOrUnspecifiedHost(rawHost) {
-  const host = String(rawHost || '').toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  const host = String(rawHost || '').toLowerCase().replace(/^\[|\]$/g, '').split('%')[0].replace(/\.+$/, '');
   if (!host) return true;
   if (host === 'localhost' || host.endsWith('.localhost')) return true;
   if (/^(?:127|0)\.(?:\d{1,3}\.){2}\d{1,3}$/.test(host)) return true;
@@ -155,7 +155,15 @@ export function createDesktopGateway({ proxy = null, lookup = dnsLookup, allowDi
       pending.add(forwarded);
       forwarded.once('close', () => pending.delete(forwarded));
       response.once('close', () => { if (!response.writableFinished) forwarded.destroy(); });
-      forwarded.on('error', error => { record(url, 'failed', error.code ?? 'NETWORK_ERROR'); if (!response.headersSent) response.writeHead(502); response.end(); });
+      forwarded.on('error', error => {
+        record(url, 'failed', error.code ?? 'NETWORK_ERROR');
+        if (response.headersSent) {
+          response.destroy();
+          return;
+        }
+        response.writeHead(502);
+        response.end();
+      });
       request.pipe(forwarded);
     };
     if (proxy) {
@@ -199,12 +207,12 @@ export function createDesktopGateway({ proxy = null, lookup = dnsLookup, allowDi
     if (!local(request)) { client.end('HTTP/1.1 403 Forbidden\r\n\r\n'); return; }
     let url;
     try { url = destination(request.url, true); } catch { client.end('HTTP/1.1 400 Bad Request\r\n\r\n'); return; }
-    let finished = false, outgoing, tunnel;
+    let finished = false, outgoing, tunnel, socksController = null;
     const timer = setTimeout(() => fail('CONNECT_TIMEOUT'), 8000);
     const fail = code => {
       if (finished) return;
       finished = true; clearTimeout(timer); record(url, 'failed', code);
-      outgoing?.destroy(); tunnel?.destroy();
+      socksController?.abort(); outgoing?.destroy(); tunnel?.destroy();
       const status = code === 'LOOPBACK_BLOCKED'
         ? '400 Bad Request'
         : code === 'TUN_NOT_READY'
@@ -233,7 +241,7 @@ export function createDesktopGateway({ proxy = null, lookup = dnsLookup, allowDi
           }
           return addrs[0];
         }));
-        if (client.destroyed || closed) return;
+        if (finished || client.destroyed || closed) return;
         if (!directAllowed()) {
           throw Object.assign(new Error('虚拟网卡（TUN）未就绪，已拒绝直连。'), { code: 'TUN_NOT_READY' });
         }
@@ -249,9 +257,9 @@ export function createDesktopGateway({ proxy = null, lookup = dnsLookup, allowDi
     const dialThroughProxy = () => {
       if (client.destroyed || closed) return;
       if (proxy.url.protocol === 'socks5:') {
-        const controller = new AbortController();
-        client.once('close', () => controller.abort());
-        void connectSocksProxy(proxy, url.hostname, url.port || 80, controller.signal).then(connected, error => fail(error.code ?? 'PROXY_CONNECT_FAILED'));
+        socksController = new AbortController();
+        client.once('close', () => socksController?.abort());
+        void connectSocksProxy(proxy, url.hostname, url.port || 80, socksController.signal).then(connected, error => fail(error.code ?? 'PROXY_CONNECT_FAILED'));
       } else {
         const auth = proxy.url.username || proxy.url.password ? { 'Proxy-Authorization': `Basic ${Buffer.from(`${safeDecode(proxy.url.username)}:${safeDecode(proxy.url.password)}`).toString('base64')}` } : {};
         const authority = `${url.hostname}:${url.port || 80}`;

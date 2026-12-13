@@ -55,7 +55,10 @@ export async function findDesktop({ platform = process.platform, env = process.e
     throw new Error('未找到 Claude 桌面应用包。可通过 CHECKCC_DESKTOP_PATH 指定应用或可执行文件。');
   }
   const programs = (await targets({ env, home })).programs
-    .filter(candidate => !/[\\/]claude-code[\\/]/i.test(candidate) && !/[\\/]Update\.exe$/i.test(candidate));
+    .filter(candidate => !/[\\/]claude-code[\\/]/i.test(candidate)
+      && !/[\\/]Update\.exe$/i.test(candidate)
+      && !/[\\/]\.local[\\/]bin[\\/]claude\.exe$/i.test(candidate)
+      && !/[\\/]\.claude[\\/]local[\\/]claude\.exe$/i.test(candidate));
   let fallback = null;
   for (const candidate of programs) {
     if (!await access(candidate).then(() => true, () => false)) continue;

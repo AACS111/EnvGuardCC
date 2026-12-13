@@ -90,11 +90,12 @@ async function discoverCandidates({ env = process.env, platform = process.platfo
       const parsed = YAML.parse(content);
       if (parsed && typeof parsed === 'object') {
         const rawCtrl = parsed['external-controller'] ?? parsed.clash_external_controller;
-        const rawSecret = typeof parsed.secret === 'string'
-          ? parsed.secret
-          : typeof parsed.clash_secret === 'string'
-            ? parsed.clash_secret
-            : '';
+        const normalizeSecret = (v) => (typeof v === 'string'
+          ? v
+          : typeof v === 'number' && Number.isFinite(v)
+            ? String(v)
+            : undefined);
+        const rawSecret = normalizeSecret(parsed.secret) ?? normalizeSecret(parsed.clash_secret) ?? '';
         if (typeof rawCtrl === 'string' && rawCtrl.trim()) {
           push(rawCtrl, rawSecret);
         }
@@ -174,9 +175,9 @@ export async function selectClashProxyNode(
   nodeName,
   { env = process.env, platform = process.platform, homeDir = os.homedir(), request = fetch } = {},
 ) {
-  const group = typeof groupName === 'string' ? groupName.trim() : '';
-  const node = typeof nodeName === 'string' ? nodeName.trim() : '';
-  if (!group || !node) throw new Error('代理分组与节点名称不能为空。');
+  const group = typeof groupName === 'string' ? groupName : '';
+  const node = typeof nodeName === 'string' ? nodeName : '';
+  if (!group.trim() || !node.trim()) throw new Error('代理分组与节点名称不能为空。');
   const candidates = await discoverCandidates({ env, platform, homeDir });
   let lastError = null;
   for (const candidate of candidates) {

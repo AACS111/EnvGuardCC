@@ -321,15 +321,20 @@ function isGlobalUnicastIpv6(ip) {
 export async function detectWindowsIpv6DirectRoute({
   probeIpv6 = probeIpv6RouteIp,
   listInterfaces = os.networkInterfaces,
+  adapterCache = null,
 } = {}) {
   const localIp = await probeIpv6();
   if (!isGlobalUnicastIpv6(localIp)) return { exposed: false, localIp: null, adapterName: null };
+  const cleanLocal = localIp.toLowerCase().split('%')[0];
   const interfaces = listInterfaces() ?? {};
   for (const [name, entries] of Object.entries(interfaces)) {
     for (const entry of entries ?? []) {
       if (!entry || !entry.address) continue;
-      if (entry.address.toLowerCase().split('%')[0] === localIp.toLowerCase().split('%')[0]) {
-        if (isTunAdapter({ name, description: '', up: true })) {
+      if (entry.address.toLowerCase().split('%')[0] === cleanLocal) {
+        const rawCached = adapterCache?.byIp?.get(entry.address.split('%')[0]) ?? adapterCache?.byName?.get(name) ?? null;
+        const cached = rawCached && rawCached.name === name ? rawCached : null;
+        const candidate = { name, description: cached?.description ?? '', up: true };
+        if (isTunAdapter(candidate) || (cached && isTunAdapter(cached))) {
           return { exposed: false, localIp, adapterName: name };
         }
         return { exposed: true, localIp, adapterName: name };
@@ -405,7 +410,7 @@ export function createWindowsTun({
   let ipv6DirectRoute = null;
   let checking;
   let watchTimer = null;
-  let watchStopped = true;
+  let watchGeneration = 0;
   let watchInFlight = false;
   const listeners = new Set();
   const adapterCache = { signature: null, updatedAt: 0, byIp: new Map(), byName: new Map() };
@@ -446,7 +451,7 @@ export function createWindowsTun({
         lastError = null;
         state = ready ? 'ready' : 'missing';
         if (ready && !usesCustomReadRoutes) {
-          ipv6DirectRoute = await detectWindowsIpv6DirectRoute({ listInterfaces }).catch(() => null);
+          ipv6DirectRoute = await detectWindowsIpv6DirectRoute({ listInterfaces, adapterCache }).catch(() => null);
         } else {
           ipv6DirectRoute = null;
         }
@@ -520,17 +525,19 @@ export function createWindowsTun({
 
   function startWatch({ intervalMs = 250, onStateChange } = {}) {
     stopWatch();
-    watchStopped = false;
+    const generation = ++watchGeneration;
     const unsubscribe = typeof onStateChange === 'function' ? subscribe(onStateChange) : null;
     const baseMs = Number.isFinite(intervalMs) && intervalMs >= 10 ? intervalMs : 250;
     const idleMs = baseMs >= 200 ? Math.max(baseMs, 350) : baseMs;
     let lastObservedState = state;
     let stableTicks = 0;
     const scheduleNext = () => {
-      if (watchStopped) return;
+      if (generation !== watchGeneration) return;
       const delay = stableTicks >= 8 ? idleMs : baseMs;
       watchTimer = setTimeout(async () => {
+        if (generation !== watchGeneration) return;
         await watchTick();
+        if (generation !== watchGeneration) return;
         if (state === lastObservedState) {
           stableTicks = Math.min(stableTicks + 1, 16);
         } else {
@@ -544,12 +551,12 @@ export function createWindowsTun({
     scheduleNext();
     return () => {
       unsubscribe?.();
-      stopWatch();
+      if (generation === watchGeneration) stopWatch();
     };
   }
 
   function stopWatch() {
-    watchStopped = true;
+    watchGeneration++;
     if (watchTimer) {
       clearTimeout(watchTimer);
       watchTimer = null;

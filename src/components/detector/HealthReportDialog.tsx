@@ -46,11 +46,15 @@ export function HealthReportDialog({
   const backdropPointerDown = useRef(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const confirmResetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const domainRequestRef = useRef(0);
   const [copied, setCopied] = useState<'idle' | 'ok' | 'failed'>('idle');
   const [reportTab, setReportTab] = useState<'summary' | 'details'>('summary');
   const [interceptionFilter, setInterceptionFilter] = useState<InterceptionFilter>('all');
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
-  const [domainCheck, setDomainCheck] = useState<RiskDomainCheckResult | null>(null);
+  const [domainCheckState, setDomainCheckState] = useState<{
+    reportKey: string | null;
+    result: RiskDomainCheckResult;
+  } | null>(null);
   const [domainChecking, setDomainChecking] = useState(false);
   const [domainError, setDomainError] = useState('');
   const [localOverride, setLocalOverride] = useState<{
@@ -89,17 +93,28 @@ export function HealthReportDialog({
     }
   };
 
+  const effectiveData = localOverride && localOverride.baseData === data ? localOverride.updated : data;
+  const report = effectiveData?.report ?? null;
+  const snap = effectiveData?.snapshot ?? null;
+  const reportKey = report?.generatedAt ?? null;
+  const domainCheck = domainCheckState && domainCheckState.reportKey === reportKey ? domainCheckState.result : null;
+
   const handleDomainCheck = async () => {
     if (domainChecking) return;
+    const reqId = ++domainRequestRef.current;
+    const targetKey = reportKey;
     setDomainChecking(true);
     setDomainError('');
+    setDomainCheckState(null);
     try {
       const res = await runRiskDomainCheck();
-      setDomainCheck(res);
+      if (reqId !== domainRequestRef.current) return;
+      setDomainCheckState({ reportKey: targetKey, result: res });
     } catch (err) {
+      if (reqId !== domainRequestRef.current) return;
       setDomainError(err instanceof Error ? err.message : String(err));
     } finally {
-      setDomainChecking(false);
+      if (reqId === domainRequestRef.current) setDomainChecking(false);
     }
   };
 
@@ -126,9 +141,7 @@ export function HealthReportDialog({
     };
   }, []);
 
-  const effectiveData = localOverride && localOverride.baseData === data ? localOverride.updated : data;
-  const report = effectiveData?.report ?? null;
-  const snap = effectiveData?.snapshot ?? null;
+  // effectiveData/report/snap already computed above before handleDomainCheck
   const accountCheck: ClaudeAccountCheckResult | null = report?.accountCheck ?? snap?.accountCheck ?? null;
   const interceptions = report?.interceptions ?? snap?.interceptions ?? {
     counts: { total: 0, gatekeeper: 0, firewall_quic: 0, firewall_guard: 0, direct_bypass: 0 },
@@ -333,7 +346,11 @@ export function HealthReportDialog({
                 <dt>{text('出口漂移', 'Exit drift')}</dt>
                 <dd data-alert={snap.exitChangeCount > 0 ? 'true' : undefined}>
                   {text(`${snap.exitChangeCount} 次`, `${snap.exitChangeCount}`)}
-                  {snap.exitChangeCount > 0 ? text(' · 异常', ' · Drift') : text(' · 稳定', ' · Stable')}
+                  {snap.exitChangeCount > 0
+                    ? text(' · 异常', ' · Drift')
+                    : (snap.durationMs === 0 && !(snap.exitTrail?.length))
+                      ? text(' · 暂无采样', ' · No samples')
+                      : text(' · 稳定', ' · Stable')}
                 </dd>
               </div>
               <div>
@@ -376,7 +393,11 @@ export function HealthReportDialog({
                 <dt>{text('本机账号指纹', 'Account fingerprints')}</dt>
                 <dd data-alert={snap.fingerprintAccountsSeen > 1 ? 'true' : undefined}>
                   {text(`${snap.fingerprintAccountsSeen} 个`, `${snap.fingerprintAccountsSeen}`)}
-                  {snap.fingerprintAccountsSeen > 1 ? text(' · 多号风险', ' · Multi-account') : text(' · 单号', ' · Single')}
+                  {snap.fingerprintAccountsSeen > 1
+                    ? text(' · 多号风险', ' · Multi-account')
+                    : snap.fingerprintAccountsSeen === 1
+                      ? text(' · 单号', ' · Single')
+                      : text(' · 未检测到', ' · None detected')}
                 </dd>
               </div>
             </dl>

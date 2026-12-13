@@ -11,9 +11,12 @@ func guardDomains(_ json: String, blocked: Bool) throws -> [String] {
         throw NSError(domain: "GuardHosts", code: 1)
     }
     for domain in domains {
+        guard !domain.contains("\n"), !domain.contains("\r") else {
+            throw NSError(domain: "GuardHosts", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid public hostname"])
+        }
         let labels = domain.split(separator: ".", omittingEmptySubsequences: false)
         guard domain.utf8.count <= 253, labels.count >= 2,
-              domain.range(of: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$", options: .regularExpression) != nil,
+              domain.range(of: "\\A[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+\\z", options: .regularExpression) == domain.startIndex..<domain.endIndex,
               labels.allSatisfy({ $0.utf8.count <= 63 }),
               !["localhost", "lan", "local"].contains(String(labels.last!)),
               domain != "home.arpa", !domain.hasSuffix(".home.arpa"),
@@ -54,15 +57,29 @@ func configureGuardHosts(blocked: Bool, domainsJSON: String) throws {
     }
     var before = stat()
     guard lstat(hosts, &before) == 0, before.st_nlink == 1 else { throw NSError(domain: "GuardHosts", code: 4) }
-    let original = try String(contentsOfFile: hosts, encoding: .utf8)
+    let rawData = try Data(contentsOf: URL(fileURLWithPath: hosts))
+    let encoding: String.Encoding
+    let original: String
+    if let utf8Text = String(data: rawData, encoding: .utf8) {
+        encoding = .utf8
+        original = utf8Text
+    } else if let latin1Text = String(data: rawData, encoding: .isoLatin1) {
+        encoding = .isoLatin1
+        original = latin1Text
+    } else {
+        throw NSError(domain: "GuardHosts", code: 6, userInfo: [NSLocalizedDescriptionKey: "Unable to decode hosts file"])
+    }
     let updated = try renderGuardHosts(original, domains: domains, blocked: blocked)
     if updated == original { return }
+    guard let updatedData = updated.data(using: encoding) else {
+        throw NSError(domain: "GuardHosts", code: 7, userInfo: [NSLocalizedDescriptionKey: "Unable to encode hosts file"])
+    }
     let temporary = "/private/etc/.envguardcc-hosts-" + UUID().uuidString
     let descriptor = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
     guard descriptor >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
     let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     defer { try? handle.close(); try? FileManager.default.removeItem(atPath: temporary) }
-    try handle.write(contentsOf: Data(updated.utf8))
+    try handle.write(contentsOf: updatedData)
     guard fchown(descriptor, before.st_uid, before.st_gid) == 0,
           fchmod(descriptor, before.st_mode & 0o777) == 0,
           fsync(descriptor) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
@@ -73,6 +90,6 @@ func configureGuardHosts(blocked: Bool, domainsJSON: String) throws {
         throw NSError(domain: "GuardHosts", code: 5, userInfo: [NSLocalizedDescriptionKey: "Hosts changed concurrently; retry required"])
     }
     guard rename(temporary, hosts) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-    try fixedCommand("/usr/bin/dscacheutil", ["-flushcache"])
-    try fixedCommand("/usr/bin/killall", ["-HUP", "mDNSResponder"])
+    try? fixedCommand("/usr/bin/dscacheutil", ["-flushcache"])
+    try? fixedCommand("/usr/bin/killall", ["-HUP", "mDNSResponder"])
 }

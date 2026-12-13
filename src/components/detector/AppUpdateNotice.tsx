@@ -15,6 +15,7 @@ export function AppUpdateNotice({ locale, connected }: { locale: LocaleCode; con
   const [report, setReport] = useState<AppUpdate | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [errorCode, setErrorCode] = useState<AppUpdate['error'] | null>(null);
   const [open, setOpen] = useState(false);
   const inFlight = useRef(false);
   const lastAttempt = useRef(0);
@@ -28,9 +29,10 @@ export function AppUpdateNotice({ locale, connected }: { locale: LocaleCode; con
       const value = await readAppUpdate(force);
       if (!mounted.current) return;
       setFailed(value.status === 'error');
+      setErrorCode(value.status === 'error' ? (value.error ?? 'network') : null);
       // A failed recheck must not remove a previously discovered update.
       setReport(previous => value.status === 'error' && previous?.status === 'available' ? previous : value);
-    } catch { if (mounted.current) setFailed(true); }
+    } catch { if (mounted.current) { setFailed(true); setErrorCode('network'); } }
     finally { inFlight.current = false; if (mounted.current) setBusy(false); }
   }, []);
 
@@ -67,12 +69,12 @@ export function AppUpdateNotice({ locale, connected }: { locale: LocaleCode; con
       </button>
       <span className="workspace-update__version">v{report?.currentVersion ?? version}</span>
     </div>
-    {open && <AppUpdateDialog locale={locale} report={report} busy={busy} failed={failed} onCheck={() => void check(true)} onClose={() => setOpen(false)} />}
+    {open && <AppUpdateDialog locale={locale} report={report} busy={busy} failed={failed} errorCode={errorCode} onCheck={() => void check(true)} onClose={() => setOpen(false)} />}
   </>;
 }
 
-export function AppUpdateDialog({ locale, report, busy, failed, onCheck, onClose }: {
-  locale: LocaleCode; report: AppUpdate | null; busy: boolean; failed: boolean;
+export function AppUpdateDialog({ locale, report, busy, failed, errorCode = null, onCheck, onClose }: {
+  locale: LocaleCode; report: AppUpdate | null; busy: boolean; failed: boolean; errorCode?: AppUpdate['error'] | null;
   onCheck: () => void; onClose: () => void;
 }) {
   const zh = locale.startsWith('zh');
@@ -95,9 +97,10 @@ export function AppUpdateDialog({ locale, report, busy, failed, onCheck, onClose
             : report?.status === 'unsupported' ? text('发现新版本，请查看发布页', 'New release available; see the release page')
               : report?.status === 'no-release' ? text('尚无可用的正式版本', 'No stable release is available')
                 : text('检查应用更新', 'Check for app updates');
-  const error = report?.error === 'rate-limit' ? text('GitHub 请求受限，请稍后重试。', 'GitHub is limiting requests. Please try again later.')
-    : report?.error === 'configuration' ? text('更新来源配置无效，请检查应用配置。', 'The update source is invalid. Check the app configuration.')
-      : report?.error === 'invalid-release' ? text('发布信息不完整，暂时无法确认版本。', 'Release information is incomplete; the version could not be verified.')
+  const effectiveError = errorCode ?? report?.error ?? null;
+  const error = effectiveError === 'rate-limit' ? text('GitHub 请求受限，请稍后重试。', 'GitHub is limiting requests. Please try again later.')
+    : effectiveError === 'configuration' ? text('更新来源配置无效，请检查应用配置。', 'The update source is invalid. Check the app configuration.')
+      : effectiveError === 'invalid-release' ? text('发布信息不完整，暂时无法确认版本。', 'Release information is incomplete; the version could not be verified.')
         : text('请检查网络连接，稍后重试。', 'Check your network connection and try again.');
   return <dialog ref={dialog} className="repair-dialog workspace-updates" aria-labelledby="workspace-updates-title" aria-describedby="workspace-updates-description"
     onCancel={event => { event.preventDefault(); onClose(); }}

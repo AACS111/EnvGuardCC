@@ -34,6 +34,7 @@ import { DesktopLauncher } from "./desktop-launcher.mjs";
 import { HELPER_PROTOCOL, assertCurrentHelper, shutdownHelper } from "./helper-connection.mjs";
 import { createTimezoneStatusReader } from "./timezone-status.mjs";
 import { createLocalGuard } from "./local-guard.mjs";
+import { repairWindowsGuardService } from "./windows-guard-service.mjs";
 import { createLocalGatekeeper } from "./local-gatekeeper.mjs";
 import { createWindowsTun } from "./windows-tun.mjs";
 import { createMacTun } from "./macos-tun.mjs";
@@ -292,7 +293,7 @@ async function closeRuntime({ reusable = false } = {}) {
     await attempt(() => desktopLauncher.close());
     clipboardScrubber.stop();
     protection.stopTunWatch?.();
-    const protectionReport = await attempt(() => protection.stop({ shutdown: true }));
+    const protectionReport = await attempt(() => protection.stop({ shutdown: true, skipGuardShutdown: true }));
     await attempt(() => sessionMonitor?.stopSession?.({ reason: "shutdown" }));
     await attempt(() => localGuard.shutdown());
     await attempt(() => legacyClaudeProxy.restore());
@@ -410,6 +411,17 @@ async function handleRequest(req, res) {
       }
       if (timezoneSupported(process.platform)) Object.assign(report, changing || protectionChanging ? timezoneStatus.invalidate() : timezoneStatus());
       if (process.platform === "win32") report.unmanagedClaudeDesktop = await claudeProcessStatus.read();
+      if (localGuard?.inspectHostsHealth) {
+        let breakerActive = true;
+        try {
+          const policy = await protection.getExitPolicy?.();
+          breakerActive = Boolean(policy?.circuitBreak?.active);
+        } catch {
+          breakerActive = true;
+        }
+        const expectedBlocked = !(report.enabled && !breakerActive && !protection.isCircuitBreakActive?.() && report.phase !== 'restart_required' && (!tun || tun.status().state === 'ready'));
+        report.hostsHealth = await localGuard.inspectHostsHealth({ expectedBlocked }).catch(() => null);
+      }
       return send(200, report);
     }
     if (req.method !== "POST") return send(405, { error: "仅支持 GET/POST。" });
@@ -862,10 +874,125 @@ async function handleRequest(req, res) {
   }
   if (req.url === '/local-guard') {
     if (req.method === 'GET') {
-      try { return send(200, await localGuard.inspect()); }
-      catch (error) { return send(500, { error: error.message }); }
+      try {
+        const report = protection.report();
+        let breakerActive = true;
+        try {
+          const policy = await protection.getExitPolicy?.();
+          breakerActive = Boolean(policy?.circuitBreak?.active);
+        } catch {
+          breakerActive = true;
+        }
+        const expectedBlocked = !(report.enabled && !breakerActive && !protection.isCircuitBreakActive?.() && report.phase !== 'restart_required' && (!tun || tun.status().state === 'ready'));
+        return send(200, await localGuard.inspect({ expectedBlocked }));
+      } catch (error) { return send(500, { error: error.message }); }
+    }
+    if (req.method === 'POST') {
+      if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
+      if (!req.headers['content-type']?.startsWith('application/json')) return send(415, { error: '必须使用 JSON。' });
+      try {
+        const body = await parseBody(req);
+        if (body?.action !== 'repair-hosts') {
+          return send(405, { error: '本地防误连默认强制开启，不支持手动关闭。' });
+        }
+        if (changing || protectionChanging) return send(409, { error: '配置正在执行，请稍后重试。' });
+        changing = true;
+        try {
+          let tunVerified = !tun;
+          if (tun) {
+            const refreshed = await tun.refresh().catch(() => null);
+            tunVerified = refreshed?.state === 'ready' && tun.status().state === 'ready';
+          }
+          const currentReport = protection.report();
+          let breakerActive = true;
+          try {
+            const policy = await protection.getExitPolicy?.();
+            breakerActive = Boolean(policy?.circuitBreak?.active);
+          } catch {
+            breakerActive = true;
+          }
+          const canRelease = Boolean(
+            currentReport.enabled
+            && !breakerActive
+            && !protection.isCircuitBreakActive?.()
+            && currentReport.phase !== 'restart_required'
+            && tunVerified
+          );
+          const expectedBlocked = !canRelease;
+          const initialGuardErrorVersion = protection.getGuardErrorVersion?.() ?? null;
+          const guard = await localGuard.repairHosts({
+            expectedBlocked,
+            canUnblock: () => (
+              !closing
+              && protection.report().enabled
+              && !protection.isCircuitBreakActive?.()
+              && protection.report().phase !== 'restart_required'
+              && (!tun || tun.status().state === 'ready')
+            ),
+            blockQuic: !expectedBlocked && process.platform === 'win32',
+            tunOnly: !expectedBlocked && Boolean(tun) && process.platform === 'win32',
+          });
+          const hh = guard?.hostsHealth;
+          const verified = Boolean(
+            hh
+            && !hh.readError
+            && !hh.hasDuplicateBlock
+            && hh.readOnly === false
+            && (!expectedBlocked ? !hh.hasResidualBlock : (hh.hasGuardBlock === true && hh.hasExpectedEntries !== false)),
+          );
+          if (!verified) {
+            const verifyCode = hh?.errorCode || guard?.lastErrorCode || (hh?.readError ? 'HOSTS_READ_FAILED' : hh?.readOnly === null ? 'HOSTS_STAT_FAILED' : hh?.readOnly ? 'HOSTS_READONLY' : 'HOSTS_REPAIR_INCOMPLETE');
+            const verifyMsg = hh?.readError
+              ? `修复后无法核验 hosts 状态：${hh.readError}`
+              : hh?.readOnly === null
+                ? '修复后无法核验 hosts 文件只读属性，请确认文件未被安全软件锁定后重试。'
+                : hh?.readOnly
+                  ? 'hosts 文件仍处于只读状态，请解除只读属性或在安全软件中放行后重试。'
+                  : !expectedBlocked
+                    ? '修复后检测到 hosts 仍存在残留或重复拦截条目，可能被安全软件还原。'
+                    : '修复后未能确认受管 hosts 拦截条目生效，请检查安全软件拦截或文件权限。';
+            const status = hh?.lockReason === 'read_denied' || hh?.lockReason === 'security_software' ? 423 : 409;
+            return send(status, { ok: false, error: verifyMsg, code: verifyCode, guard, report: protection.report() });
+          }
+          protection.clearGuardError?.(initialGuardErrorVersion);
+          const nextReport = protection.report();
+          nextReport.hostsHealth = guard.hostsHealth ?? null;
+          return send(200, { ok: true, guard, report: nextReport });
+        } finally {
+          changing = false;
+        }
+      } catch (error) {
+        const code = error?.hostsCode ?? error?.code ?? null;
+        const status = code === 'HOSTS_LOCKED_BY_SECURITY_SOFTWARE'
+          ? 423
+          : code && String(code).startsWith('HOSTS_')
+            ? 400
+            : 500;
+        return send(status, {
+          error: error?.message || String(error),
+          code,
+        });
+      }
     }
     return send(405, { error: '本地防误连默认强制开启，不支持手动关闭。' });
+  }
+  if (req.url === '/local-guard/service') {
+    if (process.platform !== 'win32') return send(404, { error: 'Windows 防误连服务仅支持 Windows。' });
+    if (req.method !== 'POST') return send(405, { error: '仅支持 POST。' });
+    if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
+    if (changing || protectionChanging || protection.report().enabled) {
+      return send(409, { error: '请先停止环境防护，并等待当前操作完成。' });
+    }
+    protectionChanging++;
+    try {
+      await repairWindowsGuardService();
+      await protection.armGuard();
+      return send(200, { ready: true });
+    } catch (error) {
+      return send(400, { error: error.message });
+    } finally {
+      protectionChanging--;
+    }
   }
   if (req.url === '/proxy') {
     const report = async () => {
@@ -1112,8 +1239,9 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
       const bypassEvents = (claudeInstances.desktop > 0 || claudeInstances.claudeCode > 0)
         ? await detectBypassSockets({ platform: process.platform }).catch(() => [])
         : [];
+      const latestReport = protection?.report?.() ?? report;
       const tunState = tun?.status?.().state ?? "unknown";
-      if (bypassEvents.length > 0 && tun && tunState !== "ready") {
+      if (bypassEvents.length > 0 && tun && (tunState !== "ready" || latestReport?.enabled || latestReport?.phase === "starting")) {
         void protection?.remediateDirectBypass?.(bypassEvents)?.catch?.(() => {});
       }
       if (cachedSampleConflicts.tunState !== tunState || now - cachedSampleConflicts.at >= 120_000) {

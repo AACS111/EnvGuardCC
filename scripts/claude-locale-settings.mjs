@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile, rename, rm } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, rename, rm, chmod } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -44,8 +44,19 @@ async function save(file, value) {
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
-    await rename(temporary, file);
-  } finally { await rm(temporary, { force: true }); }
+    try {
+      await rename(temporary, file);
+    } catch (error) {
+      if (process.platform === 'win32' && (error?.code === 'EPERM' || error?.code === 'EACCES')) {
+        await chmod(file, 0o666).catch(() => {});
+        await rename(temporary, file);
+      } else {
+        throw error;
+      }
+    }
+  } finally {
+    await rm(temporary, { force: true });
+  }
 }
 
 export function createClaudeLocaleSettings({ stateDir, configDir = process.env.CLAUDE_CONFIG_DIR || path.join(homedir(), '.claude') }) {

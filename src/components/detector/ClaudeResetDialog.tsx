@@ -226,15 +226,7 @@ export function ClaudeResetDialog({ locale, onClose, onComplete, previewReset, e
       } else if (!result.cancelled) {
         const finalMessage = result.message || text('所选 Claude 本地数据已清理完成。', 'Selected Claude local data has been reset.');
         const reminders = result.manualReminders ?? preview?.manualReminders ?? [];
-        const hasFallbackWarning = Boolean(
-          (result.msixReset?.attempted && !result.msixReset.succeeded)
-          || (result.wslReset?.failedDistros?.length ?? 0) > 0,
-        );
-        if (reminders.length > 0 || hasFallbackWarning) {
-          setCompletedResult({ ...result, message: finalMessage, manualReminders: reminders });
-        } else {
-          onComplete(finalMessage);
-        }
+        setCompletedResult({ ...result, message: finalMessage, manualReminders: reminders });
       }
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
@@ -309,9 +301,14 @@ export function ClaudeResetDialog({ locale, onClose, onComplete, previewReset, e
       .catch(() => null)
       .then(() => checkPostResetRequest())
       .then((check) => {
-        if (alive) setPostResetCheck(check);
+        if (alive) {
+          setPostResetCheck(check);
+          setPostResetError('');
+        }
       })
-      .catch(() => {});
+      .catch((failure) => {
+        if (alive) setPostResetError(failure instanceof Error ? failure.message : String(failure));
+      });
     return () => { alive = false; };
   }, [completedResult]);
 

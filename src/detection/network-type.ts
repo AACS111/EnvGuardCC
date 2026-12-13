@@ -22,14 +22,15 @@ export function readIpQueryNetworkEvidence(data: Record<string, unknown>): Netwo
   return other.every((flag) => flag === false) ? { ip, source: 'IPQuery', kind: 'not-hosting' } : null;
 }
 
-export function exitNetworkType(org: string | null | undefined, locale: string, asn?: string | null, ip?: string | null, evidence: NetworkTypeEvidence[] = []) {
+export function exitNetworkType(org: string | null | undefined, locale: string, asn?: string | number | null, ip?: string | null, evidence: NetworkTypeEvidence[] = []) {
   const zh = locale.startsWith('zh');
   const text = (cn: string, en: string) => zh ? cn : en;
   const name = org?.trim() ?? '';
-  const asnNumber = asn?.trim().toUpperCase().match(/^(?:AS)?([0-9]+)$/)?.[1];
+  const asnText = typeof asn === 'number' && Number.isFinite(asn) ? String(asn) : typeof asn === 'string' ? asn.trim() : '';
+  const asnNumber = asnText.toUpperCase().match(/^(?:AS)?([0-9]+)$/)?.[1];
   const asnCode = asnNumber ? `AS${asnNumber}` : null;
   const provider = asnCode ? datacenterAsns[asnCode] : undefined;
-  const datacenter = /cloud|amazon|google(?! fiber)|microsoft|azure|digitalocean|ovh|hetzner|linode|vultr|alibaba|tencent|m247|choopa|leaseweb|contabo|oracle|akari|hosting|data[ -]?cent(?:er|re)|colo(?:cation)?\b/i;
+  const datacenter = /cloud|amazon|\baws\b|google(?! fiber)|microsoft|azure|digitalocean|ovh|hetzner|linode|akamai|fastly|cloudflare|vultr|alibaba|aliyun|tencent|m247|choopa|leaseweb|contabo|oracle|akari|hosting|data[ -]?cent(?:er|re)|colo(?:cation)?\b/i;
   const broadband = /comcast|xfinity|charter communications|spectrum|cox communications|rogers|shaw communications|bell canada|verizon|at&t|google fiber|chunghwa telecom|hinet|korea telecom|kt corporation|sk broadband|lg uplus|kddi|softbank|\bbiglobe\b|orange s\.?a\.?|deutsche telekom|british telecommunications|telstra|china telecom|china unicom|中国电信|中国联通|中国移动|中华电信/i;
   const sameExit = evidence.filter((entry) => ip && entry.ip.toLowerCase() === ip.toLowerCase());
   const hosting = sameExit.some((entry) => entry.kind === 'datacenter');

@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { maskProxySettings, proxyAddress, readProxySettings } from './proxy-settings.mjs';
 import { connectSocksProxy } from './socks-proxy.mjs';
 import { readGatekeeperBackupSync } from './local-gatekeeper.mjs';
+import { windowsSystemExecutable } from './windows-timezone.mjs';
 
 export function parseMacProxy(output) {
   const fields = Object.fromEntries([...output.matchAll(/^\s*(\w+)\s*:\s*(.*?)\s*$/gm)].map(([, key, value]) => [key, value]));
@@ -28,13 +29,35 @@ export function parseMacProxy(output) {
 const SYSTEM_PROXY_CACHE_TTL_MS = 4000;
 let systemProxyCache = { checkedAt: 0, value: null };
 
+function parseWindowsProxyServerValue(value) {
+  if (!value || typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  // Recognize a full single proxy URL before checking '=' so credentials containing '=' are not split as protocol maps.
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return trimmed;
+  let address = trimmed;
+  if (trimmed.includes('=')) {
+    const protocols = {};
+    for (const entry of trimmed.split(';')) {
+      const idx = entry.indexOf('=');
+      if (idx <= 0) continue;
+      const key = entry.slice(0, idx).trim().toLowerCase();
+      const val = entry.slice(idx + 1).trim();
+      if (key && val) protocols[key] = val;
+    }
+    const socks = protocols.socks;
+    address = protocols.https || protocols.http || (socks ? (/^[a-z][a-z0-9+.-]*:\/\//i.test(socks) ? socks : `socks5://${socks}`) : '');
+  }
+  if (!address) return null;
+  // Windows 注册表 ProxyServer 常自带 http:// 前缀；重复添加会得到 http://http://... 并让后续解析失败。
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(address) ? address : `http://${address}`;
+}
+
 function parseWindowsProxyOutput(output) {
   if (!/ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(output)) return { state: 'disabled' };
   const value = output.match(/ProxyServer\s+REG_SZ\s+(.+)/i)?.[1].trim();
-  const protocols = Object.fromEntries((value || '').split(';').map(entry => entry.trim().split('=')));
-  const address = value?.includes('=') ? protocols.https || protocols.http || (protocols.socks && `socks5://${protocols.socks}`) : value;
-  // Windows 注册表 ProxyServer 常自带 http:// 前缀；重复添加会得到 http://http://... 并让后续解析失败。
-  return address ? { state: 'configured', address: /^[a-z][a-z0-9+.-]*:\/\//i.test(address) ? address : `http://${address}` } : { state: 'disabled' };
+  const address = parseWindowsProxyServerValue(value);
+  return address ? { state: 'configured', address } : { state: 'disabled' };
 }
 
 export function systemProxyStatus({ platform = process.platform, run = execFileSync } = {}) {
@@ -51,12 +74,13 @@ export function systemProxyStatus({ platform = process.platform, run = execFileS
   } else {
     try {
       const key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+      const regCmd = run === execFileSync ? windowsSystemExecutable('reg.exe') : 'reg';
       if (useCache) {
         // 生产路径单次 reg query 同时读取 ProxyEnable 和 ProxyServer，减少 50% 进程开销。
-        const output = run('reg', ['query', key], { encoding: 'utf8', windowsHide: true, timeout: 2000 });
+        const output = run(regCmd, ['query', key], { encoding: 'utf8', windowsHide: true, timeout: 2000 });
         result = parseWindowsProxyOutput(output);
       } else {
-        const query = name => run('reg', ['query', key, '/v', name], { encoding: 'utf8', windowsHide: true, timeout: 2000 });
+        const query = name => run(regCmd, ['query', key, '/v', name], { encoding: 'utf8', windowsHide: true, timeout: 2000 });
         if (!/ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(query('ProxyEnable'))) {
           result = { state: 'disabled' };
         } else {
@@ -102,10 +126,7 @@ function unwrapGatekeeperProxy(raw, stateDir) {
   }
   const orig = backup.original;
   if (!orig?.proxyEnable || !orig.proxyServer) return null;
-  const value = orig.proxyServer;
-  const protocols = Object.fromEntries(value.split(';').map(entry => entry.trim().split('=')));
-  const address = value.includes('=') ? protocols.https || protocols.http || (protocols.socks && `socks5://${protocols.socks}`) : value;
-  return address ? (/^[a-z][a-z0-9+.-]*:\/\//i.test(address) ? address : `http://${address}`) : null;
+  return parseWindowsProxyServerValue(orig.proxyServer);
 }
 
 export function selectedProxy({ env = process.env, providedSystemProxy, stateDir, tunReady = false } = {}) {
@@ -161,13 +182,28 @@ export function proxyRequest(url, options, onResponse, proxyOverride) {
     const bareHost = url.hostname.replace(/^\[|\]$/g, "");
     const servername = isIP(bareHost) ? undefined : bareHost;
     const secureSocket = tunnel => {
+      if (lifecycle.signal.aborted) {
+        tunnel.destroy();
+        callback(Object.assign(new Error('Proxy connection aborted'), { code: 'ABORT_ERR' }));
+        return;
+      }
       if (!secure) { callback(null, tunnel); return; }
+      let tlsSettled = false;
       const socket = tls.connect({ ...connectionOptions, socket: tunnel, servername, rejectUnauthorized: true });
       const abort = () => socket.destroy(Object.assign(new Error('Proxy connection aborted'), { code: 'ABORT_ERR' }));
       lifecycle.signal.addEventListener('abort', abort, { once: true });
-      const failed = error => { lifecycle.signal.removeEventListener('abort', abort); callback(error); };
+      const failed = error => {
+        if (tlsSettled) return;
+        tlsSettled = true;
+        lifecycle.signal.removeEventListener('abort', abort);
+        socket.destroy();
+        tunnel.destroy();
+        callback(error);
+      };
       socket.once('error', failed);
       socket.once('secureConnect', () => {
+        if (tlsSettled) return;
+        tlsSettled = true;
         lifecycle.signal.removeEventListener('abort', abort);
         socket.off('error', failed);
         callback(null, socket);

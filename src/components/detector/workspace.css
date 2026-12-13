@@ -825,13 +825,13 @@
 .negative-probe-pill[data-tone="neutral"] { background: var(--workspace-muted-badge); color: var(--repair-muted); }
 .check-workspace .workspace-settings { width: min(760px, calc(100vw - 32px)); max-height: min(780px, calc(100dvh - 48px)); background: var(--workspace-sidebar-surface); }
 .check-workspace .workspace-settings--tabbed { width: min(860px, calc(100vw - 32px)); }
-.workspace-settings[open] { display: flex; flex-direction: column; }
+.workspace-settings[open] { display: flex; flex-direction: column; height: min(780px, calc(100dvh - 48px)); }
 .workspace-settings [hidden] { display: none !important; }
 .workspace-settings .repair-dialog__header { background: var(--repair-surface); }
 .workspace-settings .repair-dialog__header h2 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 18px; font-weight: 600; }
 .workspace-settings .repair-dialog__header p { margin: 5px 0 0; color: var(--repair-muted); font-size: 12px; }
 .workspace-settings .repair-dialog__header > button { min-width: 32px; min-height: 32px; font-size: 20px; line-height: 1; }
-.workspace-settings__layout { display: grid; grid-template-columns: 168px minmax(0, 1fr); flex: 1; min-height: 0; overflow: hidden; }
+.workspace-settings__layout { display: grid; grid-template-columns: 168px minmax(0, 1fr); flex: 1 1 auto; min-height: 0; overflow: hidden; }
 .workspace-settings__nav { display: flex; flex-direction: column; min-height: 0; padding: 14px 10px; border-right: 1px solid var(--repair-border); background: var(--repair-surface); overflow-y: auto; overscroll-behavior: contain; }
 .workspace-settings__tabs { gap: 4px; }
 .workspace-settings .workspace-settings__body { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 14px; min-height: 0; padding: 20px; overscroll-behavior: contain; }
@@ -861,6 +861,7 @@
 @media (max-width: 540px) {
   .workspace-mobile-settings, .workspace-mobile-tool { display: inline-flex; align-items: center; justify-content: center; gap: 4px; }
   .check-workspace .workspace-settings { width: calc(100vw - 20px); max-height: calc(100dvh - 24px); }
+  .check-workspace .workspace-settings[open] { height: calc(100dvh - 24px); }
   .workspace-settings .workspace-settings__body { padding: 12px; }
   .workspace-settings-group { padding: 12px; }
 }

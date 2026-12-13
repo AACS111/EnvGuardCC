@@ -44,15 +44,17 @@ export function GuardSitesSettings({ locale, connected, busy }: Props) {
     blockIpv6?: boolean;
     blockStunDnsUdp?: boolean;
     allowDesktopDebug?: boolean;
-  }) {
-    if (pending) return;
+  }): Promise<boolean> {
+    if (pending) return false;
     setPending(true);
     setError('');
     try {
       const next = await guardSitesRequest(patch);
       setState(next);
+      return true;
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
+      return false;
     } finally {
       setPending(false);
     }
@@ -86,7 +88,9 @@ export function GuardSitesSettings({ locale, connected, busy }: Props) {
     if (!raw) return;
     const additions = raw.split(/[\s,，;；]+/).map((s) => s.trim()).filter(Boolean);
     if (!additions.length) return;
-    void save({ presets: state.presets, customDomains: [...state.customDomains, ...additions] }).then(() => setDraft(''));
+    void save({ presets: state.presets, customDomains: [...state.customDomains, ...additions] }).then((ok) => {
+      if (ok) setDraft('');
+    });
   }
 
   function removeCustom(domain: string) {

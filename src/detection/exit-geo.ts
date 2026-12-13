@@ -238,6 +238,9 @@ export async function fetchExitGeo(locale: LocaleCode): Promise<ExitGeo | null> 
       city: cityDisplayName(geo.cityRaw, locale),
     };
   });
+  for (const attempt of attempts) attempt.catch(() => {});
+  const fallbackAttempt = Promise.any(attempts);
+  fallbackAttempt.catch(() => {});
   const ipQuery = fetchJson("https://api.ipquery.io/?format=json", 2000).then(readIpQueryNetworkEvidence, () => null);
   const primaryAttempt = attempts[0];
   let primaryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -253,7 +256,7 @@ export async function fetchExitGeo(locale: LocaleCode): Promise<ExitGeo | null> 
       new Promise<null>((resolve) => { primaryTimer = setTimeout(() => resolve(null), 2500); }),
     ]);
     clearTimeout(primaryTimer);
-    const geo = primaryGeo ?? await Promise.any(attempts);
+    const geo = primaryGeo ?? await fallbackAttempt;
     const [extra, who] = await Promise.all([ipQuery, ipWhoEvidence]);
     const networkEvidence = who.length ? [...who] : [...geo.networkEvidence ?? []];
     if (extra) networkEvidence.push(extra);

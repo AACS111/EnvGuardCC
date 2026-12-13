@@ -173,6 +173,9 @@ test("P0-3: offline Mainland China CIDR veto, exit anchoring modes, circuit brea
   assert.equal(isMainlandChinaIpv4("8.8.8.8"), false);
   assert.equal(isMainlandChinaIpv4("1.1.1.1"), false);
   assert.equal(isMainlandChinaIpv4("203.0.113.44"), false);
+  // 116.192.0.0/10 粗网段内的日本 IP：GeoIP 明确为 JP 时不应被网段兜底误杀
+  assert.equal(evaluateExitPolicy(null, { ip: "116.206.92.136", countryCode: "JP" }).allowed, true);
+  assert.equal(evaluateExitPolicy(null, { ip: "116.206.92.136" }).violation, "mainland_cn");
 
   // Offline CN CIDR overrides even spoofed/wrong GeoIP countryCode
   const cnVeto = evaluateExitPolicy({ mode: "any" }, { ip: "114.114.114.114", countryCode: "US" });

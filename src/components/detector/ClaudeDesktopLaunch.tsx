@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { helperRequest, helperUrl } from '@/detection/local-helper';
+import { getRuntimeToken, helperRequest, helperUrl } from '@/detection/local-helper';
 import { isAppWindowHidden, subscribeAppVisibility } from '@/detection/page-visibility';
 import type { LocaleCode } from '@/i18n/messages';
 
@@ -16,7 +16,8 @@ async function desktopRequest(command?: { token: string; action: 'open' | 'launc
   });
   const value = await response.json();
   if (!response.ok) {
-    const err = new Error(value.error ?? `HTTP ${response.status}`) as Error & { code?: string };
+    const err = new Error(value.error ?? `HTTP ${response.status}`) as Error & { code?: string; status?: number };
+    err.status = response.status;
     if (value.code) err.code = value.code;
     throw err;
   }
@@ -36,6 +37,10 @@ export function ClaudeDesktopLaunch({ locale, connected, protectionEnabled }: { 
   const reading = useRef(false);
   const epoch = useRef(0);
   const alive = useRef(false);
+  const latestGuard = useRef({ connected, protectionEnabled });
+  useEffect(() => {
+    latestGuard.current = { connected, protectionEnabled };
+  }, [connected, protectionEnabled]);
   const invalidate = useCallback(() => { epoch.current++; }, []);
   const refresh = useCallback(async () => {
     if (pending.current || reading.current) return;
@@ -57,15 +62,43 @@ export function ClaudeDesktopLaunch({ locale, connected, protectionEnabled }: { 
     });
     return () => { alive.current = false; invalidate(); clearTimeout(first); clearInterval(timer); unsubVisibility(); };
   }, [connected, refresh, invalidate]);
+  const canExecuteAction = (nextAction: 'start' | 'stop') => (
+    latestGuard.current.connected
+    && (nextAction !== 'start' || latestGuard.current.protectionEnabled)
+  );
   const runAction = async (nextAction: 'start' | 'stop', forceRestart = false) => {
-    if (pending.current || !connected || (nextAction === 'start' && !protectionEnabled)) return;
+    if (pending.current || !canExecuteAction(nextAction)) return;
     const version = ++epoch.current;
     pending.current = true; setAction(nextAction); setError(''); setConfirmTakeover(false);
     try {
-      const session = await helperRequest('/session');
-      const command = nextAction === 'stop' ? 'stop' : standard ? 'open' : 'launch';
-      const next = await desktopRequest({ token: session.token, action: command, forceRestart });
-      if (alive.current && version === epoch.current) { setStatus(next); setReadError(''); }
+      const runtimeToken = getRuntimeToken();
+      let token = runtimeToken ?? (await helperRequest('/session?tokenOnly=1')).token;
+      let useStandard = standard;
+      if (nextAction === 'start' && !status) {
+        const current = await desktopRequest();
+        useStandard = current.mode === 'standard';
+        if (alive.current && version === epoch.current) {
+          setStandard(useStandard);
+          setStatus(current);
+          setReadError('');
+        }
+      }
+      if (!alive.current || version !== epoch.current || !canExecuteAction(nextAction)) return;
+      const command = nextAction === 'stop' ? 'stop' : useStandard ? 'open' : 'launch';
+      let next: DesktopStatus;
+      try {
+        next = await desktopRequest({ token, action: command, forceRestart });
+      } catch (inner) {
+        const innerErr = inner as Error & { status?: number };
+        if (innerErr?.status === 403 && runtimeToken) {
+          token = (await helperRequest('/session?tokenOnly=1')).token;
+          if (!alive.current || version !== epoch.current || !canExecuteAction(nextAction)) return;
+          next = await desktopRequest({ token, action: command, forceRestart });
+        } else {
+          throw inner;
+        }
+      }
+      if (alive.current && version === epoch.current) { setStandard(next.mode === 'standard'); setStatus(next); setReadError(''); }
     } catch (failure) {
       if (alive.current && version === epoch.current) {
         const err = failure as Error & { code?: string };

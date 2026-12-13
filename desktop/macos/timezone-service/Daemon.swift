@@ -38,16 +38,24 @@ final class Service: NSObject, TimezoneServiceProtocol {
     func uninstall(withReply reply: @escaping (Bool, String) -> Void) {
         Self.operations.async {
             guard self.authorized() else { reply(false, "Active console user required"); return }
-            do {
-                try configureGuardHosts(blocked: false, domainsJSON: "[]")
-                try FileManager.default.removeItem(atPath: installedPlist)
-                try FileManager.default.removeItem(atPath: installedDaemon)
-                reply(true, "Timezone service removed")
-                Self.operations.asyncAfter(deadline: .now() + 1) {
-                    try? fixedCommand("/bin/launchctl", ["bootout", "system/" + serviceName])
-                    exit(0)
+            try? configureGuardHosts(blocked: false, domainsJSON: "[]")
+            for path in [installedPlist, installedDaemon] {
+                do {
+                    try FileManager.default.removeItem(atPath: path)
+                } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError {
+                    // Already removed
+                } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+                    // Already removed
+                } catch {
+                    reply(false, error.localizedDescription)
+                    return
                 }
-            } catch { reply(false, error.localizedDescription) }
+            }
+            reply(true, "Timezone service removed")
+            Self.operations.asyncAfter(deadline: .now() + 1) {
+                try? fixedCommand("/bin/launchctl", ["bootout", "system/" + serviceName])
+                exit(0)
+            }
         }
     }
 }

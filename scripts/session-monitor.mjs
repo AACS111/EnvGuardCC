@@ -5,6 +5,9 @@ import { appendFile, mkdir, open, readdir, readFile, rename, rm, stat, writeFile
 import { homedir, networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { windowsSystemExecutable } from './windows-timezone.mjs';
+
+const winPowerShellExe = () => windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
 
 const execFileAsync = promisify(execFile);
 
@@ -97,7 +100,8 @@ export function isPublicIpAddress(rawIp) {
     const c = Number(v4[3]);
     const d = Number(v4[4]);
     if (a > 255 || b > 255 || c > 255 || d > 255) return false;
-    if (a === 0 || a === 10 || a === 127) return false;
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT 100.64.0.0/10
     if (a === 169 && b === 254) return false;
     if (a === 172 && b >= 16 && b <= 31) return false;
     if (a === 192 && b === 168) return false;
@@ -108,6 +112,7 @@ export function isPublicIpAddress(rawIp) {
     if (ip === '0:0:0:0:0:0:0:0' || ip === '0:0:0:0:0:0:0:1') return false;
     if (/^fe[89ab][0-9a-f]:/i.test(ip) || ip.startsWith('fe80:')) return false;
     if (/^f[cd][0-9a-f]{2}:/i.test(ip) || ip.startsWith('fc00:') || ip.startsWith('fd00:')) return false;
+    if (/^ff[0-9a-f]{2}:/i.test(ip)) return false; // IPv6 multicast ff00::/8
     return true;
   }
   return false;
@@ -178,13 +183,27 @@ export async function detectBypassSockets({
       'if ($pids.Count -eq 0) { "[]"; exit 0 }',
       '$tcp = @(Get-NetTCPConnection -OwningProcess $pids | Where-Object { $_.State -ne "Listen" -and $_.State -ne "Bound" } | ForEach-Object { @{ proto = "TCP"; local = "$($_.LocalAddress):$($_.LocalPort)"; localIp = $_.LocalAddress; remote = $_.RemoteAddress; port = $_.RemotePort; pid = $_.OwningProcess } })',
       '$udp = @(Get-NetUDPEndpoint -OwningProcess $pids | ForEach-Object { @{ proto = "UDP"; local = "$($_.LocalAddress):$($_.LocalPort)"; localIp = $_.LocalAddress; port = $_.LocalPort; pid = $_.OwningProcess } })',
-      'ConvertTo-Json -InputObject @($tcp + $udp) -Compress',
+      '$tunIps = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.OperationalStatus -eq "Up" -and ("$($_.Name) $($_.Description)" -match "(?i)\\b(?:wintun|u?tun\\d*|mihomo|flclash|clash|sing-box|meta\\s+tunnel)\\b") } | ForEach-Object { $_.GetIPProperties().UnicastAddresses } | ForEach-Object { $_.Address.IPAddressToString })',
+      'ConvertTo-Json -InputObject @{ sockets = @($tcp + $udp); tunIps = $tunIps } -Compress',
     ].join('; ');
-    const result = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript]);
+    const result = await run(winPowerShellExe(), ['-NoProfile', '-NonInteractive', '-Command', psScript]);
     const stdout = String(result?.stdout ?? result ?? '').trim();
     if (!stdout) return [];
     const parsed = JSON.parse(stdout);
-    const rows = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === 'object' ? [parsed] : []);
+    let rows = [];
+    if (Array.isArray(parsed)) {
+      rows = parsed;
+    } else if (parsed && typeof parsed === 'object') {
+      if (Array.isArray(parsed.sockets)) {
+        rows = parsed.sockets;
+        for (const tip of Array.isArray(parsed.tunIps) ? parsed.tunIps : []) {
+          const normalized = stripIpDecoration(safeString(tip, 128) || '');
+          if (normalized) activeTunIps.add(normalized);
+        }
+      } else {
+        rows = [parsed];
+      }
+    }
     const findings = [];
     for (const row of rows) {
       const proto = String(row?.proto || '').toUpperCase();
@@ -446,7 +465,7 @@ export async function countClaudeInstances({
         '$items = @(Get-CimInstance Win32_Process -Filter "Name=\'claude.exe\' OR Name=\'node.exe\' OR Name=\'bun.exe\'" | ForEach-Object { @{ name = $_.Name; exe = $_.ExecutablePath; cmd = $_.CommandLine } })',
         'ConvertTo-Json -InputObject $items -Compress',
       ].join('; ');
-      const result = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript]);
+      const result = await run(winPowerShellExe(), ['-NoProfile', '-NonInteractive', '-Command', psScript]);
       const stdout = String(result?.stdout ?? result ?? '').trim();
       if (!stdout) return { total: web, desktop: 0, claudeCode: 0, web };
       // Backward compatibility for tests returning legacy tasklist CSV
@@ -1709,7 +1728,7 @@ export async function inspectBootWakeRisks({
         '$wakes = @(Get-WinEvent -FilterHashtable @{ LogName = "System"; ProviderName = "Microsoft-Windows-Power-Troubleshooter","Microsoft-Windows-Kernel-Power"; Id = 1,107,507; StartTime = (Get-Date).AddDays(-7) } -MaxEvents 30 | Where-Object { ($_.Id -eq 1 -and $_.ProviderName -eq "Microsoft-Windows-Power-Troubleshooter") -or (($_.Id -eq 107 -or $_.Id -eq 507) -and $_.ProviderName -eq "Microsoft-Windows-Kernel-Power") } | Select-Object -First 15 | ForEach-Object { @{ at = $_.TimeCreated.ToUniversalTime().ToString("o"); id = $_.Id } })',
         '@{ lastBootAt = $bootIso; autostartEntries = $auto; claudeProcesses = $procs; wakeEvents = $wakes } | ConvertTo-Json -Depth 4 -Compress',
       ].join('; ');
-      const result = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript]);
+      const result = await run(winPowerShellExe(), ['-NoProfile', '-NonInteractive', '-Command', psScript]);
       const stdout = String(result?.stdout ?? result ?? '').trim();
       if (stdout) {
         const parsed = JSON.parse(stdout);
@@ -1835,7 +1854,7 @@ export async function detectEnvironmentConflicts({
       '$proxyServer = [string]$ie.ProxyServer',
       'ConvertTo-Json -InputObject @{ adapters = $adapters; defaultRouteIfIndexes = $defaultIfs; procs = $procs; proxyOn = $proxyOn; proxyServer = $proxyServer } -Compress -Depth 3',
     ].join('; ');
-    const result = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript]);
+    const result = await run(winPowerShellExe(), ['-NoProfile', '-NonInteractive', '-Command', psScript]);
     const stdout = String(result?.stdout ?? result ?? '').trim();
     if (!stdout) return conflicts;
     const data = JSON.parse(stdout);
@@ -1933,10 +1952,14 @@ export async function checkRiskDomainRouting({
   const checkedAt = new Date().toISOString();
   const items = await Promise.all(
     domains.map(async (domain) => {
+      let timer;
       try {
         const records = await Promise.race([
           lookup(domain),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('DNS timeout')), 3500)),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('DNS timeout')), 3500);
+            timer.unref?.();
+          }),
         ]);
         const ips = (Array.isArray(records) ? records : [records])
           .map((r) => (typeof r === 'string' ? r : r?.address))
@@ -1987,6 +2010,8 @@ export async function checkRiskDomainRouting({
           detail: `探测失败：${err?.message || '超时'}`,
           detailEn: `Probe failed: ${err?.message || 'timeout'}`,
         };
+      } finally {
+        clearTimeout(timer);
       }
     }),
   );
@@ -2120,7 +2145,7 @@ export function buildHealthReport(snapshot, events = []) {
   const eventList = Array.isArray(events) ? events : [];
   const generatedAt = new Date().toISOString();
 
-  const rawInterceptions = safeSnapshot.interceptions && typeof safeSnapshot.interceptions === 'object'
+  const rawInterceptions = safeSnapshot.interceptions && typeof safeSnapshot.interceptions === 'object' && !Array.isArray(safeSnapshot.interceptions)
     ? safeSnapshot.interceptions
     : { counts: safeSnapshot.interceptionCounts, items: safeSnapshot.interceptions };
   const interceptionItems = Array.isArray(rawInterceptions?.items)
@@ -3126,6 +3151,7 @@ export function createSessionMonitor({
   let loadPromise = null;
   let persistQueue = Promise.resolve();
   let sampling = null;
+  let sessionEpoch = 0;
   let persistedLineCount = 0;
   let latestIdentities = null;
   let latestHistory = null;
@@ -3591,7 +3617,9 @@ export function createSessionMonitor({
 
   async function sampleNow(overrideContext = null, { isBaseline = false } = {}) {
     if (sampling) return sampling;
-    sampling = (async () => {
+    const sampleEpoch = sessionEpoch;
+    let currentSampling;
+    currentSampling = (async () => {
       await load();
       let sampled = null;
       if (typeof sampleSnapshot === 'function') {
@@ -3601,24 +3629,27 @@ export function createSessionMonitor({
           sampled = null;
         }
       }
+      if (sampleEpoch !== sessionEpoch) return snapshot();
       const merged = sampled && overrideContext
         ? { ...sampled, ...overrideContext }
         : (overrideContext || sampled);
-      if (merged) {
+      if (merged && sampleEpoch === sessionEpoch) {
         await applyContext(merged, { isBaseline });
       }
       return snapshot();
     })().finally(() => {
-      sampling = null;
+      if (sampling === currentSampling) sampling = null;
     });
-    return sampling;
+    sampling = currentSampling;
+    return currentSampling;
   }
 
   async function startSession(initialContext = null) {
+    const epoch = ++sessionEpoch;
     await load();
     clearInterval(timer);
     timer = null;
-    if (sampling) await sampling.catch(() => {});
+    if (epoch !== sessionEpoch) return snapshot();
 
     const startedAt = isoNow();
     const preservedAccounts = [...state.seenAccountHashes];
@@ -3645,8 +3676,12 @@ export function createSessionMonitor({
       title: '环境防护已启动，开始实时监测',
       detail: initialExit ? `基线出口 ${initialExit.ip} (${initialExit.countryCode || '?'})` : '已建立本轮实时监测会话。',
     });
+    if (epoch !== sessionEpoch || !state.active) return snapshot();
 
+    // Detach any old stale sampler from previous epoch so current session starts immediately.
+    sampling = null;
     await sampleNow(initialContext, { isBaseline: true });
+    if (epoch !== sessionEpoch || !state.active) return snapshot();
 
     if (intervalMs > 0 && typeof sampleSnapshot === 'function') {
       timer = setInterval(() => {
@@ -3660,9 +3695,11 @@ export function createSessionMonitor({
   }
 
   async function stopSession({ reason = 'manual' } = {}) {
-    await load();
+    sessionEpoch++;
     clearInterval(timer);
     timer = null;
+    sampling = null;
+    await load();
     const wasActive = state.active;
     const stoppedAt = isoNow();
     state.active = false;
@@ -3754,6 +3791,8 @@ export function createSessionMonitor({
   }
 
   async function resetHistory({ reason = 'manual' } = {}) {
+    sessionEpoch++;
+    sampling = null;
     await load();
     const wasActive = state.active;
     const preservedProtectionStartedAt = wasActive ? (state.protectionStartedAt || state.startedAt) : null;
@@ -3767,6 +3806,9 @@ export function createSessionMonitor({
     recentInterceptionKeys.clear();
     events = [];
     latestAccountCheck = null;
+    latestHistory = null;
+    latestBootWake = null;
+    latestConflicts = [];
 
     state = {
       ...defaultState(),

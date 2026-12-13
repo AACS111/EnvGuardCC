@@ -1,5 +1,17 @@
 import { getRuntimeToken, helperRequest, helperUrl } from './local-helper';
 
+export type HostsHealth = {
+  path: string;
+  exists: boolean | null;
+  hasGuardBlock: boolean | null;
+  guardBlockCount?: number;
+  hasDuplicateBlock?: boolean;
+  hasResidualBlock: boolean;
+  readOnly: boolean | null;
+  readError?: string | null;
+  lockReason: 'readonly' | 'security_software' | 'permission' | 'read_denied' | 'read_failed' | null;
+  errorCode: string | null;
+};
 export type ProtectionTarget = { ip: string; countryCode: string; countryName: string; city: string | null; timezone: string | null; windowsTimezone: string | null; language: string; locale: string };
 export type ProtectionReport = {
   phase: 'idle' | 'starting' | 'active' | 'partial' | 'restart_required' | 'stopping' | 'restore_failed';
@@ -9,6 +21,7 @@ export type ProtectionReport = {
   systemTimezoneError?: string | null;
   systemTimezonePending?: boolean;
   tun?: { state: 'checking' | 'ready' | 'missing' | 'error'; error?: string | null; guardError?: string | null; guardPending?: boolean };
+  hostsHealth?: HostsHealth | null;
   unmanagedClaudeDesktop?: { detected: boolean; hasZhCnLang?: boolean; count?: number; pids?: number[]; message?: string | null } | null;
   desiredEnabled?: boolean;
   /** 保护关闭时的 Claude 阻断：active 表示已生效，error 表示未能建立及原因。 */
@@ -38,4 +51,10 @@ export async function protectionRequest(action?: string, data: object = {}, sign
     if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
     return result;
   } finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); }
+}
+
+export async function repairLocalGuardHosts(): Promise<{ ok: boolean; report?: ProtectionReport }> {
+  const injectedToken = getRuntimeToken();
+  const token = injectedToken ?? (await helperRequest('/session?tokenOnly=1')).token;
+  return helperRequest<{ ok: boolean; report?: ProtectionReport }>('/local-guard', token, { action: 'repair-hosts' });
 }

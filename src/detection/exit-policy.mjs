@@ -52,7 +52,7 @@ export const CN_IPV4_CIDRS = Object.freeze([
   "150.109.0.0/16", "150.138.0.0/15",
   "153.0.0.0/12", "153.32.0.0/12",
   "157.0.0.0/13", "159.226.0.0/16", "166.111.0.0/16",
-  "171.8.0.0/13", "171.32.0.0/11", "171.80.0.0/12", "171.104.0.0/12", "171.208.0.0/12",
+  "171.8.0.0/13", "171.32.0.0/11", "171.80.0.0/12", "171.104.0.0/13", "171.208.0.0/12",
   "175.0.0.0/10", "175.144.0.0/12", "175.160.0.0/11",
   "180.64.0.0/10", "180.128.0.0/10", "180.192.0.0/12",
   "182.32.0.0/11", "182.80.0.0/12", "182.96.0.0/11", "182.128.0.0/11",
@@ -74,7 +74,47 @@ export const CN_IPV4_CIDRS = Object.freeze([
 export function ipv4ToInt(rawIp) {
   if (typeof rawIp !== "string") return null;
   let ip = rawIp.trim();
-  if (ip.startsWith("::ffff:")) ip = ip.slice(7);
+  if (ip.includes(":")) {
+    const clean = ip.toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
+    const halves = clean.split("::");
+    if (halves.length > 2) return null;
+    const parseSide = (part) => {
+      if (!part) return [];
+      const tokens = part.split(":");
+      const words = [];
+      for (let i = 0; i < tokens.length; i++) {
+        const token = tokens[i];
+        if (!token) return null;
+        if (token.includes(".")) {
+          if (i !== tokens.length - 1) return null;
+          const octets = token.split(".");
+          if (octets.length !== 4 || octets.some((o) => !/^\d{1,3}$/.test(o) || Number(o) > 255)) return null;
+          words.push((Number(octets[0]) << 8) | Number(octets[1]), (Number(octets[2]) << 8) | Number(octets[3]));
+        } else {
+          if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+          words.push(Number.parseInt(token, 16));
+        }
+      }
+      return words;
+    };
+    const left = parseSide(halves[0]);
+    if (!left) return null;
+    let words;
+    if (halves.length === 1) {
+      if (left.length !== 8) return null;
+      words = left;
+    } else {
+      const right = parseSide(halves[1]);
+      if (!right) return null;
+      const fill = 8 - (left.length + right.length);
+      if (fill < 1) return null;
+      words = [...left, ...Array(fill).fill(0), ...right];
+    }
+    if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0xffff) {
+      return (((words[6] << 16) | words[7]) >>> 0);
+    }
+    return null;
+  }
   const parts = ip.split(".");
   if (parts.length !== 4) return null;
   let value = 0;
@@ -106,6 +146,17 @@ export function matchMainlandChinaIpv4(rawIp) {
   return null;
 }
 
+// 混合分配的粗网段：其中夹杂日本、东南亚等非大陆地址。
+// 命中这些网段时，若 GeoIP 已明确给出非 CN 国家码，则以 GeoIP 为准，避免误杀。
+// 其余网段仍是一票否决，即使 GeoIP 给出非 CN 也拒绝。
+export const MIXED_ALLOCATION_CIDRS = Object.freeze(["116.192.0.0/10"]);
+
+function cidrVetoApplies(matchedCidr, countryCode) {
+  if (!matchedCidr) return false;
+  if (MIXED_ALLOCATION_CIDRS.includes(matchedCidr) && countryCode && countryCode !== "CN") return false;
+  return true;
+}
+
 export function isMainlandChinaIpv4(rawIp) {
   return matchMainlandChinaIpv4(rawIp) !== null;
 }
@@ -114,7 +165,7 @@ export function isMainlandChinaExit(exit) {
   if (!exit || typeof exit !== "object") return false;
   const code = typeof exit.countryCode === "string" ? exit.countryCode.trim().toUpperCase() : "";
   if (code === "CN") return true;
-  if (typeof exit.ip === "string" && isMainlandChinaIpv4(exit.ip)) return true;
+  if (typeof exit.ip === "string") return cidrVetoApplies(matchMainlandChinaIpv4(exit.ip), code);
   return false;
 }
 
@@ -198,7 +249,8 @@ export function evaluateExitPolicy(rawPolicy, exit) {
     };
   }
   const current = createAnchorFromExit(exit);
-  const matchedCidr = exit.ip ? matchMainlandChinaIpv4(exit.ip) : null;
+  const rawCidr = exit.ip ? matchMainlandChinaIpv4(exit.ip) : null;
+  const matchedCidr = cidrVetoApplies(rawCidr, current?.countryCode) ? rawCidr : null;
   if (matchedCidr || current?.countryCode === "CN") {
     return {
       allowed: false,
@@ -213,7 +265,19 @@ export function evaluateExitPolicy(rawPolicy, exit) {
       needsAnchorBind: false,
     };
   }
-  if (current?.countryCode && claudeRegionSupport(current.countryCode) === "unsupported") {
+  if (!current?.countryCode) {
+    return {
+      allowed: false,
+      violation: "missing_country",
+      severity: "critical",
+      reason: "未获取到出口国家信息，无法确认该出口是否在 Claude 支持地区范围内，已拒绝放行。",
+      matchedCidr: null,
+      anchor: policy.anchor,
+      current,
+      needsAnchorBind: false,
+    };
+  }
+  if (claudeRegionSupport(current.countryCode) === "unsupported") {
     return {
       allowed: false,
       violation: "unsupported_region",
@@ -238,6 +302,18 @@ export function evaluateExitPolicy(rawPolicy, exit) {
     };
   }
   if (!policy.anchor) {
+    if (policy.mode === "static" && !current?.ip) {
+      return {
+        allowed: false,
+        violation: "missing_ip",
+        severity: "critical",
+        reason: "静态 IP 锚定模式下未获取到有效出口 IP，已拒绝放行。",
+        matchedCidr: null,
+        anchor: null,
+        current,
+        needsAnchorBind: false,
+      };
+    }
     return {
       allowed: true,
       violation: null,
@@ -250,7 +326,7 @@ export function evaluateExitPolicy(rawPolicy, exit) {
     };
   }
   const anchor = policy.anchor;
-  if (anchor.countryCode && current?.countryCode && anchor.countryCode !== current.countryCode) {
+  if (anchor.countryCode && anchor.countryCode !== current.countryCode) {
     return {
       allowed: false,
       violation: "country_drift",
@@ -262,41 +338,83 @@ export function evaluateExitPolicy(rawPolicy, exit) {
       needsAnchorBind: false,
     };
   }
-  if (policy.mode === "region" && anchor.region && current?.region && !sameLooseText(anchor.region, current.region)) {
-    return {
-      allowed: false,
-      violation: "region_drift",
-      severity: "critical",
-      reason: `出口州/省漂移：锚定 ${anchor.countryCode}/${anchor.region}，当前变为 ${current.countryCode}/${current.region}。`,
-      matchedCidr: null,
-      anchor,
-      current,
-      needsAnchorBind: false,
-    };
+  if ((policy.mode === "region" || policy.mode === "city") && anchor.region) {
+    if (!current.region) {
+      return {
+        allowed: false,
+        violation: "region_unverified",
+        severity: "critical",
+        reason: `州/省锚定模式下未能核验当前出口州/省（锚定 ${anchor.countryCode}/${anchor.region}），已拒绝放行。`,
+        matchedCidr: null,
+        anchor,
+        current,
+        needsAnchorBind: false,
+      };
+    }
+    if (current.region && !sameLooseText(anchor.region, current.region)) {
+      return {
+        allowed: false,
+        violation: "region_drift",
+        severity: "critical",
+        reason: `出口州/省漂移：锚定 ${anchor.countryCode}/${anchor.region}，当前变为 ${current.countryCode}/${current.region}。`,
+        matchedCidr: null,
+        anchor,
+        current,
+        needsAnchorBind: false,
+      };
+    }
   }
-  if (policy.mode === "city" && anchor.city && current?.city && !sameLooseText(anchor.city, current.city)) {
-    return {
-      allowed: false,
-      violation: "city_drift",
-      severity: "critical",
-      reason: `出口城市漂移：锚定 ${anchor.countryCode}/${anchor.city}，当前变为 ${current.countryCode}/${current.city}。`,
-      matchedCidr: null,
-      anchor,
-      current,
-      needsAnchorBind: false,
-    };
+  if (policy.mode === "city" && anchor.city) {
+    if (!current.city) {
+      return {
+        allowed: false,
+        violation: "city_unverified",
+        severity: "critical",
+        reason: `城市锚定模式下未能核验当前出口城市（锚定 ${anchor.countryCode}/${anchor.city}），已拒绝放行。`,
+        matchedCidr: null,
+        anchor,
+        current,
+        needsAnchorBind: false,
+      };
+    }
+    if (!sameLooseText(anchor.city, current.city)) {
+      return {
+        allowed: false,
+        violation: "city_drift",
+        severity: "critical",
+        reason: `出口城市漂移：锚定 ${anchor.countryCode}/${anchor.city}，当前变为 ${current.countryCode}/${current.city}。`,
+        matchedCidr: null,
+        anchor,
+        current,
+        needsAnchorBind: false,
+      };
+    }
   }
-  if (policy.mode === "static" && anchor.ip && current?.ip && anchor.ip !== current.ip) {
-    return {
-      allowed: false,
-      violation: "ip_drift",
-      severity: "critical",
-      reason: `静态出口 IP 漂移：锚定 ${anchor.ip}，当前变为 ${current.ip}。`,
-      matchedCidr: null,
-      anchor,
-      current,
-      needsAnchorBind: false,
-    };
+  if (policy.mode === "static") {
+    if (!anchor.ip || !current?.ip) {
+      return {
+        allowed: false,
+        violation: "ip_unverified",
+        severity: "critical",
+        reason: `静态 IP 锚定模式下未能核验当前出口 IP（锚定 ${anchor.ip || "未知"}），已拒绝放行。`,
+        matchedCidr: null,
+        anchor,
+        current,
+        needsAnchorBind: false,
+      };
+    }
+    if (anchor.ip !== current.ip) {
+      return {
+        allowed: false,
+        violation: "ip_drift",
+        severity: "critical",
+        reason: `静态出口 IP 漂移：锚定 ${anchor.ip}，当前变为 ${current.ip}。`,
+        matchedCidr: null,
+        anchor,
+        current,
+        needsAnchorBind: false,
+      };
+    }
   }
   return {
     allowed: true,

@@ -11,6 +11,27 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createProtocol } from '../desktop/protocol.mjs';
 import { createShutdown } from '../desktop/lifecycle.mjs';
 import { startSite, closeServer } from '../desktop/site.mjs';
+import { smokeHelperOptions } from '../desktop/verification.mjs';
+
+test('桌面冒烟测试隔离 hosts 操作，缺少隔离目录时拒绝运行', async t => {
+  assert.deepEqual(await smokeHelperOptions({}), {});
+  await assert.rejects(smokeHelperOptions({ CHECKCC_DESKTOP_SMOKE: '1' }), /独立/);
+  const directory = await mkdtemp(path.join(tmpdir(), 'envguardcc-smoke-guard-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const env = {
+    CHECKCC_DESKTOP_SMOKE: '1', CHECKCC_DESKTOP_USER_DATA: directory,
+    CHECKCC_STATE_DIR: path.join(directory, 'state'), CHECKCC_SMOKE_REPORT: path.join(directory, 'smoke.json'),
+  };
+  await assert.rejects(smokeHelperOptions({ ...env, CHECKCC_STATE_DIR: directory }), /独立/);
+  const guard = (await smokeHelperOptions(env)).createGuard({ stateDir: env.CHECKCC_STATE_DIR });
+  await guard.engage();
+  const report = await guard.inspect();
+  assert.equal(report.hostsHealth.path, path.join(env.CHECKCC_STATE_DIR, 'smoke-hosts'));
+  assert.equal(report.hostsHealth.hasGuardBlock, true);
+  assert.equal(report.supportsFirewall, false);
+  await guard.shutdown({ keepEngaged: false });
+  assert.equal((await guard.inspect({ expectedBlocked: false })).hostsHealth.hasGuardBlock, false);
+});
 
 test('双向通信保留请求关联、错误和断线语义', async () => {
   const input = new PassThrough(), output = new PassThrough();

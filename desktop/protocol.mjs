@@ -1,5 +1,15 @@
 import { createInterface } from 'node:readline';
 
+function formatProtocolError(error) {
+  if (error instanceof Error) return error.message || error.name || 'Unknown error';
+  try {
+    const text = error === undefined || error === null ? '' : String(error);
+    return text || 'Unknown error';
+  } catch {
+    return 'Unknown error';
+  }
+}
+
 // Only this channel writes to stdout. Application logs belong on stderr.
 export function createProtocol({ input, output, dispatch, onDisconnect = () => {}, timeout = 120000 }) {
   const pending = new Map();
@@ -10,15 +20,16 @@ export function createProtocol({ input, output, dispatch, onDisconnect = () => {
   lines.on('line', line => {
     let message;
     try { message = JSON.parse(line); } catch { return; }
+    if (!message || typeof message !== 'object') return;
     if (message.type === 'response') {
       const waiter = pending.get(message.id);
       if (!waiter) return;
       pending.delete(message.id); clearTimeout(waiter.timer);
-      if (message.error) waiter.reject(new Error(message.error)); else waiter.resolve(message.result);
+      if (message.error != null && message.error !== '') waiter.reject(new Error(formatProtocolError(message.error))); else waiter.resolve(message.result);
     } else if (message.type === 'request' && Number.isSafeInteger(message.id)) {
       void Promise.resolve().then(() => dispatch(message.method, message.params)).then(
         result => send({ type: 'response', id: message.id, result }),
-        error => send({ type: 'response', id: message.id, error: error.message }),
+        error => send({ type: 'response', id: message.id, error: formatProtocolError(error) }),
       );
     }
   });

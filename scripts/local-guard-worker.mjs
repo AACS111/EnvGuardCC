@@ -1,21 +1,78 @@
-// 会话级提权本地防误连工作进程（Windows）：
-// 通过一次 UAC 启动后常驻本机回环随机端口，仅接受经 256-bit 随机令牌认证的固定操作
-// （写入受管 hosts 与更新 EnvGuardCC-LocalGuard-* 防火墙规则），避免每次启停保护重复弹窗；
-// 同时监听父进程存活，父进程异常退出时自动清理 hosts 区块与防火墙规则并退出。
+// Hosts and firewall operations for the Windows guard service.
 
 import http from 'node:http';
+import { execFile } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { applyHostsBlock, buildWindowsFirewallRules, GUARD_END_MARKER, GUARD_START_MARKER, stripHostsBlock, hasHostsBlock, runPowerShellScriptViaStdin } from './local-guard.mjs';
 import { readWindowsFirewallDrops } from './session-monitor.mjs';
+import { windowsSystemExecutable } from './windows-timezone.mjs';
+
+const execFileAsync = promisify(execFile);
+
+async function clearWindowsHostsAttributes(file, exec = execFileAsync) {
+  let chmodOk = false;
+  let attribOk = false;
+  try {
+    await chmod(file, 0o666);
+    chmodOk = true;
+  } catch {}
+  try {
+    await exec(windowsSystemExecutable('attrib.exe'), ['-r', '-h', '-s', file], {
+      windowsHide: true,
+      timeout: 5000,
+    });
+    attribOk = true;
+  } catch {}
+  return { chmodOk, attribOk };
+}
+
+export async function writeHostsFile(file, content, { platform = process.platform, exec = execFileAsync, attributesOnly = false } = {}) {
+  if (attributesOnly) {
+    if (platform === 'win32') {
+      const { attribOk } = await clearWindowsHostsAttributes(file, exec);
+      const info = await stat(file).catch(() => null);
+      if (!attribOk || !info || (info.mode & 0o200) === 0) {
+        throw Object.assign(new Error(`无法清除或核验 ${file} 的只读/隐藏/系统属性，可能被安全软件锁定。`), { code: 'EACCES', isHostsError: true });
+      }
+    }
+    return;
+  }
+  try {
+    await writeFile(file, content, 'utf8');
+  } catch (error) {
+    if (platform === 'win32' && (error?.code === 'EPERM' || error?.code === 'EACCES')) {
+      const prevMode = await stat(file).then((s) => s.mode).catch(() => null);
+      await clearWindowsHostsAttributes(file, exec);
+      try {
+        await writeFile(file, content, 'utf8');
+        return;
+      } catch (retryError) {
+        if (prevMode !== null && (prevMode & 0o200) === 0) {
+          await chmod(file, prevMode).catch(() => {});
+        }
+        throw retryError;
+      }
+    }
+    throw error;
+  }
+}
 
 const MAX_BODY_BYTES = 512 * 1024;
 const PARENT_POLL_MS = 2000;
 const DEFAULT_WINDOWS_HOSTS_PATH = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts');
-const SAFE_INFO_FILE_PATTERN = /^guard-worker-[a-f0-9-]+\.info\.json$/i;
 const SAFE_DOMAIN_PATTERN = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i;
+
+function validateServicePrograms(programs) {
+  if (!Array.isArray(programs) || programs.length > 256 || programs.some(program =>
+    typeof program !== 'string' || program.length >= 512 ||
+    !/^[a-z]:\\[^<>:"|?*\u0000-\u001f\u2018-\u201b]+\.exe$/iu.test(program))) {
+    throw new Error('防误连仅接受本地 Windows 可执行文件路径。');
+  }
+}
 
 function extractValidatedGuardDomains(hostsContent) {
   if (typeof hostsContent !== 'string') return null;
@@ -34,13 +91,6 @@ function extractValidatedGuardDomains(hostsContent) {
     domains.add(match[1].toLowerCase());
   }
   return [...domains];
-}
-
-export function isAllowedWorkerInfoFile(configPath, infoFile) {
-  if (typeof configPath !== 'string' || typeof infoFile !== 'string' || !infoFile) return false;
-  const resolvedConfigDir = path.resolve(path.dirname(configPath));
-  const resolvedInfo = path.resolve(infoFile);
-  return path.dirname(resolvedInfo) === resolvedConfigDir && SAFE_INFO_FILE_PATTERN.test(path.basename(resolvedInfo));
 }
 
 function sanitizePrograms(list) {
@@ -88,7 +138,7 @@ export function createGuardWorkerServer({
   parentPid = null,
   lockOnExit = false,
   readText = (file) => readFile(file, 'utf8'),
-  writeText = (file, content) => writeFile(file, content, 'utf8'),
+  writeText = (file, content, options) => writeHostsFile(file, content, options),
   runFirewall = async ({ action, programs, quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true }) => {
     const script = buildFirewallOnlyScript({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6 });
     await runPowerShellScriptViaStdin(script, {
@@ -125,12 +175,15 @@ export function createGuardWorkerServer({
     return next;
   };
 
-  async function applyOperation({ action, hostsContent, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true, lockOnExit: nextLockOnExit }) {
+  async function applyOperation({ action, hostsContent = null, hostsDomains = null, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true, lockOnExit: nextLockOnExit, forceHostsWrite = false }) {
     if (action !== 'engage' && action !== 'release') {
       throw new Error('不支持的防误连操作。');
     }
-    if (typeof hostsContent !== 'string' || Buffer.byteLength(hostsContent) > MAX_BODY_BYTES) {
+    if (hostsContent !== null && hostsContent !== undefined && (typeof hostsContent !== 'string' || Buffer.byteLength(hostsContent) > MAX_BODY_BYTES)) {
       throw new Error('hosts 内容无效或超出大小限制。');
+    }
+    if (hostsDomains !== null && hostsDomains !== undefined && (!Array.isArray(hostsDomains) || hostsDomains.some((d) => typeof d !== 'string' || !SAFE_DOMAIN_PATTERN.test(d)))) {
+      throw new Error('hosts 域名列表无效。');
     }
     const safePrograms = sanitizePrograms(programs);
     const safeQuicPrograms = sanitizePrograms(quicPrograms);
@@ -172,7 +225,9 @@ export function createGuardWorkerServer({
 
     if (!hostsError) {
       if (action === 'engage') {
-        const domains = extractValidatedGuardDomains(hostsContent);
+        const domains = Array.isArray(hostsDomains) && hostsDomains.length > 0
+          ? [...new Set(hostsDomains.map((d) => d.toLowerCase()))]
+          : extractValidatedGuardDomains(hostsContent);
         if (!domains || domains.length === 0) {
           throw new Error('hosts 内容缺少合法的 EnvGuardCC 受管区块。');
         }
@@ -187,6 +242,12 @@ export function createGuardWorkerServer({
         } catch (error) {
           hostsError = error;
         }
+      } else if (forceHostsWrite === true) {
+        try {
+          await writeText(hostsPath, nextHostsContent, { attributesOnly: true });
+        } catch (error) {
+          hostsError = error;
+        }
       }
     }
 
@@ -195,7 +256,17 @@ export function createGuardWorkerServer({
     lastAction = action;
 
     if (hostsError) {
-      throw new Error(`Windows 防火墙规则已生效，但写入 hosts 失败（可能被安全软件锁定）：${hostsError?.message || hostsError}`);
+      const errMsg = String(hostsError?.message || hostsError || '');
+      const isAccessErr = hostsError?.code === 'EACCES'
+        || hostsError?.code === 'EPERM'
+        || /拒绝访问|访问被拒绝|Access(?: is)? Denied|UnauthorizedAccessException/i.test(errMsg);
+      const prefix = isAccessErr
+        ? 'Windows 防火墙规则已生效，但写入 hosts 失败（可能被安全软件锁定或拒绝访问）：'
+        : 'Windows 防火墙规则已生效，但写入 hosts 失败：';
+      throw Object.assign(new Error(`${prefix}${errMsg}`), {
+        ...(hostsError?.code ? { code: hostsError.code } : {}),
+        isHostsError: true,
+      });
     }
   }
 
@@ -248,6 +319,11 @@ export function createGuardWorkerServer({
     }
   }
 
+  function setExitLock(lockOnExit) {
+    if (typeof lockOnExit !== 'boolean') throw new Error('退出锁定必须是布尔值。');
+    return serialize(() => { keepLockedOnParentExit = lockOnExit; });
+  }
+
   const server = http.createServer(async (req, res) => {
     const send = (status, data) => {
       if (res.destroyed || res.writableEnded) return;
@@ -282,10 +358,11 @@ export function createGuardWorkerServer({
       try {
         const { lockOnExit } = await readJsonBody(req);
         if (typeof lockOnExit !== 'boolean') return send(400, { error: '退出锁定必须是布尔值。' });
-        await serialize(() => { keepLockedOnParentExit = lockOnExit; });
+        if (closing) return send(503, { error: '工作进程正在关闭。' });
+        await setExitLock(lockOnExit);
         return send(200, { ok: true });
       } catch (error) {
-        return send(400, { error: error?.message || '无法更新退出锁定。' });
+        return send(error?.statusCode === 503 ? 503 : 400, { error: error?.message || '无法更新退出锁定。' });
       }
     }
 
@@ -293,10 +370,18 @@ export function createGuardWorkerServer({
       if (closing) return send(503, { error: '工作进程正在关闭。' });
       try {
         const body = await readJsonBody(req);
-        await serialize(() => applyOperation(body));
+        if (closing) return send(503, { error: '工作进程正在关闭。' });
+        await serialize(() => {
+          if (closing) throw Object.assign(new Error('工作进程正在关闭。'), { statusCode: 503 });
+          return applyOperation(body);
+        });
         return send(200, { ok: true });
       } catch (error) {
-        return send(400, { error: error?.message || '执行防误连操作失败。' });
+        return send(error?.statusCode === 503 ? 503 : 400, {
+          error: error?.message || '执行防误连操作失败。',
+          ...(error?.code ? { code: error.code } : {}),
+          ...(error?.isHostsError ? { isHostsError: true } : {}),
+        });
       }
     }
 
@@ -306,6 +391,8 @@ export function createGuardWorkerServer({
         const body = await readJsonBody(req).catch(() => ({}));
         if (body.release === true) {
           await serialize(() => releaseAllSafe());
+        } else {
+          await busy;
         }
         send(200, { ok: true });
       } finally {
@@ -350,6 +437,10 @@ export function createGuardWorkerServer({
 
   return {
     server,
+    apply: body => serialize(() => applyOperation(body)),
+    setExitLock,
+    readFirewallDrops,
+    onClientExit: () => serialize(() => keepLockedOnParentExit ? engageOnParentCrash() : releaseAllSafe()),
     async listen(port = 0) {
       await new Promise((resolve, reject) => {
         server.once('error', reject);
@@ -367,37 +458,75 @@ export function createGuardWorkerServer({
   };
 }
 
-async function runCli() {
-  const configIndex = process.argv.indexOf('--config');
-  const configPath = configIndex >= 0 ? process.argv[configIndex + 1] : null;
-  if (!configPath) {
-    process.stderr.write('[local-guard-worker] 缺少 --config 参数。\n');
-    process.exit(2);
-  }
-  const raw = await readFile(configPath, 'utf8');
-  await rm(configPath, { force: true }).catch(() => {});
-  const config = JSON.parse(raw);
-  const { token, parentPid, infoFile } = config;
-  // 提权工作进程固定操作 Windows 系统 hosts，绝不信任非提权配置文件传入的任意路径。
-  const worker = createGuardWorkerServer({
-    token,
-    hostsPath: DEFAULT_WINDOWS_HOSTS_PATH,
-    parentPid,
-    onShutdown: () => process.exit(0),
-  });
-  const { port } = await worker.listen(0);
-  if (infoFile) {
-    if (!isAllowedWorkerInfoFile(configPath, infoFile)) {
-      await worker.close();
-      throw new Error('非法的 infoFile 路径，已拒绝写入。');
+// SCM owns the privileged process. The native host connects this stream only
+// after Windows has authenticated the client on a local named pipe.
+export async function runGuardServiceSession({ input, send, guard }) {
+  let pending = '';
+  let touched = false;
+  let detached = false;
+  input.setEncoding('utf8');
+  try {
+    for await (const chunk of input) {
+      pending += chunk;
+      let newline;
+      while ((newline = pending.indexOf('\n')) !== -1) {
+        const line = pending.slice(0, newline);
+        pending = pending.slice(newline + 1);
+        if (Buffer.byteLength(line) > MAX_BODY_BYTES) throw new Error('防误连请求过大。');
+        const { id, method, params } = JSON.parse(line);
+        if (!Number.isSafeInteger(id)) throw new Error('无效的防误连请求编号。');
+        try {
+          let result = null;
+          switch (method) {
+            case 'health': result = { version: 1 }; break;
+            case 'apply':
+              validateServicePrograms(params.programs);
+              validateServicePrograms(params.quicPrograms);
+              if (params.tunPrograms !== null) validateServicePrograms(params.tunPrograms);
+              touched = true;
+              await guard.apply(params);
+              break;
+            case 'exit-lock': await guard.setExitLock(params.lockOnExit); break;
+            case 'firewall-drops': {
+              const sinceMs = Number.isSafeInteger(params?.sinceMs) ? Math.max(0, params.sinceMs) : 0;
+              result = await guard.readFirewallDrops({ sinceMs });
+              break;
+            }
+            case 'detach': detached = true; break;
+            default: throw new Error('不支持的防误连服务操作。');
+          }
+          await send({ id, result });
+          if (detached) return;
+        } catch (error) {
+          await send({ id, error: error.message });
+        }
+      }
+      if (Buffer.byteLength(pending) > MAX_BODY_BYTES) throw new Error('防误连请求过大。');
     }
-    await writeFile(infoFile, JSON.stringify({ port, pid: process.pid }), { mode: 0o600 });
+  } finally {
+    if (touched && !detached) await guard.onClientExit();
   }
-  const shutdownNow = () => {
-    void worker.close().finally(() => process.exit(0));
-  };
-  process.on('SIGINT', shutdownNow);
-  process.on('SIGTERM', shutdownNow);
+}
+
+async function runCli() {
+  if (process.argv[2] === '--service-cleanup') {
+    const guard = createGuardWorkerServer({ token: '0'.repeat(64), hostsPath: DEFAULT_WINDOWS_HOSTS_PATH });
+    await guard.apply({ action: 'release', hostsContent: '' });
+    return;
+  }
+  if (process.argv[2] === '--service-session') {
+    const guard = createGuardWorkerServer({ token: '0'.repeat(64), hostsPath: DEFAULT_WINDOWS_HOSTS_PATH });
+    process.stdout.on('error', () => {});
+    await runGuardServiceSession({
+      input: process.stdin,
+      guard,
+      send: result => new Promise((resolve, reject) => {
+        process.stdout.write(JSON.stringify(result) + '\n', error => error ? reject(error) : resolve());
+      }),
+    });
+    return;
+  }
+  throw new Error('未知的 Windows 防误连服务操作。');
 }
 
 if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {

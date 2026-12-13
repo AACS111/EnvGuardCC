@@ -65,6 +65,8 @@ Rust 检查前需有 `node_modules/.checkcc-tauri-backend` 目录，开发/打�
 
 `pnpm test:desktop:smoke` 会自动准备上述隔离环境、从 PATH 移除外部 Node，并测试当前平台已打包的客户端。Windows 应用位于 `node_modules/.checkcc-dist/EnvGuardCC-tauri-win32-x64`，macOS 位于 `EnvGuardCC-tauri-darwin-arm64`，与旧 Electron 输出目录分开。
 
+冒烟测试的防误连生命周期使用独立状态目录中的 `smoke-hosts` 文件，不修改系统 hosts、防火墙或安装特权服务。它覆盖真实宿主、WebView、后台连接与设置保存；系统防误连和授权仍需在对应平台单独验收。缺少独立的数据、状态或报告目录时，测试拒绝启动。
+
 默认冒烟测试将隔离端口配置为测试实例的 frontendDist，覆盖与正式 3030 地址相同的 Local ACL 路径；`node scripts/smoke-desktop.mjs --remote-acl` 覆盖 Remote 路径。测试保留正式插件链，只隔离单实例标识、数据和端口，并断言使用正式 Tauri 配置、URL 分类符合预期、无关 autostart 插件命令被拒绝。此前仅随机端口测试覆盖 Remote，漏掉了正式地址的 Local 权限；现已修正并纳入 Windows CI。
 
 macOS 的 CI 构建成功不能替代原生功能验收；尚未完成实际验证时应明确标记，不能声明已验证。
@@ -113,3 +115,10 @@ macOS 普通启动的 Claude Desktop、非受管客户端及 Windows 出站规�
 FlClash 用户可先在基本配置中启用仅本地的外部控制接口，再点击 EnvGuardCC 的「一键开启虚拟网卡」。Windows 和 macOS 均复用该接口，EnvGuardCC 通过接口变更内核运行状态，随后以所在平台的实际路由复检为准。使用其他代理客户端或未开放控制接口时，请在客户端中手动启用 TUN 和自动路由。
 
 旧版用户在覆盖安装前，应关闭旧版的严格模式和保护并正常退出，然后用旧版源码的 `pnpm kernel:host:uninstall` 卸载曾安装的宿主。若旧版异常退出后访问仍被阻断，请先按对应旧版本的网络恢复文档处理它写入的规则与 hosts 条目。新版只管理自身环境配置与受管连接。
+## Windows 防误连系统服务
+
+- 交互式安装包在首次安装或服务组件变更时请求一次管理员授权。便携包和静默安装可以在启动应用后，从概览页的「安装或修复防误连服务」完成授权。
+- 服务由 Windows 启动并独立于应用运行。日常启动应用、启停保护及退出恢复通过本地命名管道操作。命名管道仅允许安装服务时绑定的 Windows 用户连接。换 Windows 用户使用同一台电脑时，需要在该用户会话下重新授权修复。
+- 应用启动时如果服务不可用，会显示防误连未就绪。恢复服务需要在界面明确执行安装或修复，后台检查不会弹出授权窗口。
+- 完全卸载应用时，安装包会请求移除系统服务并恢复其管理的规则。删除便携目录前，可先从该目录运行 `backend\runtime\EnvGuardCCGuardService.exe --remove`。迁移旧版前，先完全退出旧版并等待原配置恢复。
+

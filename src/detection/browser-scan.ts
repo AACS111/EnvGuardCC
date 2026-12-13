@@ -1,6 +1,6 @@
 // EnvGuardCC 的浏览器侧完整扫描：环境快照 + WebRTC 泄漏 + 多源出口情报 + 可达性实测。
 // 输出按 signalConfig 的 50 项顺序排列，便于与 Claude 网关侧逐项对比。
-import { collectBrowserEnvironment, makeSignal, makeSignalScore, type BrowserEnvironmentSnapshot } from "./client-engine";
+import { collectBrowserEnvironment, collectBrowserSignals, makeSignal, makeSignalScore, sameIpAddress, type BrowserEnvironmentSnapshot } from "./client-engine";
 import { detectionConfig, getSignalConfig } from "./config";
 import { collectBrowserIpIntel, collectBrowserReachability, haversineKm, probeGeolocation, probeWebrtc, RISK_COUNTRIES, type BrowserIpIntelligence, type BrowserReachability, type GeolocationProbe, type WebrtcProbe } from "./browser-probes";
 import type { DetectorLocaleText } from "./locale";
@@ -9,7 +9,7 @@ import type { RegionCode, SignalResult } from "./types";
 import * as rules from "./signal-rules";
 import { activeRuntimePolicy } from "./environment-runtime";
 import { policyAffectsSignal } from "./environment-actions";
-import { collectBrowserSignals } from "./client-engine";
+import { exitNetworkType } from "./network-type";
 
 export type BrowserScan = {
   signals: SignalResult[];
@@ -19,14 +19,16 @@ export type BrowserScan = {
   reachability: BrowserReachability | null;
 };
 
-const DATACENTER_PATTERN = /(cloud|amazon|aws|google|azure|digitalocean|ovh|hetzner|linode|vultr|alibaba|aliyun|tencent|m247|choopa|leaseweb|contabo|oracle|cloudflare|fastly|akamai|akari|hosting|datacenter|server|vpn|proxy)/i;
-
 export async function runBrowserScan(region: RegionCode, locale: LocaleCode, text: DetectorLocaleText, signalId?: string): Promise<BrowserScan> {
   const snapshot = collectBrowserEnvironment(text);
   // 四项并行：WebRTC 候选、出口情报、可达性、浏览器地理位置权限/坐标；任一失败都不阻塞其它信号。
+  const ipIntelSignals = [
+    "country", "proxyCountry", "multiSourceConsistency", "ipSourceCount", "countrySet", "ipCountryRisk", "exitType",
+    "ipv4", "browserIpLocation", "browserIpOrg", "claudeAccessRisk", "webrtcConsistency", "geolocation",
+  ];
   const [webrtc, ipIntel, reachability, geolocation] = await Promise.all([
     !signalId || signalId.startsWith("webrtc") ? probeWebrtc() : Promise.resolve({ supported: false, candidates: 0, publicIps: [], hostCount: 0, srflxCount: 0, mdnsCount: 0, error: null } as WebrtcProbe),
-    !signalId || ["country", "ipv4", "browserIpLocation", "browserIpOrg", "claudeAccessRisk", "webrtcConsistency", "geolocation"].includes(signalId) || signalId.startsWith("webrtc") ? collectBrowserIpIntel(locale).catch(() => null) : Promise.resolve(null),
+    !signalId || ipIntelSignals.includes(signalId) || signalId.startsWith("webrtc") ? collectBrowserIpIntel(locale).catch(() => null) : Promise.resolve(null),
     !signalId || ["claudeReachability", "anthropicReachability", "claudeAccessRisk"].includes(signalId) ? collectBrowserReachability().catch(() => null) : Promise.resolve(null),
     !signalId || signalId === "geolocation" ? probeGeolocation().catch(() => ({ supported: false, permission: "unknown", latitude: null, longitude: null, accuracy: null, error: null } as GeolocationProbe)) : Promise.resolve(null),
   ]);
@@ -78,30 +80,49 @@ export async function runBrowserScan(region: RegionCode, locale: LocaleCode, tex
       put("country", makeSignalScore("country", label.country, primary.countryName, 18, risky ? 1 : 0, text, detectionConfig));
       put("country", { ...byId.get("country")!, detail: networkDetail, environment: "browser" });
     }
-    put("proxyCountry", makeSignal("proxyCountry", label.proxyCountry, countries.join(" / ") || notMeasured, 0, false, text, detectionConfig));
+    const consistent = ipIntel.okSources.length >= 2 ? countries.length === 1 : null;
+    put("proxyCountry", {
+      ...makeSignal("proxyCountry", label.proxyCountry, countries.join(" / ") || notMeasured, 0, false, text, detectionConfig),
+      assessment: consistent === true ? "ok" : consistent === false ? "warning" : countries.length ? "not_applicable" : "unknown",
+      environment: "browser",
+    });
     put("ipv4", makeSignal("ipv4", label.ipv4, ipIntel.ipv4 ?? ipIntel.ipv6 ?? notMeasured, 0, false, text, detectionConfig));
     put("browserIpLocation", makeSignal("browserIpLocation", label.browserIpLocation, [primary?.countryName, primary?.regionName, primary?.city].filter(Boolean).join(" / ") || notMeasured, 0, false, text, detectionConfig));
     put("browserIpOrg", makeSignal("browserIpOrg", label.browserIpOrg, [primary?.asn, primary?.org].filter(Boolean).join(" · ") || notMeasured, 0, false, text, detectionConfig));
-    const consistent = ipIntel.consistentCountry;
     put("multiSourceConsistency", {
       ...makeSignalScore("multiSourceConsistency", label.multiSourceConsistency, consistent === null ? notMeasured : consistent ? `${countries.join("/")}` : `${countries.join("/")}`, 15, consistent === false ? 1 : 0, text, detectionConfig),
       assessment: consistent === null ? "unknown" : consistent ? "ok" : "error",
       detail: locale.startsWith("zh") ? "至少两源一致才算通过；不一致说明出口可能分流。" : "Needs at least two agreeing providers; conflicts suggest split routing.",
       environment: "browser",
     });
-    put("ipSourceCount", makeSignal("ipSourceCount", label.ipSourceCount, `${ipIntel.okSources.length} / ${ipIntel.sources.length}`, 0, false, text, detectionConfig));
+    put("ipSourceCount", {
+      ...makeSignal("ipSourceCount", label.ipSourceCount, `${ipIntel.okSources.length} / ${ipIntel.sources.length}`, 0, false, text, detectionConfig),
+      assessment: ipIntel.okSources.length > 0 ? "ok" : "unknown",
+      environment: "browser",
+    });
     put("countrySet", makeSignal("countrySet", label.countrySet, countries.join(" / ") || notMeasured, 0, false, text, detectionConfig));
     put("ipCountryRisk", {
-      ...makeSignalScore("ipCountryRisk", label.ipCountryRisk, riskyCountries.length ? riskyCountries.join(" / ") : notMeasured, 18, riskyCountries.length ? 1 : 0, text, detectionConfig),
-      assessment: riskyCountries.length ? "error" : "ok",
+      ...makeSignalScore(
+        "ipCountryRisk",
+        label.ipCountryRisk,
+        riskyCountries.length ? riskyCountries.join(" / ") : (countries.length ? (locale.startsWith("zh") ? "中低风险国家" : "Lower-risk countries") : notMeasured),
+        18,
+        riskyCountries.length ? 1 : 0,
+        text,
+        detectionConfig,
+      ),
+      assessment: riskyCountries.length ? "error" : countries.length ? "ok" : "unknown",
       detail: locale.startsWith("zh") ? "命中高风险出口国家名单（CN/RU/IR/KP/SY/CU）时为规则命中，不是封号概率。" : "A hit against the high-risk exit list (CN/RU/IR/KP/SY/CU); a rule hit, not a ban probability.",
       environment: "browser",
     });
-    const datacenter = primary?.org ? DATACENTER_PATTERN.test(primary.org) : null;
+    const exitAsn = primary?.asn ?? (primary?.ip
+      ? ipIntel.okSources.find((source) => sameIpAddress(source.ip, primary.ip) && source.asn != null)?.asn ?? null
+      : null);
+    const networkType = exitNetworkType(primary?.org, locale, exitAsn);
     put("exitType", {
-      ...makeSignalScore("exitType", label.exitType, datacenter === null ? notMeasured : datacenter ? (locale.startsWith("zh") ? "数据中心 / 云厂商" : "Datacenter / cloud provider") : (locale.startsWith("zh") ? "住宅 / 其它网络" : "Residential / other network"), 13, datacenter ? 1 : 0, text, detectionConfig),
-      assessment: datacenter === null ? "unknown" : datacenter ? "warning" : "ok",
-      detail: locale.startsWith("zh") ? `出口组织：${primary?.org ?? "未知"}。数据中心出口通常是 VPN 特征。` : `Exit org: ${primary?.org ?? "unknown"}. Datacenter exits usually look like VPNs.`,
+      ...makeSignalScore("exitType", label.exitType, networkType.label, 13, networkType.kind === "datacenter" ? 1 : 0, text, detectionConfig),
+      assessment: networkType.kind === "datacenter" ? "warning" : networkType.kind === "residential" ? "ok" : "unknown",
+      detail: networkType.detail,
       environment: "browser",
     });
   }

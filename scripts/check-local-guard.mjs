@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -14,13 +15,13 @@ import {
   applyHostsBlock,
   buildWindowsFirewallScript,
   createLocalGuard,
-  createWindowsGuardWorkerClient,
   formatPowerShellExecError,
   hasHostsBlock,
   readLocalGuardSettings,
   stripHostsBlock,
 } from './local-guard.mjs';
-import { buildFirewallOnlyScript, createGuardWorkerServer } from './local-guard-worker.mjs';
+import { buildFirewallOnlyScript, createGuardWorkerServer, runGuardServiceSession } from './local-guard-worker.mjs';
+import { createWindowsGuardServiceClient } from './windows-guard-service.mjs';
 import {
   DEFAULT_GATEKEEPER_PORT,
   backupPathFor,
@@ -500,48 +501,65 @@ test('macOS 系统 hosts 经受限服务启停，不再逐次执行临时提权'
   assert.equal(hasHostsBlock(hosts), true, '服务不可用不得误报已放行');
 });
 
-test('Windows 提权工作进程仅首次启动弹窗一次，后续反复启停保护与退出均复用同一会话', async (t) => {
+function guardServiceBridge(createGuard, onConnect = () => {}) {
+  return createWindowsGuardServiceClient({
+    launch(_exe, args) {
+      assert.deepEqual(args, ['--connect']);
+      onConnect();
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        kill() { this.stdin.end(); },
+      });
+      void runGuardServiceSession({
+        input: child.stdin,
+        guard: createGuard(),
+        send: message => child.stdout.write(JSON.stringify(message) + '\n'),
+      }).finally(() => child.stdout.end());
+      return child;
+    },
+  });
+}
+
+test('Windows 系统服务拒绝非受管操作，并在连接意外中断时执行恢复', async () => {
+  const input = new PassThrough();
+  const applied = [];
+  const replies = [];
+  let restored = false;
+  const pending = runGuardServiceSession({
+    input,
+    send: reply => replies.push(reply),
+    guard: {
+      apply: async params => applied.push(params),
+      onClientExit: async () => { restored = true; },
+    },
+  });
+  const valid = { action: 'engage', programs: ['C:\\Program Files\\Claude\\Claude.exe'], quicPrograms: [], tunPrograms: null };
+  input.end([
+    { id: 1, method: 'write-file', params: {} },
+    { id: 2, method: 'apply', params: { ...valid, programs: ['relative.exe'] } },
+    { id: 3, method: 'apply', params: valid },
+  ].map(message => JSON.stringify(message) + '\n').join(''));
+  await pending;
+  assert.match(replies[0].error, /不支持/);
+  assert.match(replies[1].error, /本地 Windows 可执行文件路径/);
+  assert.deepEqual(replies[2], { id: 3, result: null });
+  assert.deepEqual(applied, [valid]);
+  assert.equal(restored, true);
+});
+
+test('Windows 防误连使用系统服务，重开应用只重连命名管道', async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-guard-worker-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const hostsFile = path.join(dir, 'hosts');
   await writeFile(hostsFile, '127.0.0.1 localhost\n', 'utf8');
-
-  let spawnCount = 0;
+  let connectionCount = 0;
   const firewallCalls = [];
-  let runningWorker = null;
-
-  const fakeExec = async (_exe, args) => {
-    spawnCount += 1;
-    const encodedIdx = args.indexOf('-EncodedCommand');
-    let decoded = encodedIdx >= 0 ? Buffer.from(args[encodedIdx + 1], 'base64').toString('utf16le') : args.join(' ');
-    const innerMatch = decoded.match(/'-EncodedCommand','([A-Za-z0-9+/=]+)'/);
-    if (innerMatch) decoded = Buffer.from(innerMatch[1], 'base64').toString('utf16le');
-    const configMatch = decoded.match(/"([^"]+guard-worker-[^"]+\.config\.json)"/);
-    assert.ok(configMatch, '应当通过临时配置文件传递令牌');
-    const config = JSON.parse(await readFile(configMatch[1], 'utf8'));
-    runningWorker = createGuardWorkerServer({
-      token: config.token,
-      hostsPath: config.hostsPath,
-      parentPid: null,
-      runFirewall: async (op) => {
-        firewallCalls.push(op);
-      },
-    });
-    const { port } = await runningWorker.listen(0);
-    await writeFile(config.infoFile, JSON.stringify({ port, pid: process.pid }), 'utf8');
-    return { stdout: '', stderr: '' };
-  };
-
-  t.after(async () => {
-    if (runningWorker) await runningWorker.close().catch(() => {});
-  });
-
-  const workerClient = createWindowsGuardWorkerClient({
-    stateDir: dir,
+  const workerClient = guardServiceBridge(() => createGuardWorkerServer({
+    token: 'a'.repeat(64),
     hostsPath: hostsFile,
-    exec: fakeExec,
-    checkElevated: async () => false,
-  });
+    runFirewall: async operation => { firewallCalls.push(operation); },
+  }), () => connectionCount++);
 
   const guard = createLocalGuard({
     stateDir: dir,
@@ -561,13 +579,16 @@ test('Windows 提权工作进程仅首次启动弹窗一次，后续反复启停
   await guard.release();
   await guard.shutdown({ keepEngaged: false });
 
-  assert.equal(spawnCount, 1, '整个会话只允许触发一次 UAC 拉起工作进程');
+  assert.equal(connectionCount, 1);
   assert.deepEqual(
     firewallCalls.map((item) => item.action),
     ['engage', 'release', 'engage', 'release']
   );
   assert.equal(hasHostsBlock(await readFile(hostsFile, 'utf8')), false);
   assert.equal(workerClient.hasSession(), false);
+  await guard.engage();
+  await guard.shutdown({ keepEngaged: false });
+  assert.equal(connectionCount, 2);
 });
 
 test('提权工作进程拒绝无效令牌并在父进程异常退出后自动清理 hosts 与防火墙规则', async (t) => {
@@ -828,48 +849,12 @@ test('开启保护时生成 Claude 与受管浏览器的 UDP 443 (QUIC) 阻断�
   assert.ok(shutdownScript.includes('Get-NetFirewallRule -DisplayName "EnvGuardCC-QuicGuard-*"'));
   assert.equal(shutdownScript.includes('New-NetFirewallRule'), false);
 
-  // 2. 通过 Worker 串联 engage -> release({ blockQuic: true }) -> engage -> release({ blockQuic: true }) -> shutdown
   const workerCalls = [];
-  const worker = createGuardWorkerServer({
+  const workerClient = guardServiceBridge(() => createGuardWorkerServer({
     token: 'c'.repeat(64),
     hostsPath: hostsFile,
-    parentPid: null,
-    runFirewall: async (op) => { workerCalls.push(op); },
-  });
-  const { port } = await worker.listen(0);
-  t.after(() => worker.close().catch(() => {}));
-
-  const workerClient = createWindowsGuardWorkerClient({
-    stateDir: dir,
-    hostsPath: hostsFile,
-    checkElevated: async () => false,
-  });
-  // Inject active worker session by routing spawn through local worker server
-  const fakeExecClient = createWindowsGuardWorkerClient({
-    stateDir: dir,
-    hostsPath: hostsFile,
-    checkElevated: async () => false,
-    exec: async (_exe, args) => {
-      const encodedIdx = args.indexOf('-EncodedCommand');
-      let decoded = Buffer.from(args[encodedIdx + 1], 'base64').toString('utf16le');
-      const innerMatch = decoded.match(/'-EncodedCommand','([A-Za-z0-9+/=]+)'/);
-      if (innerMatch) decoded = Buffer.from(innerMatch[1], 'base64').toString('utf16le');
-      const configMatch = decoded.match(/"([^"]+guard-worker-[^"]+\.config\.json)"/);
-      const config = JSON.parse(await readFile(configMatch[1], 'utf8'));
-      const srv = createGuardWorkerServer({
-        token: config.token,
-        hostsPath: config.hostsPath,
-        parentPid: null,
-        runFirewall: async (op) => { workerCalls.push(op); },
-      });
-      const listened = await srv.listen(0);
-      t.after(() => srv.close().catch(() => {}));
-      await writeFile(config.infoFile, JSON.stringify({ port: listened.port, pid: process.pid }), 'utf8');
-      return { stdout: '', stderr: '' };
-    },
-  });
-  void workerClient;
-  void port;
+    runFirewall: async operation => { workerCalls.push(operation); },
+  }));
 
   const guard = createLocalGuard({
     stateDir: dir,
@@ -877,7 +862,7 @@ test('开启保护时生成 Claude 与受管浏览器的 UDP 443 (QUIC) 阻断�
     hostsPath: hostsFile,
     findTargets: async () => ({ programs: [msixExe, squirrelExe, embeddedCodeExe] }),
     findBrowserTarget: async () => browserExe,
-    windowsWorker: fakeExecClient,
+    windowsWorker: workerClient,
   });
 
   await guard.engage();
@@ -1135,34 +1120,21 @@ test('Windows 防火墙脚本在 engage 与 QUIC release 时启用丢包日志�
   assert.equal(res.json.items[0].type, 'firewall_quic');
 });
 
-test('Windows 提权服务启动超时或命令行失败时输出简洁提示，不泄漏 EncodedCommand Base64', async (t) => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-guard-timeout-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const hostsFile = path.join(dir, 'hosts');
-  await writeFile(hostsFile, '127.0.0.1 localhost\n', 'utf8');
-
-  const giantPayload = 'JABFAHIAcgBvAHIAQQBjAHQAaQBvAG4A'.repeat(60);
-  const timeoutClient = createWindowsGuardWorkerClient({
-    stateDir: dir,
-    hostsPath: hostsFile,
-    checkElevated: async () => false,
-    exec: async () => {
-      throw Object.assign(
-        new Error(`Command failed: C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -NonInteractive -EncodedCommand ${giantPayload}`),
-        { killed: true, signal: 'SIGTERM', stderr: '', cmd: `C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -NonInteractive -EncodedCommand ${giantPayload}` }
-      );
+test('Windows 防误连系统服务不可用时提示安装或修复，且无需提权重试', async () => {
+  const client = createWindowsGuardServiceClient({
+    launch(_exe, args) {
+      assert.deepEqual(args, ['--connect']);
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(),
+        kill() { this.stdout.end(); },
+      });
+      queueMicrotask(() => child.emit('error', new Error('bridge unavailable')));
+      return child;
     },
   });
+  await assert.rejects(client.apply({ action: 'engage' }), /请安装或修复服务/);
 
-  await assert.rejects(
-    timeoutClient.apply({ action: 'engage', programs: [], quicPrograms: [], hostsContent: '127.0.0.1 localhost\n' }),
-    (error) => {
-      assert.match(error.message, /等待管理员授权超时/);
-      assert.doesNotMatch(error.message, /EncodedCommand|Command failed|JABFAH/);
-      return true;
-    }
-  );
-
+  const giantPayload = 'JABFAHIAcgBvAHIAQQBjAHQAaQBvAG4A'.repeat(60);
   const genericFailure = formatPowerShellExecError(
     Object.assign(
       new Error(`Command failed: powershell.exe -NoProfile -NonInteractive -EncodedCommand ${giantPayload}`),
@@ -1172,6 +1144,40 @@ test('Windows 提权服务启动超时或命令行失败时输出简洁提示，
   );
   assert.equal(genericFailure, '启动本地防误连提权服务失败（退出码 1）。');
   assert.doesNotMatch(genericFailure, /EncodedCommand|JABFAH/);
+});
+
+test('Windows 防误连连接失败显示具体权限阶段', async () => {
+  const client = createWindowsGuardServiceClient({
+    launch() {
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        kill() {},
+      });
+      queueMicrotask(() => {
+        child.stdout.end();
+        child.stderr.end('EGCC_OPEN_SERVICE:5\r\n');
+        child.emit('close', 1);
+      });
+      return child;
+    },
+  });
+  await assert.rejects(client.apply({ action: 'engage' }), /当前 Windows 账号无法查询防误连服务状态/);
+
+  const outdatedClient = createWindowsGuardServiceClient({
+    launch() {
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        kill() {},
+      });
+      queueMicrotask(() => {
+        child.stdout.end();
+        child.stderr.end('EGCC_SERVICE_OUTDATED\r\n');
+        child.emit('close', 1);
+      });
+      return child;
+    },
+  });
+  await assert.rejects(outdatedClient.apply({ action: 'engage' }), /Windows 防误连系统服务未就绪.*版本已过期/);
 });
 
 test('开启「退出后保持防误连锁定」后，shutdown 保留 hosts 与防火墙阻断而非释放', async (t) => {

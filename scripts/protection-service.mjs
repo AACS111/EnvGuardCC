@@ -52,7 +52,7 @@ export function targetFromExit(exit) {
   };
 }
 
-export function createProtectionService({ stateDir, runtime, browserCloak, currentZone, setZone, restoreTimezone, canTest, detectExit, localGuard, tun, claudeLocaleSettings, sessionMonitor, platform = process.platform, authToken = null, defaultOrigin = null, gatewayRequest, onTunDropped = null } = {}) {
+export function createProtectionService({ stateDir, runtime, browserCloak, currentZone, setZone, restoreTimezone, canTest, detectExit, localGuard, tun, claudeLocaleSettings, sessionMonitor, platform = process.platform, authToken = null, defaultOrigin = null, gatewayRequest, onTunDropped = null, readPolicy = readExitPolicy, recordCircuitBreak = recordExitCircuitBreak } = {}) {
   const resolveOrigin = (explicitOrigin) => {
     if (explicitOrigin) return explicitOrigin;
     if (typeof defaultOrigin === 'function') return defaultOrigin() || 'http://localhost:3000';
@@ -72,8 +72,17 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   const policyFile = path.join(stateDir, 'environment-policy.json');
   let browserIssues = [];
   let guardError = null;
+  let guardErrorVersion = 0;
+  const setGuardError = (nextError) => {
+    guardError = nextError;
+    guardErrorVersion++;
+  };
   let guardPending = true;
   let guardArmed = false;
+  let circuitBreakActive = false;
+  let unpersistedCircuitBreak = false;
+  let circuitBreakInFlight = 0;
+  let circuitBreakEpoch = 0;
   let engagePromise = null;
   let tunnelCheck;
   let tunnelRecoveryVersion;
@@ -92,7 +101,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   const releaseGuard = async (options) => {
     releaseEpoch++;
     guardArmed = false;
-    try { await localGuard?.release(options); guardError = null; }
+    try { await localGuard?.release(options); setGuardError(null); }
     catch (error) { throw new Error('本地防误连放行失败：' + error.message, { cause: error }); }
   };
   const engageGuard = (options) => {
@@ -124,10 +133,10 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
         await localGuard?.engage(nextOptions);
         const applied = Boolean(nextOptions.canEngage());
         if (applied) guardArmed = true;
-        if (myReleaseEpoch === releaseEpoch) guardError = null;
+        if (myReleaseEpoch === releaseEpoch) setGuardError(null);
         return { skipped: !applied };
       } catch (error) {
-        if (myReleaseEpoch === releaseEpoch) guardError = error.message;
+        if (myReleaseEpoch === releaseEpoch) setGuardError(error.message);
         throw error;
       } finally {
         if (engagePromise === current) {
@@ -140,7 +149,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     engagePromise = current;
     return current;
   };
-  const browserErrors = report => [...report.results.filter(result => result.state !== "verified").map(result => result.detail), ...(report.requestProbe?.state !== "verified" ? [report.requestProbe?.detail || "浏览器实际请求尚未验证。"] : [])];
+  const browserErrors = report => [...report.results.filter(result => result.state !== "verified").map(result => result.detail), ...(report.requestProbe?.state !== "verified" && !report.requestProbe?.skippedNoLocalTab ? [report.requestProbe?.detail || "浏览器实际请求尚未验证。"] : [])];
   const session = new ProtectionSession({
     stateDir, canTest,
     tunStatus: tun && (() => ({ ...tun.status(), guardError, guardPending })),
@@ -253,9 +262,12 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       const report = await browserCloak.sync(origin, { launch: false, force: true });
       browserIssues = browserErrors(report);
       issues.push(...browserIssues);
+      if (platform === 'win32' && tun?.status?.().ipv6DirectRoute?.exposed && localGuard?.getBlockIpv6?.() === false) {
+        issues.push('检测到本机存在公网 IPv6 直连路由且已关闭 IPv6 防火墙阻断，Claude CLI 等进程可能经 IPv6 绕过 TUN 泄漏。');
+      }
       return issues;
     },
-    restore: async (baseline, origin, { shutdown = false } = {}) => {
+    restore: async (baseline, origin, { shutdown = false, skipGuardShutdown = false } = {}) => {
       const issues = [];
       // Attempt every restoration even when another target is unavailable.
       const attempt = async (name, operation) => { try { await operation(); } catch (error) { issues.push(name + '：' + error.message); } };
@@ -288,13 +300,13 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
         await attempt('Claude Code 语言恢复', () => claudeLocaleSettings.restore());
       }
       if (localGuard) {
-        if (shutdown) {
+        if (shutdown && !skipGuardShutdown) {
           if (localGuard.getLockOnExit?.()) {
             await attempt('本地防误连保持锁定', () => localGuard.engage());
           } else {
             await attempt('本地防误连释放', () => localGuard.release());
           }
-        } else if (!tun && localGuard.isEnabled()) {
+        } else if (!shutdown && !tun && localGuard.isEnabled()) {
           await attempt('本地防误连启用', () => localGuard.engage());
         }
       }
@@ -330,18 +342,52 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   let lastBypassRemediationAt = 0;
   session.remediateDirectBypass = async (findings = []) => {
     if (stopped || !Array.isArray(findings) || findings.length === 0) return { ok: false, skipped: true };
-    if (tun && tunReady()) return { ok: false, skipped: true };
+    const activeOrStarting = isProtectionActiveOrStarting();
+    if (tun && tunReady() && !activeOrStarting) return { ok: false, skipped: true };
     const now = Date.now();
-    if (now - lastBypassRemediationAt < 15_000) return { ok: false, skipped: true };
+    if (!activeOrStarting && now - lastBypassRemediationAt < 15_000) return { ok: false, skipped: true };
+    const first = findings[0];
+    const target = first?.remote ? `${first.remote}${first.port ? `:${first.port}` : ''}` : '公网地址';
+    if (activeOrStarting) {
+      const triggerVersion = session.intentVersion;
+      const sameBypassIntent = () => !stopped && triggerVersion === session.intentVersion;
+      releaseEpoch++;
+      session.cancelActiveWork?.();
+      let blockProxyErr = null;
+      const [engaged] = await Promise.all([
+        engageGuardSafely('检测到绕过直连', { preferCachedTargets: false, canEngage: sameBypassIntent }),
+        sameBypassIntent() ? Promise.resolve().then(() => localGuard?.blockProxy?.()).catch((err) => { blockProxyErr = err; }) : Promise.resolve(),
+        sameBypassIntent() ? Promise.resolve().then(() => onTunDropped?.()).catch(() => {}) : Promise.resolve(),
+      ]);
+      const stillSameIntent = sameBypassIntent();
+      let stopError = null;
+      if (stillSameIntent && (session.state.enabled || session.pending)) {
+        try {
+          const stoppedReport = await session.stop({ preserveIntent: false });
+          if (stoppedReport?.phase === 'restore_failed') {
+            stopError = new Error(stoppedReport.issues?.join('；') || '关闭保护放行未完成');
+          }
+        } catch (err) {
+          stopError = err;
+        }
+      }
+      if (sameBypassIntent()) {
+        if (stopError) {
+          session.event(`检测到 Claude 绕过代理直连（${target}），尝试中止保护失败：${stopError?.message || stopError}`);
+        } else if (engaged.ok && !engaged.skipped) {
+          const proxyNote = blockProxyErr ? `（代理阻断异常：${blockProxyErr?.message || blockProxyErr}）` : '';
+          session.event(`检测到 Claude 绕过代理直连（${target}），已关闭保护放行并重新合闸，尝试断开现有连接${proxyNote}`);
+        }
+      }
+      return engaged;
+    }
     lastBypassRemediationAt = now;
-    const canStillRemediate = () => !stopped && !(tun && tunReady()) && !session.state.enabled;
+    const canStillRemediate = () => !stopped && !(tun && tunReady()) && !isProtectionActiveOrStarting();
     const [engaged] = await Promise.all([
       engageGuardSafely('检测到绕过直连', { preferCachedTargets: false, canEngage: canStillRemediate }),
       canStillRemediate() ? localGuard?.blockProxy?.() : Promise.resolve(),
     ]);
     if (engaged.ok && !engaged.skipped && canStillRemediate()) {
-      const first = findings[0];
-      const target = first?.remote ? `${first.remote}${first.port ? `:${first.port}` : ''}` : '公网地址';
       session.event(`检测到 Claude 绕过代理直连（${target}），已重新合闸，并尝试断开现有连接`);
     }
     return engaged;
@@ -445,16 +491,19 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     return tunnelCheck;
   };
   session.suspendForSleep = async () => {
-    if (stopped || (!session.state.enabled && !session.desiredEnabled)) return session.report();
+    if (stopped || (!session.state.enabled && !session.desiredEnabled && session.state.phase !== 'starting')) return session.report();
     sleepSuspended = true;
+    releaseEpoch++;
+    session.cancelActiveWork?.();
     if (tun && session.desiredEnabled) {
       tunnelRecoveryVersion = session.intentVersion;
     }
     const [engaged] = await Promise.all([
       engageGuardSafely('系统休眠'),
       localGuard?.blockProxy?.(),
+      Promise.resolve().then(() => onTunDropped?.()).catch(() => {}),
     ]);
-    if (engaged.ok) {
+    if (engaged.ok && !engaged.skipped) {
       session.event('系统即将休眠，已提前合上防误连保护，唤醒后将在虚拟网卡就绪时自动恢复');
     }
     return session.report();
@@ -493,35 +542,113 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     return resumed;
   };
   session.triggerExitCircuitBreak = async (evaluation, { closeBrowser = false, stopSession = true } = {}) => {
-    const reason = evaluation?.reason || '检测到出口偏离锚点或命中中国大陆网段，已触发硬熔断。';
-    session.event(`出口硬熔断：${reason}`);
-    await recordExitCircuitBreak(stateDir, evaluation || { violation: 'drift', reason }).catch(() => {});
-    const tasks = [
-      engageGuardSafely('出口硬熔断'),
-      localGuard?.blockProxy?.(),
-      sessionMonitor?.recordCircuitBreak?.(evaluation || { violation: 'drift', reason })?.catch?.(() => {}),
-    ];
-    if (closeBrowser) {
-      tasks.push(runtime?.close?.().catch?.(() => {}));
+    circuitBreakInFlight++;
+    const myTriggerEpoch = ++circuitBreakEpoch;
+    circuitBreakActive = true;
+    try {
+      const reason = evaluation?.reason || '检测到出口偏离锚点或命中中国大陆网段，已触发硬熔断。';
+      session.event(`出口硬熔断：${reason}`);
+      releaseEpoch++;
+      if (stopSession) session.cancelActiveWork?.();
+      let persistFailed = false;
+      await recordCircuitBreak(stateDir, evaluation || { violation: 'drift', reason }).catch(() => {
+        persistFailed = true;
+        unpersistedCircuitBreak = true;
+      });
+      const tasks = [
+        engageGuardSafely('出口硬熔断'),
+        localGuard?.blockProxy?.(),
+        Promise.resolve().then(() => onTunDropped?.()).catch(() => {}),
+        sessionMonitor?.recordCircuitBreak?.(evaluation || { violation: 'drift', reason })?.catch?.(() => {}),
+      ];
+      if (closeBrowser) {
+        tasks.push(runtime?.close?.().catch?.(() => {}));
+      }
+      const [engaged] = await Promise.all(tasks);
+      if (!engaged.ok && engaged.skipped) {
+        const skippedIssue = '出口硬熔断时防误连合闸被跳过，请立即检查通道门禁状态。';
+        session.event(skippedIssue);
+        session.updateIssues([...(session.state.issues ?? []), skippedIssue]);
+      }
+      if (stopSession && (session.state.enabled || session.state.phase === 'starting')) {
+        await session.stop({ preserveIntent: false }).catch(() => {});
+      }
+      let policy;
+      try {
+        policy = await readPolicy(stateDir);
+      } catch (readErr) {
+        unpersistedCircuitBreak = true;
+        circuitBreakActive = true;
+        throw readErr;
+      }
+      if (persistFailed || !policy?.circuitBreak?.active) {
+        unpersistedCircuitBreak = true;
+      } else if (myTriggerEpoch === circuitBreakEpoch) {
+        unpersistedCircuitBreak = false;
+      }
+      if (circuitBreakInFlight === 1 && myTriggerEpoch === circuitBreakEpoch) {
+        circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
+      }
+      circuitBreakEpoch++;
+      return policy;
+    } finally {
+      if (circuitBreakInFlight === 1) circuitBreakEpoch++;
+      circuitBreakInFlight--;
     }
-    const [engaged] = await Promise.all(tasks);
-    if (!engaged.ok && engaged.skipped) {
-      const skippedIssue = '出口硬熔断时防误连合闸被跳过，请立即检查通道门禁状态。';
-      session.event(skippedIssue);
-      session.updateIssues([...(session.state.issues ?? []), skippedIssue]);
-    }
-    if (stopSession && session.state.enabled) {
-      await session.stop({ preserveIntent: false }).catch(() => {});
-    }
-    return readExitPolicy(stateDir);
   };
-  session.getExitPolicy = () => readExitPolicy(stateDir);
-  session.updateExitPolicy = (patch) => updateExitPolicySettings(stateDir, patch);
-  session.confirmExitAnchor = (exit) => confirmExitAnchor(stateDir, exit);
+  session.getExitPolicy = async () => {
+    const epochBefore = circuitBreakEpoch;
+    try {
+      const policy = await readPolicy(stateDir);
+      if (circuitBreakInFlight === 0 && epochBefore === circuitBreakEpoch) {
+        circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
+      }
+      return policy;
+    } catch (error) {
+      circuitBreakActive = true;
+      throw error;
+    }
+  };
+  session.updateExitPolicy = async (patch) => {
+    const epochBefore = circuitBreakEpoch;
+    const policy = await updateExitPolicySettings(stateDir, patch);
+    if (epochBefore === circuitBreakEpoch) {
+      circuitBreakEpoch++;
+      if (!policy?.circuitBreak?.active && patch?.circuitBreak && typeof patch.circuitBreak === 'object') {
+        unpersistedCircuitBreak = false;
+      }
+      if (circuitBreakInFlight === 0) {
+        circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
+      }
+    }
+    return policy;
+  };
+  session.confirmExitAnchor = async (exit) => {
+    const epochBefore = circuitBreakEpoch;
+    const policy = await confirmExitAnchor(stateDir, exit);
+    if (epochBefore === circuitBreakEpoch) {
+      circuitBreakEpoch++;
+      if (!policy?.circuitBreak?.active) {
+        unpersistedCircuitBreak = false;
+      }
+      if (circuitBreakInFlight === 0) {
+        circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
+      }
+    }
+    return policy;
+  };
+  session.isCircuitBreakActive = () => circuitBreakActive || circuitBreakInFlight > 0;
   session.refreshBrowser = report => {
     const remaining = session.report().issues.filter(issue => !browserIssues.includes(issue));
     browserIssues = browserErrors(report);
     session.updateIssues([...remaining, ...browserIssues]);
+  };
+  session.getGuardErrorVersion = () => guardErrorVersion;
+  session.clearGuardError = (expectedVersion = null) => {
+    if (expectedVersion === null || expectedVersion === guardErrorVersion) {
+      guardError = null;
+      guardErrorVersion++;
+    }
   };
   return session;
 }
