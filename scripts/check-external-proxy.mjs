@@ -36,7 +36,11 @@ test('custom loopback proxy overrides automatic discovery across new readers', a
 test('scan identifies both protocols on a mixed port without probing an external target', async t => {
   let authority;
   const server = net.createServer(socket => socket.once('data', bytes => {
-    if (bytes[0] === 5) return socket.end(Buffer.from([5, 0]));
+    if (bytes[0] === 5) {
+      socket.write(Buffer.from([5, 0]));
+      socket.once('data', () => socket.end(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0])));
+      return;
+    }
     authority = bytes.toString().split(' ')[1];
     socket.end('HTTP/1.1 200 Connection Established\r\n\r\n');
   }));

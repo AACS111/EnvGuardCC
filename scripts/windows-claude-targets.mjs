@@ -10,9 +10,9 @@ export async function windowsClaudeTargets({ env = process.env, home = homedir()
   const script = [
     '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
     "$ErrorActionPreference = 'Stop'",
-    'try { $p = @(Get-AppxPackage -Name Claude) } catch { $p = @() }',
+    'if (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue) { $p = @(Get-AppxPackage -Name Claude) } else { $p = @() }',
     "$rows = @($p | ForEach-Object { $exe = if ($_.InstallLocation) { Join-Path $_.InstallLocation 'app/Claude.exe' } else { '' }; @{ package = $_.PackageFamilyName; exe = if ($exe -and (Test-Path -LiteralPath $exe)) { $exe } else { '' } } })",
-    'try { $running = @(Get-Process -Name claude -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Path } catch { $null } } | Where-Object { $_ } | Sort-Object -Unique); foreach ($rp in $running) { $rows += @{ package = ""; exe = $rp } } } catch {}',
+    '$running = @(Get-Process | Where-Object { $_.ProcessName -ieq \'claude\' } | ForEach-Object { try { $_.Path } catch { $null } } | Where-Object { $_ } | Sort-Object -Unique); foreach ($rp in $running) { $rows += @{ package = ""; exe = $rp } }',
     'ConvertTo-Json -Compress -InputObject @($rows)',
   ].join('; ');
   let rows;

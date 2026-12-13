@@ -126,6 +126,9 @@ export function parseNotionPageChunk(payload, pageId) {
     throw new Error('table-not-found');
   }
 
+  if (tableBlock.content.some((rowId) => !blocks.has(rowId))) {
+    throw new Error('invalid-payload');
+  }
   const rowBlocks = tableBlock.content
     .map((rowId) => ({ id: rowId, block: blocks.get(rowId) }))
     .filter((entry) => entry.block?.type === 'table_row');
@@ -206,26 +209,6 @@ function fetchViaTransport(source, payload, timeoutMs) {
   });
 }
 
-async function fetchDirect(source, payload, timeoutMs) {
-  const response = await fetch(source.endpoint, {
-    method: 'POST',
-    signal: AbortSignal.timeout(timeoutMs),
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-      'User-Agent': 'EnvGuardCC-Subscription-Sync/1.0',
-    },
-    body: payload,
-  });
-  if (response.status !== 200) {
-    throw new Error([403, 429].includes(response.status) ? 'rate-limit' : 'network');
-  }
-  const text = await response.text();
-  if (Buffer.byteLength(text, 'utf8') > maxResponseBytes) throw new Error('invalid-payload');
-  try { return JSON.parse(text); }
-  catch { throw new Error('invalid-payload'); }
-}
-
 async function fetchNotionPageChunk(source, timeoutMs = 10000) {
   const payload = JSON.stringify({
     pageId: source.pageId,
@@ -234,12 +217,7 @@ async function fetchNotionPageChunk(source, timeoutMs = 10000) {
     chunkNumber: 0,
     verticalColumns: false,
   });
-  try {
-    return await fetchViaTransport(source, payload, timeoutMs);
-  } catch (error) {
-    if (error?.message !== 'network') throw error;
-    return fetchDirect(source, payload, timeoutMs);
-  }
+  return fetchViaTransport(source, payload, timeoutMs);
 }
 
 function errorMessageFor(code) {
@@ -283,7 +261,7 @@ export function createSubscriptionLoader({
         status: 'error',
         stale: false,
         checkedAt,
-        sourceUrl: typeof sourceUrl === 'string' ? sourceUrl : null,
+        sourceUrl: null,
         pageTitle: null,
         lastEditedAt: null,
         groups: [],

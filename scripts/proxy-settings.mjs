@@ -21,7 +21,7 @@ export function maskProxyAddress(raw) {
     const url = typeof raw === 'string' ? new URL(raw) : raw;
     const base = proxyAddress(url);
     if (!url.username && !url.password) return base;
-    const user = url.username ? `${safeDecodeCredential(url.username)}:` : '';
+    const user = url.username ? `${safeDecodeCredential(url.username)}:` : ':';
     return `${url.protocol}//${user}***@${url.host}`;
   } catch {
     return '';
@@ -51,11 +51,15 @@ function normalize(settings) {
   if (!['http:', 'https:', 'socks5:'].includes(url.protocol) || !url.hostname || !Number.isInteger(port) || port < 1 || port > 65535 || !['', '/'].includes(url.pathname) || url.search || url.hash) {
     throw new Error('仅支持 HTTP、HTTPS 或 SOCKS5 代理地址（格式：protocol://[user:pass@]host:port）。');
   }
-  if (safeDecodeCredential(url.password) === '***') {
-    throw new Error('请填写完整的代理密码，不能直接提交脱敏占位符 ***。');
+  if (safeDecodeCredential(url.password) === '***' || safeDecodeCredential(url.username) === '***') {
+    throw new Error('请填写完整的代理凭据，不能直接提交脱敏占位符 ***。');
   }
   const auth = url.username || url.password ? `${url.username}${url.password ? `:${url.password}` : ''}@` : '';
-  return { mode: 'custom', address: `${url.protocol}//${auth}${url.host}` };
+  const normalized = `${url.protocol}//${auth}${url.host}`;
+  if (normalized.length > 512) {
+    throw new Error('代理地址编码后超过长度限制（最多 512 字符）。');
+  }
+  return { mode: 'custom', address: normalized };
 }
 
 export function readProxySettings(stateDir = process.env.CHECKCC_STATE_DIR || defaultProxyStateDir) {
