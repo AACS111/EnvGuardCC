@@ -1,4 +1,4 @@
-import { readFile, writeFile, mkdir, access } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, access, rm } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -18,6 +18,7 @@ export async function buildTimezoneService(destination = path.join(root, 'node_m
     }
   } catch { /* Build missing or changed sources. */ }
   await mkdir(destination, { recursive: true });
+  await rm(path.join(destination, 'build-id'), { force: true });
   const common = ['-swift-version', '5', '-parse-as-library', '-O', '-target', `${process.arch === 'arm64' ? 'arm64' : 'x86_64'}-apple-macos13.0`, path.join(source, 'Shared.swift'), path.join(source, 'GuardHosts.swift')];
   const bridge = path.join(destination, 'bridge');
   const daemon = path.join(destination, 'daemon');

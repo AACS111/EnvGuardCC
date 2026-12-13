@@ -72,19 +72,28 @@ if (!process.env.CHECKCC_DESKTOP_USER_DATA) throw new Error('缺少桌面用户�
 process.env.CHECKCC_STATE_DIR ||= path.join(process.env.CHECKCC_DESKTOP_USER_DATA, 'state');
 process.env.CHECKCC_NODE_EXECUTABLE = process.execPath;
 let helper, gateway, site, settings, powerTimer, stopping, servicesReady, resetPending = false, lastResetPreview = null;
-let queue = Promise.resolve(), shutdownRequested = false, exiting = false;
+let queue = Promise.resolve(), powerQueue = Promise.resolve(), shutdownPromise = null, shutdownRestored = false, startupServicesCompleted = false, servicesRunning = false, exiting = false;
+const activeWrites = new Set();
 let finishStartup;
 const startupFinished = new Promise(resolve => { finishStartup = resolve; });
 let login = { openAtLogin: false, status: null };
 const protocol = createProtocol({ input: process.stdin, output: process.stdout,
   dispatch: (method, params) => {
-    if (method === 'shutdown') shutdownRequested = true;
+    if (method === 'shutdown') {
+      return startupFinished.then(() => dispatch(method, params));
+    }
+    if (method === 'powerSuspend' || method === 'powerWake') {
+      const nextPower = powerQueue.then(() => startupFinished).then(() => dispatch(method, params));
+      powerQueue = nextPower.catch(() => {});
+      return nextPower;
+    }
     const next = queue.then(() => startupFinished).then(() => dispatch(method, params));
     queue = next.catch(() => {});
     return next;
   }, onDisconnect: () => orphaned(),
 });
 const native = (method, params) => protocol.request(method, params);
+const safeReadLogin = () => native('get_login').catch(error => ({ openAtLogin: false, status: error?.message || 'unavailable' }));
 const store = createDesktopSettings({ userData: process.env.CHECKCC_DESKTOP_USER_DATA, app: {
   isPackaged: !devURL,
   getLoginItemSettings: () => login,
@@ -114,10 +123,13 @@ async function close() {
   // 启动中的后台任务会在下一个检查点看到 stopping 后退出；这里不等待它，
   // 否则退出会被内核/TUN 启动拖住几十秒。
   void servicesReady?.catch(() => {});
-  stopping = closeRuntime().catch(error => { stopping = null; throw error; });
+  stopping = (async () => {
+    if (activeWrites.size) await Promise.allSettled([...activeWrites]);
+    return await closeRuntime();
+  })().catch(error => { stopping = null; throw error; });
   return stopping;
 }
-function orphaned() { exitAfterRestore(shutdownRequested ? 0 : 1, '宿主连接已断开'); }
+function orphaned() { exitAfterRestore(shutdownRestored ? 0 : 1, '宿主连接已断开'); }
 // 崩溃与断管同样必须先恢复用户配置：不恢复会把 Claude 代理指向已经死掉的端口。
 function exitAfterRestore(code, reason, detail) {
   if (exiting) return;
@@ -125,12 +137,11 @@ function exitAfterRestore(code, reason, detail) {
   console.error(`[desktop] ${reason}，开始恢复配置（退出码 ${code}）。`);
   if (detail) console.error(detail);
   // 恢复可能被内核/TUN 拖住；超时也要退出，否则会留下父进程已不在的僵尸后台。
-  const watchdog = setTimeout(() => { console.error('[desktop] 恢复超时，强制退出。'); process.exit(code); }, 60000);
+  const watchdog = setTimeout(() => { console.error('[desktop] 恢复超时，强制退出。'); process.exit(1); }, 60000);
   void (async () => {
     try {
       await startupFinished;
       await close();
-      code = shutdownRequested ? 0 : code;
       console.error('[desktop] 配置恢复完成。');
     }
     catch (error) { code = 1; console.error('[desktop] 恢复未完成，原始备份已保留：', error.message); }
@@ -139,8 +150,28 @@ function exitAfterRestore(code, reason, detail) {
 }
 process.on('uncaughtException', error => exitAfterRestore(1, '未捕获异常', describe(error)));
 process.on('unhandledRejection', reason => exitAfterRestore(1, '未处理的 Promise 拒绝', describe(reason)));
+function trackWrite(promise) {
+  activeWrites.add(promise);
+  return promise.finally(() => { activeWrites.delete(promise); });
+}
 async function dispatch(method, params) {
-  if (method === 'shutdown') { await close(); return { restored: true }; }
+  if (method === 'shutdown') {
+    if (!shutdownPromise) {
+      shutdownPromise = (async () => {
+        try {
+          await close();
+          shutdownRestored = true;
+          return { restored: true };
+        } catch (error) {
+          if (!startupServicesCompleted && !servicesRunning && !stopping) {
+            servicesReady = startServices().catch(err => console.error('[desktop] 后台启动未完成：', err.message));
+          }
+          throw error;
+        }
+      })().finally(() => { shutdownPromise = null; });
+    }
+    return shutdownPromise;
+  }
   if (stopping) throw new Error('应用正在退出。');
   if (method === 'powerSuspend' || method === 'powerWake') {
     if (!helper?.url) return { ok: false };
@@ -153,10 +184,11 @@ async function dispatch(method, params) {
     });
     return { ok: res.ok };
   }
-  if (method === 'getSettings') { if (!devURL) login = await native('get_login'); return store.get(); }
+  if (method === 'getSettings') { if (!devURL) login = await safeReadLogin(); return store.get(); }
   if (method === 'updateSettings') {
-    if (!devURL) login = await native('get_login');
-    settings = await store.update(params); return settings;
+    if (!devURL) login = await safeReadLogin();
+    if (stopping) throw new Error('应用正在退出。');
+    settings = await trackWrite(store.update(params)); return settings;
   }
   if (method === 'previewResetClaude') {
     if (resetPending) return { error: '正在执行完全清理，请稍后重试。' };
@@ -195,11 +227,11 @@ async function dispatch(method, params) {
       }
       const cached = lastResetPreview.plan;
       const effectiveScope = {
-        browser: scope ? scope.browser !== false : true,
-        claudeDesktop: scope ? scope.claudeDesktop !== false : true,
-        claudeCode: scope ? scope.claudeCode !== false : true,
-        resetMsixApp: Boolean(scope?.resetMsixApp),
-        wslClaudeCode: Boolean(scope?.wslClaudeCode),
+        browser: scope ? scope.browser === true : true,
+        claudeDesktop: scope ? scope.claudeDesktop === true : true,
+        claudeCode: scope ? scope.claudeCode === true : true,
+        resetMsixApp: scope?.resetMsixApp === true,
+        wslClaudeCode: scope?.wslClaudeCode === true,
       };
       const msixSelected = effectiveScope.resetMsixApp && Boolean(cached.msixResetAvailable);
       const selectedWslDistros = effectiveScope.wslClaudeCode ? (cached.wslDistros || []) : [];
@@ -247,21 +279,25 @@ async function dispatch(method, params) {
       if (!await native('confirm_reset', { paths: plan.summaryLines })) return { cancelled: true };
       expectedPlan = plan;
     }
-    const result = await reset.reset(expectedPlan);
-    lastResetPreview = null;
-    // 清理完成后同步清空旧监测黑匣子，避免切新号后旧账号哈希/告警残留在复盘报告中
-    try {
-      if (helper?.url) {
-        await fetch(helper.url + '/session-monitor/reset', {
-          method: 'POST',
-          headers: { ...headers, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ reason: 'claude_reset' }),
-          signal: AbortSignal.timeout(4000),
-        }).catch(() => {});
+    if (stopping) return { error: '应用正在退出。', cleared: [] };
+    const result = await trackWrite((async () => {
+      const resetResult = await reset.reset(expectedPlan);
+      lastResetPreview = null;
+      // 清理完成后同步清空旧监测黑匣子，避免切新号后旧账号哈希/告警残留在复盘报告中
+      try {
+        if (helper?.url) {
+          await fetch(helper.url + '/session-monitor/reset', {
+            method: 'POST',
+            headers: { ...headers, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reason: 'claude_reset' }),
+            signal: AbortSignal.timeout(4000),
+          }).catch(() => {});
+        }
+      } catch {
+        // 监测重置失败不影响主清理结果
       }
-    } catch {
-      // 监测重置失败不影响主清理结果
-    }
+      return resetResult;
+    })());
     const msixFallback = result.msixReset?.attempted && !result.msixReset?.succeeded;
     const message = msixFallback
       ? '已完成常规 Claude 数据清理；MSIX 应用自动重置未成功，已保留下方手动重置提示。'
@@ -271,7 +307,7 @@ async function dispatch(method, params) {
   finally { resetPending = false; }
 }
 try {
-  if (!devURL) login = await native('get_login');
+  if (!devURL) login = await safeReadLogin();
   settings = await store.load();
   const { createGateway } = await import('../scripts/claude-gateway.mjs');
   let tunReadyFn = () => false;
@@ -322,6 +358,8 @@ try {
 
 // 「应用启动保护」放在窗口之后执行；出错只记录真实原因，页面会按时轮询到。
 async function startServices() {
+  if (servicesRunning) return;
+  servicesRunning = true;
   let powerInFlight = false;
   let lastPowerEnabled = null;
   const syncPower = () => {
@@ -342,10 +380,14 @@ async function startServices() {
     await startDesktopServices({ autoStartProtection: settings.autoStartProtection,
       stopping: () => stopping, configureProtection: applyStartupProtection });
   } finally {
-    if (!stopping && !powerTimer) {
-      syncPower();
-      powerTimer = setInterval(syncPower, 2500);
-      powerTimer.unref();
+    servicesRunning = false;
+    if (!stopping) {
+      startupServicesCompleted = true;
+      if (!powerTimer) {
+        syncPower();
+        powerTimer = setInterval(syncPower, 2500);
+        powerTimer.unref();
+      }
     }
   }
 }

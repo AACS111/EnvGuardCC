@@ -1,6 +1,7 @@
 ; electron-builder derives this GUID from the unchanged application identifier.
 ; UUID v5(appId, 50e065bc-3134-11e6-9bab-38c9862bdaf3), electron-builder 26.
 !define LEGACY_APP_GUID "a59cf393-cb32-55c4-b272-b654f2337b89"
+Var LegacyElectronDir
 
 ; PROCESSENTRY32W layout follows the installer process's pointer width.
 !if ${NSIS_PTR_SIZE} > 4
@@ -69,17 +70,34 @@
   !insertmacro ENVGUARD_REQUIRE_EXIT
 !macroend
 
+!macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+    SetShellVarContext current
+    RMDir /r "$APPDATA\CheckCC"
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   !insertmacro ENVGUARD_REQUIRE_EXIT
+  StrCpy $LegacyElectronDir ""
+  Push $R3
   ReadRegStr $R3 HKCU "Software\${LEGACY_APP_GUID}" "InstallLocation"
+  ClearErrors
   ${If} $R3 != ""
     MessageBox MB_OKCANCEL|MB_ICONINFORMATION "检测到 Electron 旧版，将在原目录升级：$R3。请先从托盘退出旧版并等待配置恢复。" /SD IDOK IDOK +2
     Abort
+    StrCpy $LegacyElectronDir $R3
     StrCpy $INSTDIR $R3
     SetOutPath $INSTDIR
   ${EndIf}
-  ; Clean only known Electron files in a verified legacy installation.
-  ${If} $R3 != ""
+  Pop $R3
+!macroend
+
+!macro NSIS_HOOK_POSTINSTALL
+  ; Clean legacy Electron files only in a registry-verified legacy install directory.
+  ${If} $LegacyElectronDir != ""
+  ${AndIf} $INSTDIR == $LegacyElectronDir
   ${AndIf} ${FileExists} "$INSTDIR\resources\app\package.json"
   ${AndIf} ${FileExists} "$INSTDIR\chrome_100_percent.pak"
     Delete "$INSTDIR\chrome_100_percent.pak"
@@ -100,12 +118,12 @@
     Delete "$INSTDIR\LICENSE.electron.txt"
     Delete "$INSTDIR\LICENSES.chromium.html"
     Delete "$INSTDIR\version"
+    Delete "$INSTDIR\resources\elevate.exe"
+    Delete "$INSTDIR\resources\app-update.yml"
     RMDir /r "$INSTDIR\resources\app"
+    RMDir "$INSTDIR\resources"
     RMDir /r "$INSTDIR\locales"
   ${EndIf}
-!macroend
-
-!macro NSIS_HOOK_POSTINSTALL
   ; The new uninstaller owns the replaced installation; preserve all user data.
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_APP_GUID}"
   DeleteRegKey HKCU "Software\${LEGACY_APP_GUID}"
