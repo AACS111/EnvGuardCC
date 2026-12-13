@@ -14,8 +14,8 @@ let installedPlist = "/Library/LaunchDaemons/" + serviceName + ".plist"
 }
 
 func validZone(_ zone: String) -> Bool {
-    guard zone.utf8.count <= 128, !zone.contains(".."),
-          zone.range(of: "^[A-Za-z][A-Za-z0-9_+/\\-]*$", options: .regularExpression) != nil,
+    guard zone.utf8.count <= 128, !zone.contains(".."), !zone.contains("\n"), !zone.contains("\r"),
+          zone.range(of: "\\A[A-Za-z][A-Za-z0-9_+/\\-]*\\z", options: .regularExpression) == zone.startIndex..<zone.endIndex,
           TimeZone(identifier: zone) != nil else { return false }
     let root = URL(fileURLWithPath: "/var/db/timezone/zoneinfo").resolvingSymlinksInPath().path
     let file = URL(fileURLWithPath: root).appendingPathComponent(zone).resolvingSymlinksInPath().path
