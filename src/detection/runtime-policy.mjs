@@ -110,7 +110,10 @@ export function installRuntimePolicy(nextPolicy) {
         return new Proxy(data, { get(target, key, receiver) {
           if (key === "platform") return platform;
           if (key === "getHighEntropyValues") return async (hints) => ({ ...await target.getHighEntropyValues(hints), platform });
-          return Reflect.get(target, key, receiver);
+          if (key === "toJSON") return () => ({ ...(typeof target.toJSON === "function" ? target.toJSON() : { brands: target.brands, mobile: target.mobile }), platform });
+          if (key === "valueOf") return () => receiver;
+          const value = Reflect.get(target, key, target);
+          return typeof value === "function" ? value.bind(target) : value;
         } });
       } });
     }

@@ -97,7 +97,7 @@ export function buildClashOverrideRules({ targetGroup } = {}) {
   const yaml = [
     '# EnvGuardCC: Block UDP/443 (QUIC) before pinning Claude domains to prevent IP/exit splits.',
     'rules:',
-    ...rules.map((rule) => `  - ${rule}`),
+    ...rules.map((rule) => `  - ${JSON.stringify(rule)}`),
   ].join('\n');
 
   const serializedRules = rules.map((rule) => `    ${JSON.stringify(rule)},`).join('\n');
