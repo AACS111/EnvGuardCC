@@ -1,7 +1,4 @@
-// 会话级提权本地防误连工作进程（Windows）：
-// 通过一次 UAC 启动后常驻本机回环随机端口，仅接受经 256-bit 随机令牌认证的固定操作
-// （写入受管 hosts 与更新 EnvGuardCC-LocalGuard-* 防火墙规则），避免每次启停保护重复弹窗；
-// 同时监听父进程存活，父进程异常退出时自动清理 hosts 区块与防火墙规则并退出。
+// Hosts and firewall operations for the Windows guard service.
 
 import http from 'node:http';
 import { execFile } from 'node:child_process';
@@ -67,8 +64,15 @@ export async function writeHostsFile(file, content, { platform = process.platfor
 const MAX_BODY_BYTES = 512 * 1024;
 const PARENT_POLL_MS = 2000;
 const DEFAULT_WINDOWS_HOSTS_PATH = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts');
-const SAFE_INFO_FILE_PATTERN = /^guard-worker-[a-f0-9-]+\.info\.json$/i;
 const SAFE_DOMAIN_PATTERN = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i;
+
+function validateServicePrograms(programs) {
+  if (!Array.isArray(programs) || programs.length > 256 || programs.some(program =>
+    typeof program !== 'string' || program.length >= 512 ||
+    !/^[a-z]:\\[^<>:"|?*\u0000-\u001f\u2018-\u201b]+\.exe$/iu.test(program))) {
+    throw new Error('防误连仅接受本地 Windows 可执行文件路径。');
+  }
+}
 
 function extractValidatedGuardDomains(hostsContent) {
   if (typeof hostsContent !== 'string') return null;
@@ -87,13 +91,6 @@ function extractValidatedGuardDomains(hostsContent) {
     domains.add(match[1].toLowerCase());
   }
   return [...domains];
-}
-
-export function isAllowedWorkerInfoFile(configPath, infoFile) {
-  if (typeof configPath !== 'string' || typeof infoFile !== 'string' || !infoFile) return false;
-  const resolvedConfigDir = path.resolve(path.dirname(configPath));
-  const resolvedInfo = path.resolve(infoFile);
-  return path.dirname(resolvedInfo) === resolvedConfigDir && SAFE_INFO_FILE_PATTERN.test(path.basename(resolvedInfo));
 }
 
 function sanitizePrograms(list) {
@@ -322,6 +319,11 @@ export function createGuardWorkerServer({
     }
   }
 
+  function setExitLock(lockOnExit) {
+    if (typeof lockOnExit !== 'boolean') throw new Error('退出锁定必须是布尔值。');
+    return serialize(() => { keepLockedOnParentExit = lockOnExit; });
+  }
+
   const server = http.createServer(async (req, res) => {
     const send = (status, data) => {
       if (res.destroyed || res.writableEnded) return;
@@ -357,10 +359,7 @@ export function createGuardWorkerServer({
         const { lockOnExit } = await readJsonBody(req);
         if (typeof lockOnExit !== 'boolean') return send(400, { error: '退出锁定必须是布尔值。' });
         if (closing) return send(503, { error: '工作进程正在关闭。' });
-        await serialize(() => {
-          if (closing) throw Object.assign(new Error('工作进程正在关闭。'), { statusCode: 503 });
-          keepLockedOnParentExit = lockOnExit;
-        });
+        await setExitLock(lockOnExit);
         return send(200, { ok: true });
       } catch (error) {
         return send(error?.statusCode === 503 ? 503 : 400, { error: error?.message || '无法更新退出锁定。' });
@@ -438,6 +437,10 @@ export function createGuardWorkerServer({
 
   return {
     server,
+    apply: body => serialize(() => applyOperation(body)),
+    setExitLock,
+    readFirewallDrops,
+    onClientExit: () => serialize(() => keepLockedOnParentExit ? engageOnParentCrash() : releaseAllSafe()),
     async listen(port = 0) {
       await new Promise((resolve, reject) => {
         server.once('error', reject);
@@ -455,38 +458,75 @@ export function createGuardWorkerServer({
   };
 }
 
-async function runCli() {
-  const configIndex = process.argv.indexOf('--config');
-  const configPath = configIndex >= 0 ? process.argv[configIndex + 1] : null;
-  if (!configPath) {
-    process.stderr.write('[local-guard-worker] 缺少 --config 参数。\n');
-    process.exit(2);
-  }
-  const raw = await readFile(configPath, 'utf8');
-  await rm(configPath, { force: true }).catch(() => {});
-  const config = JSON.parse(raw);
-  const { token, parentPid, infoFile } = config;
-  // 提权工作进程固定操作 Windows 系统 hosts，绝不信任非提权配置文件传入的任意路径。
-  const worker = createGuardWorkerServer({
-    token,
-    hostsPath: DEFAULT_WINDOWS_HOSTS_PATH,
-    parentPid,
-    lockOnExit: config.lockOnExit === true,
-    onShutdown: () => process.exit(0),
-  });
-  const { port } = await worker.listen(0);
-  if (infoFile) {
-    if (!isAllowedWorkerInfoFile(configPath, infoFile)) {
-      await worker.close();
-      throw new Error('非法的 infoFile 路径，已拒绝写入。');
+// SCM owns the privileged process. The native host connects this stream only
+// after Windows has authenticated the client on a local named pipe.
+export async function runGuardServiceSession({ input, send, guard }) {
+  let pending = '';
+  let touched = false;
+  let detached = false;
+  input.setEncoding('utf8');
+  try {
+    for await (const chunk of input) {
+      pending += chunk;
+      let newline;
+      while ((newline = pending.indexOf('\n')) !== -1) {
+        const line = pending.slice(0, newline);
+        pending = pending.slice(newline + 1);
+        if (Buffer.byteLength(line) > MAX_BODY_BYTES) throw new Error('防误连请求过大。');
+        const { id, method, params } = JSON.parse(line);
+        if (!Number.isSafeInteger(id)) throw new Error('无效的防误连请求编号。');
+        try {
+          let result = null;
+          switch (method) {
+            case 'health': result = { version: 1 }; break;
+            case 'apply':
+              validateServicePrograms(params.programs);
+              validateServicePrograms(params.quicPrograms);
+              if (params.tunPrograms !== null) validateServicePrograms(params.tunPrograms);
+              touched = true;
+              await guard.apply(params);
+              break;
+            case 'exit-lock': await guard.setExitLock(params.lockOnExit); break;
+            case 'firewall-drops': {
+              const sinceMs = Number.isSafeInteger(params?.sinceMs) ? Math.max(0, params.sinceMs) : 0;
+              result = await guard.readFirewallDrops({ sinceMs });
+              break;
+            }
+            case 'detach': detached = true; break;
+            default: throw new Error('不支持的防误连服务操作。');
+          }
+          await send({ id, result });
+          if (detached) return;
+        } catch (error) {
+          await send({ id, error: error.message });
+        }
+      }
+      if (Buffer.byteLength(pending) > MAX_BODY_BYTES) throw new Error('防误连请求过大。');
     }
-    await writeFile(infoFile, JSON.stringify({ port, pid: process.pid }), { mode: 0o600 });
+  } finally {
+    if (touched && !detached) await guard.onClientExit();
   }
-  const shutdownNow = () => {
-    void worker.close().finally(() => process.exit(0));
-  };
-  process.on('SIGINT', shutdownNow);
-  process.on('SIGTERM', shutdownNow);
+}
+
+async function runCli() {
+  if (process.argv[2] === '--service-cleanup') {
+    const guard = createGuardWorkerServer({ token: '0'.repeat(64), hostsPath: DEFAULT_WINDOWS_HOSTS_PATH });
+    await guard.apply({ action: 'release', hostsContent: '' });
+    return;
+  }
+  if (process.argv[2] === '--service-session') {
+    const guard = createGuardWorkerServer({ token: '0'.repeat(64), hostsPath: DEFAULT_WINDOWS_HOSTS_PATH });
+    process.stdout.on('error', () => {});
+    await runGuardServiceSession({
+      input: process.stdin,
+      guard,
+      send: result => new Promise((resolve, reject) => {
+        process.stdout.write(JSON.stringify(result) + '\n', error => error ? reject(error) : resolve());
+      }),
+    });
+    return;
+  }
+  throw new Error('未知的 Windows 防误连服务操作。');
 }
 
 if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {

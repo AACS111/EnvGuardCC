@@ -2,15 +2,11 @@
 // 未开启环境防护时，通过受管 hosts 区块 + Windows 防火墙出站规则（按 Claude.exe 路径）
 // 阻止本机直连或 TUN 下的 Claude 误连；开启保护时仅允许经已验证的 TUN 出站。
 
-import http from 'node:http';
-import { execFile, spawn } from 'node:child_process';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { windowsClaudeTargets } from './windows-claude-targets.mjs';
 import { windowsSystemExecutable } from './windows-timezone.mjs';
 import { DEFAULT_GUARD_SITES, readGuardSitesSync, resolveGuardHostsDomains } from './guard-sites.mjs';
@@ -18,9 +14,8 @@ import { applyHostsGuardWithService } from './timezone-service.mjs';
 import { detectInstalledBrowsers, loadBrowserPreference, pickBrowser } from './browser-catalog.mjs';
 import { readWindowsFirewallDrops } from './session-monitor.mjs';
 import { PROBE_TARGETS, TUN_PATTERN } from './windows-tun.mjs';
+import { createWindowsGuardServiceClient } from './windows-guard-service.mjs';
 
-const execFileAsync = promisify(execFile);
-const WORKER_SCRIPT = fileURLToPath(new URL('./local-guard-worker.mjs', import.meta.url));
 
 export const GUARD_START_MARKER = '# >>> EnvGuardCC Local Guard START';
 export const GUARD_END_MARKER = '# <<< EnvGuardCC Local Guard END';
@@ -174,13 +169,13 @@ function normalizeProgramList(programs, platform = process.platform) {
 }
 
 const FIREWALL_LOG_ENABLE_LINES = [
-  '$egccLogBackup = Join-Path $env:ProgramData "EnvGuardCC\\firewall-log-backup.json"',
+  '$egccLogBackup = if ($env:ENVGUARD_GUARD_STATE) { Join-Path $env:ENVGUARD_GUARD_STATE "firewall-log-backup.json" } else { Join-Path $env:ProgramData "EnvGuardCC\\firewall-log-backup.json" }',
   'if (-not (Test-Path $egccLogBackup)) { try { New-Item -ItemType Directory -Force -Path (Split-Path $egccLogBackup) | Out-Null; $egccProfiles = @(Get-NetFirewallProfile -Profile Domain,Public,Private -ErrorAction SilentlyContinue | ForEach-Object { @{ Name = $_.Name; LogBlocked = $_.LogBlocked.ToString() } }); if ($egccProfiles.Count -gt 0) { ConvertTo-Json -InputObject $egccProfiles -Compress | Set-Content -Path $egccLogBackup -Encoding UTF8 } } catch {} }',
   'Set-NetFirewallProfile -Profile Domain,Public,Private -LogBlocked True -ErrorAction SilentlyContinue',
 ];
 
 const FIREWALL_LOG_RESTORE_LINES = [
-  '$egccLogBackup = Join-Path $env:ProgramData "EnvGuardCC\\firewall-log-backup.json"',
+  '$egccLogBackup = if ($env:ENVGUARD_GUARD_STATE) { Join-Path $env:ENVGUARD_GUARD_STATE "firewall-log-backup.json" } else { Join-Path $env:ProgramData "EnvGuardCC\\firewall-log-backup.json" }',
   'if (Test-Path $egccLogBackup) { try { $egccSaved = Get-Content -Path $egccLogBackup -Raw -Encoding UTF8 | ConvertFrom-Json; foreach ($p in @($egccSaved)) { if ($p.Name -and $p.LogBlocked) { Set-NetFirewallProfile -Name $p.Name -LogBlocked $p.LogBlocked -ErrorAction SilentlyContinue } }; Remove-Item -Path $egccLogBackup -Force -ErrorAction SilentlyContinue } catch {} }',
 ];
 
@@ -484,79 +479,6 @@ export async function runPowerShellScriptViaStdin(
   });
 }
 
-async function isWindowsElevated(exec = execFileAsync) {
-  try {
-    const { stdout } = await exec(
-      windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe'),
-      ['-NoProfile', '-NonInteractive', '-Command', '([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)'],
-      { windowsHide: true, timeout: 8000 }
-    );
-    return stdout.trim().toLowerCase() === 'true';
-  } catch {
-    return false;
-  }
-}
-
-async function runWindowsGuardScriptDirect(scriptContent, { exec = execFileAsync } = {}) {
-  if (exec === execFileAsync) {
-    await runPowerShellScriptViaStdin(scriptContent, {
-      timeout: 30000,
-      actionLabel: '执行本地防误连系统操作',
-      timeoutMessage: '执行本地防误连系统操作超时，请重试。',
-    });
-    return;
-  }
-  const scriptPath = path.join(tmpdir(), `envguard-local-guard-${randomUUID()}.ps1`);
-  await writeFile(scriptPath, '\ufeff' + scriptContent, 'utf8');
-  const psExe = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
-  try {
-    await exec(psExe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
-      windowsHide: true,
-      timeout: 30000,
-    });
-  } catch (error) {
-    throw new Error(formatPowerShellExecError(error, {
-      actionLabel: '执行本地防误连系统操作',
-      timeoutMessage: '执行本地防误连系统操作超时，请重试。',
-    }));
-  } finally {
-    await rm(scriptPath, { force: true }).catch(() => {});
-  }
-}
-
-function loopbackRequest({ port, method = 'GET', urlPath, headers = {}, body = null, timeoutMs = 15000 }) {
-  return new Promise((resolve, reject) => {
-    const payload = body === null ? null : Buffer.from(JSON.stringify(body), 'utf8');
-    const req = http.request(
-      {
-        host: '127.0.0.1',
-        port,
-        method,
-        path: urlPath,
-        headers: {
-          ...headers,
-          ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': String(payload.length) } : {}),
-        },
-        agent: false,
-      },
-      (res) => {
-        let text = '';
-        res.setEncoding('utf8');
-        res.on('data', (chunk) => { text += chunk; });
-        res.on('end', () => {
-          let json = null;
-          try { json = text ? JSON.parse(text) : null; } catch { json = null; }
-          resolve({ status: res.statusCode || 0, ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300, json, text });
-        });
-      }
-    );
-    req.setTimeout(timeoutMs, () => req.destroy(new Error('Loopback request timed out')));
-    req.once('error', reject);
-    if (payload) req.write(payload);
-    req.end();
-  });
-}
-
 function cleanPowerShellMessage(value) {
   return String(value ?? '')
     .replace(/<Objs[\s\S]*?<\/Objs>/g, ' ')
@@ -678,384 +600,6 @@ export function formatPowerShellExecError(error, {
   return `${actionLabel}失败。`;
 }
 
-export function createWindowsGuardWorkerClient({
-  stateDir,
-  hostsPath,
-  nodePath = process.execPath,
-  workerScript = WORKER_SCRIPT,
-  exec = execFileAsync,
-  checkElevated = () => isWindowsElevated(exec),
-  readText = (file) => readFile(file, 'utf8'),
-  requestImpl = loopbackRequest,
-  parentPid = process.pid,
-  getLockOnExit = () => false,
-} = {}) {
-  let session = null;
-  let starting = null;
-  let elevatedCached = null;
-
-  async function isElevated() {
-    if (elevatedCached === null) {
-      elevatedCached = await checkElevated();
-    }
-    return elevatedCached;
-  }
-
-  async function pingStatus(current) {
-    if (!current) return 'dead';
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const response = await requestImpl({
-          port: current.port,
-          method: 'GET',
-          urlPath: '/health',
-          headers: { 'X-EnvGuard-Worker-Token': current.token },
-          timeoutMs: 1500,
-        });
-        return response.ok ? 'alive' : 'dead';
-      } catch (error) {
-        const errCode = String(error?.code || '');
-        const errMsg = String(error?.message || '');
-        const isTransient = errCode === 'ETIMEDOUT'
-          || errCode === 'ECONNRESET'
-          || errCode === 'EPIPE'
-          || error?.name === 'TimeoutError'
-          || /timed out|超时|ETIMEDOUT|ECONNRESET|EPIPE|TimeoutError/i.test(`${errCode} ${errMsg}`);
-        if (!isTransient) return 'dead';
-        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-    }
-    return 'timeout';
-  }
-
-  async function ping(current) {
-    return (await pingStatus(current)) === 'alive';
-  }
-
-  async function spawnWorker() {
-    const workDir = stateDir || tmpdir();
-    await mkdir(workDir, { recursive: true });
-    const id = randomUUID();
-    const token = randomBytes(32).toString('hex');
-    const configPath = path.join(workDir, `guard-worker-${id}.config.json`);
-    const infoFile = path.join(workDir, `guard-worker-${id}.info.json`);
-    await writeFile(configPath, JSON.stringify({ token, hostsPath, parentPid, infoFile, lockOnExit: Boolean(getLockOnExit?.()) }), { mode: 0o600 });
-
-    const psExe = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
-    const resolvedNodePath = await realpath(nodePath).catch(() => nodePath);
-    const quotedArgs = [workerScript, '--config', configPath]
-      .map((arg) => `"${String(arg).replace(/"/g, '\\"')}"`)
-      .join(' ');
-    // 外层通过系统 powershell.exe 触发 UAC（避免 nvm 等符号链接目录上的 node.exe 触发 ERROR_NOT_SUPPORTED），
-    // 内层提权后再拉起真实路径的 node.exe 后台工作进程。
-    const inner = [
-      '$ErrorActionPreference = "Stop"',
-      '$ProgressPreference = "SilentlyContinue"',
-      `Start-Process -FilePath ${psSingleQuote(resolvedNodePath)} -ArgumentList ${psSingleQuote(quotedArgs)} -WindowStyle Hidden`,
-    ].join('\n');
-    const encodedInner = Buffer.from(inner, 'utf16le').toString('base64');
-    const launcher = [
-      '$ErrorActionPreference = "Stop"',
-      '$ProgressPreference = "SilentlyContinue"',
-      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-      'try {',
-      `  Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','${encodedInner}') -Verb RunAs -WindowStyle Hidden`,
-      '} catch {',
-      '  $code = $_.Exception.NativeErrorCode',
-      '  if (-not $code -and $_.Exception.InnerException) { $code = $_.Exception.InnerException.NativeErrorCode }',
-      '  if ($code -eq 1223) { [Console]::Error.WriteLine("ENVGUARD_UAC_CANCELLED"); exit 1223 }',
-      '  [Console]::Error.WriteLine($_.Exception.Message)',
-      '  exit 1',
-      '}',
-    ].join('\n');
-    const encodedLauncher = Buffer.from(launcher, 'utf16le').toString('base64');
-
-    try {
-      await exec(psExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedLauncher], {
-        windowsHide: true,
-        timeout: 60000,
-      });
-    } catch (error) {
-      await rm(configPath, { force: true }).catch(() => {});
-      await rm(infoFile, { force: true }).catch(() => {});
-      throw new Error(formatPowerShellExecError(error, {
-        actionLabel: '启动本地防误连提权服务',
-        timeoutMessage: '等待管理员授权超时，本地防误连规则暂未生效；确认授权或开启保护后将自动重试。',
-      }));
-    }
-
-    const deadline = Date.now() + 15000;
-    try {
-      while (Date.now() < deadline) {
-        try {
-          const raw = await readFile(infoFile, 'utf8');
-          const info = JSON.parse(raw);
-          if (Number.isInteger(info?.port) && info.port > 0) {
-            const candidate = { port: info.port, pid: info.pid, token };
-            if (await ping(candidate)) {
-              session = candidate;
-              return candidate;
-            }
-          }
-        } catch {
-          // 工作进程仍在启动中
-        }
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-      throw new Error('本地防误连提权服务启动超时，未变更规则。');
-    } finally {
-      await rm(configPath, { force: true }).catch(() => {});
-      await rm(infoFile, { force: true }).catch(() => {});
-    }
-  }
-
-  async function ensureSession() {
-    if (session) {
-      const current = session;
-      const status = await pingStatus(current);
-      if (status === 'alive') return current;
-      if (status === 'timeout') {
-        let cleanStop = false;
-        try {
-          const res = await requestImpl({
-            port: current.port,
-            method: 'POST',
-            urlPath: '/shutdown',
-            headers: { 'X-EnvGuard-Worker-Token': current.token },
-            body: { release: false },
-            timeoutMs: 1500,
-          });
-          cleanStop = Boolean(res?.ok);
-        } catch {
-          cleanStop = false;
-        }
-        if (!cleanStop) {
-          throw new Error('本地防误连提权服务响应超时，为避免重复实例冲突已中止本次操作，请重试。');
-        }
-        if (session === current) session = null;
-      } else {
-        if (session === current) session = null;
-      }
-    }
-    if (!starting) {
-      starting = spawnWorker().finally(() => {
-        starting = null;
-      });
-    }
-    return starting;
-  }
-
-  async function apply({ action, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true, hostsContent = null, hostsDomains = null, lockOnExit, forceHostsWrite = false, canApply = () => true }) {
-    if (await isElevated()) {
-      if (!canApply()) throw new Error('虚拟网卡状态已变化，请重新检测后再启动保护。');
-      let resolvedHostsContent = hostsContent;
-      if (typeof resolvedHostsContent !== 'string') {
-        try {
-          let existingElevated = '';
-          try {
-            existingElevated = await readText(hostsPath);
-          } catch (readErr) {
-            if (readErr?.code !== 'ENOENT') throw readErr;
-          }
-          if (action === 'engage') {
-            const safeDomains = Array.isArray(hostsDomains) && hostsDomains.length > 0 ? hostsDomains : GUARD_DOMAINS;
-            resolvedHostsContent = applyHostsBlock(existingElevated, safeDomains);
-          } else {
-            resolvedHostsContent = stripHostsBlock(existingElevated);
-          }
-        } catch (elevatedReadErr) {
-          if (action === 'engage') {
-            // 提权分支在合闸时读取 hosts 也失败：先仅执行防火墙规则，绝不用空内容覆盖原 hosts，再按 hosts 错误抛出。
-            const fwScript = buildWindowsFirewallScript({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsPath, hostsContent: null, forceHostsWrite });
-            await runWindowsGuardScriptDirect(fwScript, { exec });
-          }
-          const msgPrefix = action === 'engage'
-            ? 'Windows 防火墙规则已生效，但读取 hosts 失败：'
-            : '读取 hosts 失败，已中止放行操作：';
-          throw Object.assign(
-            new Error(`${msgPrefix}${elevatedReadErr?.message || elevatedReadErr}`, { cause: elevatedReadErr }),
-            {
-              ...(elevatedReadErr?.code ? { code: elevatedReadErr.code } : {}),
-              isHostsError: true,
-            },
-          );
-        }
-      }
-      if (!canApply()) throw new Error('虚拟网卡状态已变化，请重新检测后再启动保护。');
-      const script = buildWindowsFirewallScript({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsPath, hostsContent: resolvedHostsContent, forceHostsWrite });
-      await runWindowsGuardScriptDirect(script, { exec });
-      return;
-    }
-    const current = await ensureSession();
-    if (!canApply()) throw new Error('虚拟网卡状态已变化，请重新检测后再启动保护。');
-    const response = await requestImpl({
-      port: current.port,
-      method: 'POST',
-      urlPath: '/apply',
-      headers: { 'X-EnvGuard-Worker-Token': current.token },
-      body: {
-        action,
-        programs,
-        quicPrograms,
-        tunPrograms,
-        blockStunDnsUdp,
-        blockIpv6,
-        hostsContent: typeof hostsContent === 'string' ? hostsContent : null,
-        ...(Array.isArray(hostsDomains) && hostsDomains.length > 0 ? { hostsDomains } : {}),
-        ...(forceHostsWrite ? { forceHostsWrite: true } : {}),
-        ...(typeof lockOnExit === 'boolean' ? { lockOnExit } : {}),
-      },
-      timeoutMs: 45000,
-    });
-    if (!response.ok) {
-      throw Object.assign(
-        new Error(response.json?.error || `本地防误连执行失败（HTTP ${response.status}）`),
-        {
-          ...(response.json?.code ? { code: response.json.code } : {}),
-          ...(response.json?.isHostsError ? { isHostsError: true } : {}),
-        },
-      );
-    }
-  }
-
-  async function syncExitLock(lockOnExit) {
-    const current = session;
-    if (!current) return;
-    const status = await pingStatus(current);
-    if (status === 'dead') {
-      if (session === current) session = null;
-      return;
-    }
-    if (status === 'timeout') {
-      throw new Error('本地防误连提权服务响应超时，未变更退出锁定设置。');
-    }
-    const response = await requestImpl({
-      port: current.port,
-      method: 'POST',
-      urlPath: '/exit-lock',
-      headers: { 'X-EnvGuard-Worker-Token': current.token },
-      body: { lockOnExit },
-      timeoutMs: 4000,
-    });
-    if (!response.ok) {
-      throw new Error(response.json?.error || `无法同步退出锁定（HTTP ${response.status}）`);
-    }
-  }
-
-  async function shutdown({ release = false } = {}) {
-    const current = session;
-    session = null;
-    if (!current) return;
-    try {
-      await requestImpl({
-        port: current.port,
-        method: 'POST',
-        urlPath: '/shutdown',
-        headers: { 'X-EnvGuard-Worker-Token': current.token },
-        body: { release },
-        timeoutMs: 10000,
-      });
-    } catch {
-      // 工作进程已退出或不可达
-    }
-  }
-
-  async function readFirewallDrops(sinceMs = 0) {
-    const safeSince = Number.isFinite(sinceMs) && sinceMs > 0 ? Math.floor(sinceMs) : 0;
-    if (session) {
-      try {
-        const response = await requestImpl({
-          port: session.port,
-          method: 'GET',
-          urlPath: `/firewall-drops?since=${safeSince}`,
-          headers: { 'X-EnvGuard-Worker-Token': session.token },
-          timeoutMs: 4000,
-        });
-        if (response.ok && Array.isArray(response.json?.items)) {
-          return response.json.items;
-        }
-      } catch {
-        // 忽略读取失败，回退本进程读取
-      }
-    }
-    return readWindowsFirewallDrops({ platform: 'win32', sinceMs: safeSince }).catch(() => []);
-  }
-
-  return {
-    apply,
-    syncExitLock,
-    shutdown,
-    readFirewallDrops,
-    hasSession: () => Boolean(session),
-  };
-}
-
-export function buildVerifiedElevatedLauncher(scriptPath, expectedHash) {
-  const inner = [
-    '$ErrorActionPreference = "Stop"',
-    `$p = ${psSingleQuote(scriptPath)}`,
-    '$b = [System.IO.File]::ReadAllBytes($p)',
-    '$sha = [System.Security.Cryptography.SHA256]::Create()',
-    'try { $h = ([System.BitConverter]::ToString($sha.ComputeHash($b)) -replace "-", "").ToUpperInvariant() } finally { $sha.Dispose() }',
-    `if ($h -ne ${psSingleQuote(expectedHash)}) { throw "EnvGuardCC script integrity check failed." }`,
-    '$text = [System.Text.Encoding]::UTF8.GetString($b)',
-    'if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }',
-    '& ([ScriptBlock]::Create($text))',
-  ].join('\n');
-  const encodedInner = Buffer.from(inner, 'utf16le').toString('base64');
-  return [
-    '$ErrorActionPreference = "Stop"',
-    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-    'try {',
-    `  $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','${encodedInner}') -Verb RunAs -WindowStyle Hidden -Wait -PassThru`,
-    '  exit $p.ExitCode',
-    '} catch {',
-    '  $code = $_.Exception.NativeErrorCode',
-    '  if (-not $code -and $_.Exception.InnerException) { $code = $_.Exception.InnerException.NativeErrorCode }',
-    '  if ($code -eq 1223) { [Console]::Error.WriteLine("ENVGUARD_UAC_CANCELLED"); exit 1223 }',
-    '  [Console]::Error.WriteLine($_.Exception.Message)',
-    '  exit 1',
-    '}',
-  ].join('\n');
-}
-
-async function runWindowsGuardScript(scriptContent, { exec = execFileAsync } = {}) {
-  if (exec === execFileAsync && await isWindowsElevated(exec)) {
-    await runPowerShellScriptViaStdin(scriptContent, {
-      timeout: 30000,
-      actionLabel: '执行本地防误连系统操作',
-      timeoutMessage: '执行本地防误连系统操作超时，请重试。',
-    });
-    return;
-  }
-  const scriptBytes = Buffer.from('\ufeff' + scriptContent, 'utf8');
-  const expectedHash = createHash('sha256').update(scriptBytes).digest('hex').toUpperCase();
-  const scriptPath = path.join(tmpdir(), `envguard-local-guard-${randomUUID()}.ps1`);
-  await writeFile(scriptPath, scriptBytes);
-  const psExe = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
-  try {
-    if (await isWindowsElevated(exec)) {
-      await exec(psExe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
-        windowsHide: true,
-        timeout: 30000,
-      });
-      return;
-    }
-    const encodedLauncher = Buffer.from(buildVerifiedElevatedLauncher(scriptPath, expectedHash), 'utf16le').toString('base64');
-    await exec(psExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedLauncher], {
-      windowsHide: true,
-      timeout: 60000,
-    });
-  } catch (error) {
-    throw new Error(formatPowerShellExecError(error, {
-      actionLabel: '执行本地防误连系统操作',
-      timeoutMessage: '等待管理员授权或执行防误连脚本超时，本地防误连规则暂未生效。',
-    }));
-  } finally {
-    await rm(scriptPath, { force: true }).catch(() => {});
-  }
-}
-
 async function writeHostsPosix(hostsPath, content) {
   try {
     await writeFile(hostsPath, content, 'utf8');
@@ -1117,7 +661,7 @@ export function createLocalGuard({
     return next;
   };
   const workerClient = platform === 'win32' && !runWindowsScript
-    ? (windowsWorker ?? createWindowsGuardWorkerClient({ stateDir, hostsPath, getLockOnExit: () => lockOnExit }))
+    ? (windowsWorker ?? createWindowsGuardServiceClient())
     : null;
 
   async function resolveClaudePrograms({ preferCache = false, requireCurrent = false } = {}) {
@@ -1165,23 +709,7 @@ export function createLocalGuard({
       windowsEverApplied = true;
       return;
     }
-    if (workerClient) {
-      await workerClient.apply({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsContent, hostsDomains, lockOnExit, forceHostsWrite, canApply });
-      windowsEverApplied = true;
-      return;
-    }
-    const script = buildWindowsFirewallScript({
-      action,
-      programs,
-      quicPrograms,
-      tunPrograms,
-      blockStunDnsUdp,
-      blockIpv6,
-      hostsPath,
-      hostsContent,
-      forceHostsWrite,
-    });
-    await runWindowsGuardScript(script);
+    await workerClient.apply({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsContent, lockOnExit, forceHostsWrite });
     windowsEverApplied = true;
   }
 

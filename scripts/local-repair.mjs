@@ -34,6 +34,7 @@ import { DesktopLauncher } from "./desktop-launcher.mjs";
 import { HELPER_PROTOCOL, assertCurrentHelper, shutdownHelper } from "./helper-connection.mjs";
 import { createTimezoneStatusReader } from "./timezone-status.mjs";
 import { createLocalGuard } from "./local-guard.mjs";
+import { repairWindowsGuardService } from "./windows-guard-service.mjs";
 import { createLocalGatekeeper } from "./local-gatekeeper.mjs";
 import { createWindowsTun } from "./windows-tun.mjs";
 import { createMacTun } from "./macos-tun.mjs";
@@ -974,6 +975,24 @@ async function handleRequest(req, res) {
       }
     }
     return send(405, { error: '本地防误连默认强制开启，不支持手动关闭。' });
+  }
+  if (req.url === '/local-guard/service') {
+    if (process.platform !== 'win32') return send(404, { error: 'Windows 防误连服务仅支持 Windows。' });
+    if (req.method !== 'POST') return send(405, { error: '仅支持 POST。' });
+    if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
+    if (changing || protectionChanging || protection.report().enabled) {
+      return send(409, { error: '请先停止环境防护，并等待当前操作完成。' });
+    }
+    protectionChanging++;
+    try {
+      await repairWindowsGuardService();
+      await protection.armGuard();
+      return send(200, { ready: true });
+    } catch (error) {
+      return send(400, { error: error.message });
+    } finally {
+      protectionChanging--;
+    }
   }
   if (req.url === '/proxy') {
     const report = async () => {

@@ -68,6 +68,17 @@ Var LegacyElectronDir
 
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro ENVGUARD_REQUIRE_EXIT
+  ${If} $UpdateMode <> 1
+  ${AndIf} ${FileExists} "$INSTDIR\backend\runtime\EnvGuardCCGuardService.exe"
+    ClearErrors
+    ExecWait '"$INSTDIR\backend\runtime\EnvGuardCCGuardService.exe" --remove' $R0
+    ${If} ${Errors}
+    ${OrIf} $R0 != 0
+      MessageBox MB_OK|MB_ICONEXCLAMATION "防误连服务卸载失败。请确认管理员授权后重试。" /SD IDOK
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
@@ -128,4 +139,13 @@ Var LegacyElectronDir
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_APP_GUID}"
   DeleteRegKey HKCU "Software\${LEGACY_APP_GUID}"
   Delete "$INSTDIR\Uninstall EnvGuardCC.exe"
+  ${IfNot} ${Silent}
+  ${AndIf} ${FileExists} "$INSTDIR\backend\runtime\EnvGuardCCGuardService.exe"
+    ClearErrors
+    ExecWait '"$INSTDIR\backend\runtime\EnvGuardCCGuardService.exe" --provision' $R0
+    ${If} ${Errors}
+    ${OrIf} $R0 != 0
+      MessageBox MB_OK|MB_ICONEXCLAMATION "防误连系统服务尚未就绪。打开 EnvGuardCC 后，可在概览页安装或修复服务。" /SD IDOK
+    ${EndIf}
+  ${EndIf}
 !macroend

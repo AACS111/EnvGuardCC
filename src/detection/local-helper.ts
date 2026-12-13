@@ -31,7 +31,7 @@ export async function helperRequest<T = HelperSession>(path: string, token?: str
       ...(body ? { "Content-Type": "application/json", "X-CheckCC-Token": effectiveToken ?? "" } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(body ? (path.startsWith("/timezone") ? 120000 : 45000) : 8000),
+    signal: AbortSignal.timeout(body ? (path === "/local-guard/service" ? 180000 : path.startsWith("/timezone") ? 120000 : 45000) : 8000),
     cache: "no-store",
   });
   const result = await response.json();

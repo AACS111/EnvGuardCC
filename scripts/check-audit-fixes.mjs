@@ -13,13 +13,11 @@ import { loadAccountProfiles, resolveProfileProxy } from './account-profiles.mjs
 import { createLocalGatekeeper } from './local-gatekeeper.mjs';
 import {
   applyHostsBlock,
-  buildVerifiedElevatedLauncher,
   buildWindowsFirewallRules,
   buildWindowsFirewallScript,
   buildWindowsHostsWriteScript,
   classifyHostsError,
   createLocalGuard,
-  createWindowsGuardWorkerClient,
   formatPowerShellExecError,
   hasHostsBlock,
   runPowerShellScriptViaStdin,
@@ -81,11 +79,8 @@ test('P0-1: createGateway 在启用 authToken 与 allowedOrigin 时拒绝任意 
   assert.equal(probeRes.status, 200);
 });
 
-test('P0-2 & P0-4: Guard Worker 拒绝任意非受管 hosts 内容、校验 infoFile，且 hosts EPERM 时仍执行防火墙规则', async (t) => {
+test('P0-2 & P0-4: Guard Worker 拒绝任意非受管 hosts 内容，且 hosts EPERM 时仍执行防火墙规则', async (t) => {
   const token = randomBytes(32).toString('hex');
-  assert.equal(isAllowedWorkerInfoFile('C:\\state\\guard-worker-1.config.json', 'C:\\state\\guard-worker-1.info.json'), true);
-  assert.equal(isAllowedWorkerInfoFile('C:\\state\\guard-worker-1.config.json', 'C:\\Windows\\System32\\evil.dll'), false);
-  assert.equal(isAllowedWorkerInfoFile('C:\\state\\guard-worker-1.config.json', 'C:\\state\\..\\evil.json'), false);
 
   let firewallCalls = 0;
   let hostsContentOnDisk = '127.0.0.1 localhost\r\n';
@@ -258,7 +253,7 @@ test('回归: createProtectionService 不传 mock gatewayRequest 时可经精确
   assert.equal(stopped.enabled, false);
 });
 
-test('Round-2 回归: buildWindowsFirewallScript 在 engage 清理 WFP 且相同 hosts 用 SHA256 比对；verified launcher 包含 SHA-256 校验', async (t) => {
+test('Round-2 回归: buildWindowsFirewallScript 在 engage 清理 WFP 且相同 hosts 用 SHA256 比对', async (t) => {
   const engage = buildWindowsFirewallRules({ action: 'engage', programs: ['C:\\Apps\\Claude.exe'] }).join('\n');
   assert.ok(engage.includes('EnvGuardTunFirewall'));
   assert.ok(engage.includes('[EnvGuardTunFirewall]::Update([string[]]@()'));
@@ -274,13 +269,6 @@ test('Round-2 回归: buildWindowsFirewallScript 在 engage 清理 WFP 且相同
   assert.ok(script.includes('$egccSha.ComputeHash([System.IO.File]::ReadAllBytes($hostsPath))'));
   assert.ok(script.includes('[System.IO.File]::SetAttributes($hostsPath'));
   assert.ok(script.includes('[System.IO.File]::WriteAllBytes($hostsPath, $bytes)'));
-
-  const launcher = buildVerifiedElevatedLauncher('C:\\temp\\test.ps1', 'A'.repeat(64));
-  const m = /-EncodedCommand','([A-Za-z0-9+/=]+)'/.exec(launcher);
-  assert.ok(m);
-  const decodedInner = Buffer.from(m[1], 'base64').toString('utf16le');
-  assert.ok(decodedInner.includes('SHA256'));
-  assert.ok(decodedInner.includes('A'.repeat(64)));
 
   const dir = await mkdtemp(path.join(tmpdir(), 'egcc-mac-noop-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -1170,47 +1158,7 @@ test('Round-5 回归: Windows ReadOnly/Hidden hosts 与只读语言配置可正�
   await cl.apply('ja-JP');
   assert.equal(JSON.parse(await readFile(path.join(claudeCfg, 'settings.json'), 'utf8')).env.LANG, 'ja_JP.UTF-8');
 
-  // 3. createWindowsGuardWorkerClient syncs lockOnExit on spawn and clears dead sessions in syncExitLock
-  const workerDir = path.join(dir, 'worker-cli');
-  const workerHosts = path.join(dir, 'hosts-sync');
-  await writeFile(workerHosts, '127.0.0.1 localhost\n', 'utf8');
-  let healthMode = 'alive';
-  let capturedConfig = null;
-  let exitLockCalls = 0;
-  const fakePort = 45678;
-  const client = createWindowsGuardWorkerClient({
-    stateDir: workerDir,
-    hostsPath: workerHosts,
-    getLockOnExit: () => true,
-    checkElevated: async () => false,
-    exec: async () => {
-      const cfgName = (await readdir(workerDir)).find((f) => f.endsWith('.config.json'));
-      const cfg = JSON.parse(await readFile(path.join(workerDir, cfgName), 'utf8'));
-      capturedConfig = cfg;
-      await writeFile(cfg.infoFile, JSON.stringify({ port: fakePort, pid: process.pid }), 'utf8');
-    },
-    requestImpl: async ({ urlPath }) => {
-      if (urlPath === '/health') {
-        if (healthMode === 'econnreset') throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
-        return healthMode === 'alive' ? { ok: true } : { ok: false, status: 500 };
-      }
-      if (urlPath === '/exit-lock') { exitLockCalls++; return { ok: true }; }
-      if (urlPath === '/apply') return { ok: true };
-      return { ok: true };
-    },
-  });
-  await client.apply({ action: 'engage', programs: [], hostsContent: applyHostsBlock('') });
-  assert.equal(capturedConfig?.lockOnExit, true);
-  assert.equal(client.hasSession(), true);
-  // Transient ECONNRESET must NOT drop session or silently succeed in syncExitLock
-  healthMode = 'econnreset';
-  await assert.rejects(client.syncExitLock(false), /超时/);
-  assert.equal(client.hasSession(), true);
-  assert.equal(exitLockCalls, 0);
-  healthMode = 'dead';
-  await client.syncExitLock(false);
-  assert.equal(exitLockCalls, 0);
-  assert.equal(client.hasSession(), false);
+  // 3. Legacy createWindowsGuardWorkerClient replaced by EnvGuardCCLocalGuard service (covered in check-local-guard.mjs)
 
   // 4. classifyHostsError, formatPowerShellExecError stack stripping, inspectHostsHealth & repairHosts + POST /local-guard
   const psNoise = formatPowerShellExecError(
@@ -1369,46 +1317,7 @@ test('Round-5 回归: Windows ReadOnly/Hidden hosts 与只读语言配置可正�
   assert.deepEqual(shutdownOrder, ['apply_start', 'apply_end', 'shutdown_200']);
   await drainWorker.close();
 
-  // Verify elevated workerClient + hosts read failure STILL preserves existing hosts and runs firewall-only
-  const elevatedHosts = path.join(guardDir, 'elevated-hosts');
-  const elevatedSeed = '127.0.0.1 keep-me.example\n';
-  await writeFile(elevatedHosts, applyHostsBlock(elevatedSeed), 'utf8');
-  let elevatedReadFails = true;
-  const capturedElevatedScripts = [];
-  const elevatedClient = createWindowsGuardWorkerClient({
-    stateDir: guardDir,
-    hostsPath: elevatedHosts,
-    checkElevated: async () => true,
-    readText: async (file) => {
-      if (elevatedReadFails) throw Object.assign(new Error('EBUSY locked'), { code: 'EBUSY' });
-      return await readFile(file, 'utf8');
-    },
-    exec: async (_exe, args) => {
-      const fileIdx = args.indexOf('-File');
-      if (fileIdx >= 0) {
-        capturedElevatedScripts.push(await readFile(args[fileIdx + 1], 'utf8'));
-      }
-      return { stdout: '', stderr: '' };
-    },
-  });
-  await assert.rejects(
-    elevatedClient.apply({ action: 'engage', programs: ['C:\\Apps\\Claude.exe'], hostsContent: null, hostsDomains: ['api.anthropic.com'] }),
-    (err) => err?.isHostsError === true && err?.code === 'EBUSY' && /防火墙规则已生效/.test(err.message),
-  );
-  assert.equal(capturedElevatedScripts.length, 1);
-  assert.match(capturedElevatedScripts[0], /New-NetFirewallRule/);
-  assert.equal(capturedElevatedScripts[0].includes('WriteAllBytes'), false);
-  assert.match(await readFile(elevatedHosts, 'utf8'), /keep-me\.example/);
-
-  elevatedReadFails = false;
-  await elevatedClient.apply({ action: 'release', programs: [], hostsContent: null });
-  assert.equal(capturedElevatedScripts.length, 2);
-  assert.match(capturedElevatedScripts[1], /WriteAllBytes/);
-  const base64Match = /\$hostsB64\s*=\s*'([^']+)'/.exec(capturedElevatedScripts[1]);
-  assert.ok(base64Match);
-  const decodedReleaseHosts = Buffer.from(base64Match[1], 'base64').toString('utf8');
-  assert.match(decodedReleaseHosts, /keep-me\.example/);
-  assert.equal(hasHostsBlock(decodedReleaseHosts), false);
+  // Legacy elevated createWindowsGuardWorkerClient replaced by EnvGuardCCLocalGuard service.
 
   const missingGuard = createLocalGuard({
     stateDir: guardDir,

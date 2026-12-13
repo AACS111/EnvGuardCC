@@ -31,6 +31,7 @@ import { EnvironmentIcon } from './EnvironmentIcon';
 import { ScoreMeter } from './ScoreMeter';
 import { exitNetworkType } from '@/detection/network-type';
 import { proxyPort } from '@/detection/external-proxy';
+import { helperRequest } from '@/detection/local-helper';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { SignalView } from '@/detection/client-engine';
 import { windowsTimezoneFor, type ExitGeo, type ExitTarget } from '@/detection/exit-geo';
@@ -73,6 +74,7 @@ function TunAlert({ tun, hostsHealth, busy, text, onEnable, onRepairHosts, onRea
   const [copiedPath, setCopiedPath] = useState(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [failure, setFailure] = useState('');
+  const needsGuardService = tun.guardError?.includes('Windows 防误连系统服务');
   useEffect(() => () => {
     if (copyTimer.current) clearTimeout(copyTimer.current);
   }, []);
@@ -110,6 +112,18 @@ function TunAlert({ tun, hostsHealth, busy, text, onEnable, onRepairHosts, onRea
     catch (error) { setFailure(error instanceof Error ? error.message : String(error)); }
     finally { setRepairing(false); }
   };
+  const repairService = async () => {
+    setFailure('');
+    setRepairing(true);
+    try {
+      await helperRequest('/local-guard/service', undefined, {});
+      onReady();
+    } catch (error) {
+      setFailure(error instanceof Error ? error.message : String(error));
+    } finally {
+      setRepairing(false);
+    }
+  };
   const copyHostsPath = async () => {
     if (await copyText(hostsPath)) {
       setCopiedPath(true);
@@ -142,16 +156,19 @@ function TunAlert({ tun, hostsHealth, busy, text, onEnable, onRepairHosts, onRea
                   )
               : text('Claude 等受保护站点需要虚拟网卡和环境防护同时开启。', 'Protected sites such as Claude require both TUN and environment protection.')}
         {!tun.guardError && !hasResidualHosts && !hasReadError && tun.state === 'error' && tun.error && <><br />{text(`诊断详情：${tun.error}`, `Details: ${tun.error}`)}</>}
-        {failure && <><br />{failure}</>}
+        {failure && failure !== tun.guardError && <><br />{failure}</>}
       </p>
-      {(canRepairHosts || showTunEnable) && <div className="workspace-proxy-actions" style={{ margin: 0 }}>
-        {canRepairHosts && <button type="button" className="workspace-alert__action" disabled={busy || repairing} aria-busy={repairing} onClick={() => void repairHosts()}>
+      {(needsGuardService || canRepairHosts || showTunEnable) && <div className="workspace-proxy-actions" style={{ margin: 0 }}>
+        {needsGuardService && <button type="button" className="workspace-alert__action" disabled={busy || repairing} aria-busy={repairing} onClick={() => void repairService()}>
+          {repairing ? text('等待授权并检查服务…', 'Waiting for approval and checking the service…') : text('安装或修复防误连服务', 'Install or repair guard service')}
+        </button>}
+        {!needsGuardService && canRepairHosts && <button type="button" className="workspace-alert__action" disabled={busy || repairing} aria-busy={repairing} onClick={() => void repairHosts()}>
           {repairing ? text('正在修复 hosts…', 'Repairing hosts…') : isSecuritySoftware ? text('放行后重试修复', 'Retry Hosts Repair') : text('一键修复 hosts', 'Repair hosts')}
         </button>}
-        {isSecuritySoftware && <button type="button" className="repair-button" onClick={() => void copyHostsPath()}>
+        {!needsGuardService && isSecuritySoftware && <button type="button" className="repair-button" onClick={() => void copyHostsPath()}>
           {copiedPath ? text('已复制 hosts 路径', 'Path Copied') : text('复制 hosts 路径', 'Copy hosts path')}
         </button>}
-        {showTunEnable && <button type="button" className="workspace-alert__action" disabled={busy || enabling} aria-busy={enabling} onClick={() => void enable()}>
+        {!needsGuardService && showTunEnable && <button type="button" className="workspace-alert__action" disabled={busy || enabling} aria-busy={enabling} onClick={() => void enable()}>
           {enabling ? text('正在开启并复检…', 'Enabling and checking…') : text('一键开启虚拟网卡', 'Enable TUN')}
         </button>}
       </div>}
