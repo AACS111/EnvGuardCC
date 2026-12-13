@@ -474,6 +474,14 @@ internal sealed class GuardService : ServiceBase
     private static int Connect()
     {
         CheckClientIntegrity();
+        string installed = InstalledImage();
+        if (installed != null)
+        {
+            string installedDir = InstalledDirectory(installed);
+            string installedManifest = Path.Combine(installedDir, "payload.sha256");
+            if (!File.Exists(installedManifest) || File.ReadAllText(installedManifest) != Manifest())
+                throw new IOException("EGCC_SERVICE_OUTDATED");
+        }
         using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName, ClientRights,
             PipeOptions.Asynchronous, TokenImpersonationLevel.Identification, HandleInheritability.None))
         using (ScHandle manager = OpenSCManager(null, null, 1))

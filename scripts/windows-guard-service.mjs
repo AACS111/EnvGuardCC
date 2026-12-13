@@ -16,6 +16,7 @@ const connectionDetails = {
   'EGCC_OPEN_SERVICE:5': '当前 Windows 账号无法查询防误连服务状态。',
   EGCC_QUERY_SERVICE: '无法读取防误连服务的运行状态。',
   EGCC_SERVICE_STOPPED: 'Windows 防误连服务目前已停止。',
+  EGCC_SERVICE_OUTDATED: '已安装的防误连服务版本已过期，请点击「安装或修复防误连服务」更新。',
   EGCC_PIPE_ACCESS: '当前 Windows 账号无法连接防误连服务的命名管道。',
   EGCC_PIPE_TIMEOUT: '防误连服务未及时打开命名管道。',
   EGCC_PIPE_IDENTITY: '无法验证命名管道属于 Windows 防误连服务。',

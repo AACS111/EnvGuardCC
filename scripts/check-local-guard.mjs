@@ -1162,6 +1162,22 @@ test('Windows 防误连连接失败显示具体权限阶段', async () => {
     },
   });
   await assert.rejects(client.apply({ action: 'engage' }), /当前 Windows 账号无法查询防误连服务状态/);
+
+  const outdatedClient = createWindowsGuardServiceClient({
+    launch() {
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        kill() {},
+      });
+      queueMicrotask(() => {
+        child.stdout.end();
+        child.stderr.end('EGCC_SERVICE_OUTDATED\r\n');
+        child.emit('close', 1);
+      });
+      return child;
+    },
+  });
+  await assert.rejects(outdatedClient.apply({ action: 'engage' }), /Windows 防误连系统服务未就绪.*版本已过期/);
 });
 
 test('开启「退出后保持防误连锁定」后，shutdown 保留 hosts 与防火墙阻断而非释放', async (t) => {
