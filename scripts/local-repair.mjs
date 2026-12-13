@@ -292,7 +292,7 @@ async function closeRuntime({ reusable = false } = {}) {
     await attempt(() => desktopLauncher.close());
     clipboardScrubber.stop();
     protection.stopTunWatch?.();
-    const protectionReport = await attempt(() => protection.stop({ shutdown: true }));
+    const protectionReport = await attempt(() => protection.stop({ shutdown: true, skipGuardShutdown: true }));
     await attempt(() => sessionMonitor?.stopSession?.({ reason: "shutdown" }));
     await attempt(() => localGuard.shutdown());
     await attempt(() => legacyClaudeProxy.restore());

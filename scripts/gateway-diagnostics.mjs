@@ -191,8 +191,8 @@ export async function collectNetworkDiagnostics(upstream, { signalId, proxy, pre
       sources, primary,
       consistentCountry: sources.length > 1 ? countries.size === 1 : null,
       ipv4: publicIp(ipv4.data?.ip), ipv6: publicIp(ipv6.data?.ip),
-      ipv4Error: ipv4.error ?? (ipv4.status === 200 ? null : `HTTP_${ipv4.status}`),
-      ipv6Error: ipv6.error ?? (ipv6.status === 200 ? null : `HTTP_${ipv6.status}`),
+      ipv4Error: ipv4.error ?? (ipv4.status === undefined || ipv4.status === 200 ? null : `HTTP_${ipv4.status}`),
+      ipv6Error: ipv6.error ?? (ipv6.status === undefined || ipv6.status === 200 ? null : `HTTP_${ipv6.status}`),
     },
   };
 }
