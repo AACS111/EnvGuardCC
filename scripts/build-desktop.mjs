@@ -77,7 +77,7 @@ const shouldCopyBackendFile = (src) => {
     return false;
   }
   // Windows 包裁剪 macOS 专用构建源码与图标资产
-  if (!isMac && /\.(?:swift|icns)$/i.test(base)) {
+  if ((!isMac && /\.(?:swift|icns)$/i.test(base)) || base === 'GuardService.cs') {
     return false;
   }
   return true;
@@ -132,6 +132,8 @@ await cp(path.join(nodeDirectory, 'LICENSE'), path.join(stage, 'runtime/LICENSE'
 if (isMac) {
   await chmod(path.join(stage, 'runtime/node'), 0o755);
   await run(process.execPath, [path.join(root, 'scripts/build-timezone-service.mjs'), path.join(stage, 'runtime/timezone-service')]);
+} else {
+  await run(process.execPath, [path.join(root, 'scripts/build-windows-guard-service.mjs'), stage]);
 }
 await mkdir(path.join(stage, 'node_modules'), { recursive: true });
 await cp(path.join(root, 'node_modules/typescript'), path.join(stage, 'node_modules/typescript'), { recursive: true, dereference: true });

@@ -31,6 +31,7 @@ import { EnvironmentIcon } from './EnvironmentIcon';
 import { ScoreMeter } from './ScoreMeter';
 import { exitNetworkType } from '@/detection/network-type';
 import { proxyPort } from '@/detection/external-proxy';
+import { helperRequest } from '@/detection/local-helper';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { SignalView } from '@/detection/client-engine';
 import { windowsTimezoneFor, type ExitGeo, type ExitTarget } from '@/detection/exit-geo';
@@ -62,7 +63,9 @@ function TunAlert({ tun, busy, text, onEnable, onReady }: {
   text: (cn: string, en: string) => string; onEnable: () => Promise<unknown>; onReady: () => void;
 }) {
   const [enabling, setEnabling] = useState(false);
+  const [repairing, setRepairing] = useState(false);
   const [failure, setFailure] = useState('');
+  const needsGuardService = tun.guardError?.includes('Windows 防误连系统服务');
   const checking = tun.state === 'checking';
   const title = enabling ? text('正在开启虚拟网卡并复检', 'Enabling TUN and checking routes')
     : checking ? text('正在检查虚拟网卡路由', 'Checking TUN routing')
@@ -76,6 +79,18 @@ function TunAlert({ tun, busy, text, onEnable, onReady }: {
     catch (error) { setFailure(error instanceof Error ? error.message : String(error)); }
     finally { setEnabling(false); }
   };
+  const repair = async () => {
+    setFailure('');
+    setRepairing(true);
+    try {
+      await helperRequest('/local-guard/service', undefined, {});
+      onReady();
+    } catch (error) {
+      setFailure(error instanceof Error ? error.message : String(error));
+    } finally {
+      setRepairing(false);
+    }
+  };
   const tone = checking || enabling ? 'info' : 'error';
   return <div className="workspace-notices" data-tone={tone}>
     <div className="workspace-alert workspace-tun-alert" data-tone={tone}>
@@ -84,9 +99,11 @@ function TunAlert({ tun, busy, text, onEnable, onReady }: {
         {tun.guardError ? text(`本机拦截设置失败：${tun.guardError}`, `Local blocking could not be configured: ${tun.guardError}`)
           : text('Claude 等受保护站点需要虚拟网卡和环境防护同时开启。', 'Protected sites such as Claude require both TUN and environment protection.')}
         {!tun.guardError && tun.state === 'error' && tun.error && <><br />{text(`诊断详情：${tun.error}`, `Details: ${tun.error}`)}</>}
-        {failure && <><br />{failure}</>}
+        {failure && failure !== tun.guardError && <><br />{failure}</>}
       </p>
-      {!checking && tun.state !== 'ready' && <button type="button" className="workspace-alert__action" disabled={busy || enabling} aria-busy={enabling} onClick={() => void enable()}>{enabling ? text('正在开启并复检…', 'Enabling and checking…') : text('一键开启虚拟网卡', 'Enable TUN')}</button>}
+      {needsGuardService
+        ? <button type="button" className="workspace-alert__action" disabled={busy || repairing} aria-busy={repairing} onClick={() => void repair()}>{repairing ? text('等待授权并检查服务…', 'Waiting for approval and checking the service…') : text('安装或修复防误连服务', 'Install or repair guard service')}</button>
+        : !checking && tun.state !== 'ready' && <button type="button" className="workspace-alert__action" disabled={busy || enabling} aria-busy={enabling} onClick={() => void enable()}>{enabling ? text('正在开启并复检…', 'Enabling and checking…') : text('一键开启虚拟网卡', 'Enable TUN')}</button>}
     </div>
   </div>;
 }

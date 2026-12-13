@@ -106,6 +106,17 @@ export function matchMainlandChinaIpv4(rawIp) {
   return null;
 }
 
+// 混合分配的粗网段：其中夹杂日本、东南亚等非大陆地址。
+// 命中这些网段时，若 GeoIP 已明确给出非 CN 国家码，则以 GeoIP 为准，避免误杀。
+// 其余网段仍是一票否决，即使 GeoIP 给出非 CN 也拒绝。
+export const MIXED_ALLOCATION_CIDRS = Object.freeze(["116.192.0.0/10"]);
+
+function cidrVetoApplies(matchedCidr, countryCode) {
+  if (!matchedCidr) return false;
+  if (MIXED_ALLOCATION_CIDRS.includes(matchedCidr) && countryCode && countryCode !== "CN") return false;
+  return true;
+}
+
 export function isMainlandChinaIpv4(rawIp) {
   return matchMainlandChinaIpv4(rawIp) !== null;
 }
@@ -114,7 +125,7 @@ export function isMainlandChinaExit(exit) {
   if (!exit || typeof exit !== "object") return false;
   const code = typeof exit.countryCode === "string" ? exit.countryCode.trim().toUpperCase() : "";
   if (code === "CN") return true;
-  if (typeof exit.ip === "string" && isMainlandChinaIpv4(exit.ip)) return true;
+  if (typeof exit.ip === "string") return cidrVetoApplies(matchMainlandChinaIpv4(exit.ip), code);
   return false;
 }
 
@@ -198,7 +209,8 @@ export function evaluateExitPolicy(rawPolicy, exit) {
     };
   }
   const current = createAnchorFromExit(exit);
-  const matchedCidr = exit.ip ? matchMainlandChinaIpv4(exit.ip) : null;
+  const rawCidr = exit.ip ? matchMainlandChinaIpv4(exit.ip) : null;
+  const matchedCidr = cidrVetoApplies(rawCidr, current?.countryCode) ? rawCidr : null;
   if (matchedCidr || current?.countryCode === "CN") {
     return {
       allowed: false,

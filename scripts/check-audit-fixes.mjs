@@ -12,13 +12,12 @@ import { loadAccountProfiles, resolveProfileProxy } from './account-profiles.mjs
 import { createLocalGatekeeper } from './local-gatekeeper.mjs';
 import {
   applyHostsBlock,
-  buildVerifiedElevatedLauncher,
   buildWindowsFirewallRules,
   buildWindowsFirewallScript,
   createLocalGuard,
   hasHostsBlock,
 } from './local-guard.mjs';
-import { createGuardWorkerServer, isAllowedWorkerInfoFile } from './local-guard-worker.mjs';
+import { createGuardWorkerServer } from './local-guard-worker.mjs';
 import { proxyInfo } from './gateway-proxy.mjs';
 import { readMacTunRoutes } from './macos-tun.mjs';
 import { validateClashTargetGroup } from '../src/detection/clash-override.mjs';
@@ -75,11 +74,8 @@ test('P0-1: createGateway 在启用 authToken 与 allowedOrigin 时拒绝任意 
   assert.equal(probeRes.status, 200);
 });
 
-test('P0-2 & P0-4: Guard Worker 拒绝任意非受管 hosts 内容、校验 infoFile，且 hosts EPERM 时仍执行防火墙规则', async (t) => {
+test('P0-2 & P0-4: Guard Worker 拒绝任意非受管 hosts 内容，且 hosts EPERM 时仍执行防火墙规则', async (t) => {
   const token = randomBytes(32).toString('hex');
-  assert.equal(isAllowedWorkerInfoFile('C:\\state\\guard-worker-1.config.json', 'C:\\state\\guard-worker-1.info.json'), true);
-  assert.equal(isAllowedWorkerInfoFile('C:\\state\\guard-worker-1.config.json', 'C:\\Windows\\System32\\evil.dll'), false);
-  assert.equal(isAllowedWorkerInfoFile('C:\\state\\guard-worker-1.config.json', 'C:\\state\\..\\evil.json'), false);
 
   let firewallCalls = 0;
   let hostsContentOnDisk = '127.0.0.1 localhost\r\n';
@@ -252,7 +248,7 @@ test('回归: createProtectionService 不传 mock gatewayRequest 时可经精确
   assert.equal(stopped.enabled, false);
 });
 
-test('Round-2 回归: buildWindowsFirewallScript 在 engage 清理 WFP 且相同 hosts 用 SHA256 比对；verified launcher 包含 SHA-256 校验', async (t) => {
+test('Round-2 回归: buildWindowsFirewallScript 在 engage 清理 WFP 且相同 hosts 用 SHA256 比对', async (t) => {
   const engage = buildWindowsFirewallRules({ action: 'engage', programs: ['C:\\Apps\\Claude.exe'] }).join('\n');
   assert.ok(engage.includes('EnvGuardTunFirewall'));
   assert.ok(engage.includes('[EnvGuardTunFirewall]::Update([string[]]@()'));
@@ -267,13 +263,6 @@ test('Round-2 回归: buildWindowsFirewallScript 在 engage 清理 WFP 且相同
   assert.ok(script.includes('[System.Security.Cryptography.SHA256]::Create()'));
   assert.ok(script.includes('$egccSha.ComputeHash([System.IO.File]::ReadAllBytes($hostsPath))'));
   assert.ok(script.includes('if (-not $egccSame) { [System.IO.File]::WriteAllBytes'));
-
-  const launcher = buildVerifiedElevatedLauncher('C:\\temp\\test.ps1', 'A'.repeat(64));
-  const m = /-EncodedCommand','([A-Za-z0-9+/=]+)'/.exec(launcher);
-  assert.ok(m);
-  const decodedInner = Buffer.from(m[1], 'base64').toString('utf16le');
-  assert.ok(decodedInner.includes('SHA256'));
-  assert.ok(decodedInner.includes('A'.repeat(64)));
 
   const dir = await mkdtemp(path.join(tmpdir(), 'egcc-mac-noop-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
