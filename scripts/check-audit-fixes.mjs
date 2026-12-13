@@ -22,7 +22,7 @@ import {
   hasHostsBlock,
   runPowerShellScriptViaStdin,
 } from './local-guard.mjs';
-import { createGuardWorkerServer, isAllowedWorkerInfoFile, writeHostsFile } from './local-guard-worker.mjs';
+import { createGuardWorkerServer, writeHostsFile } from './local-guard-worker.mjs';
 import { proxyInfo } from './gateway-proxy.mjs';
 import { readMacTunRoutes } from './macos-tun.mjs';
 import { validateClashTargetGroup } from '../src/detection/clash-override.mjs';
