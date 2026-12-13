@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { connectSocksProxy } from './socks-proxy.mjs';
 import { restoreFromBackupFile } from './gatekeeper-watchdog.mjs';
 import { DEFAULT_GUARD_SITES, readGuardSitesSync, resolveGuardSuffixes } from './guard-sites.mjs';
+import { windowsSystemExecutable } from './windows-timezone.mjs';
 
 const WIN_INET_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 const WATCHDOG_SCRIPT = fileURLToPath(new URL('./gatekeeper-watchdog.mjs', import.meta.url));
@@ -69,7 +70,7 @@ function setWindowsSystemProxy(hostPort, { run = execFileSync } = {}) {
     '[void]$t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0);',
   ].join(' ');
   try {
-    run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], { windowsHide: true, timeout: 8000 });
+    run(windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', psScript], { windowsHide: true, timeout: 8000 });
   } catch {
     // 忽略刷新提示失败
   }

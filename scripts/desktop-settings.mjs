@@ -1,4 +1,4 @@
-import { readFile, writeFile, rename, mkdir } from 'node:fs/promises';
+import { readFile, writeFile, rename, mkdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 
 export const defaultDesktopSettings = Object.freeze({
@@ -52,8 +52,13 @@ export function createDesktopSettings({ app, userData, platform = process.platfo
         try {
           if (Object.hasOwn(patch, 'openAtLogin')) await app.setLoginItemSettings({ ...options, openAtLogin: patch.openAtLogin });
           await mkdir(userData, { recursive: true });
-          await writeFile(file + '.tmp', JSON.stringify(updated), { mode: 0o600 });
-          await rename(file + '.tmp', file);
+          const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+          try {
+            await writeFile(tmp, JSON.stringify(updated), { mode: 0o600 });
+            await rename(tmp, file);
+          } finally {
+            await rm(tmp, { force: true }).catch(() => {});
+          }
           settings = updated;
         } catch (error) {
           if (Object.hasOwn(patch, 'openAtLogin')) {

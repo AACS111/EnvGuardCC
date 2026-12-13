@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, unlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { windowsSystemExecutable } from './windows-timezone.mjs';
 
 const WIN_INET_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 
@@ -37,7 +38,7 @@ export function restoreWindowsSystemProxy(snapshot, { run = execFileSync } = {})
     '[void]$t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0);',
   ].join(' ');
   try {
-    run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+    run(windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', psScript], {
       windowsHide: true,
       timeout: 8000,
     });

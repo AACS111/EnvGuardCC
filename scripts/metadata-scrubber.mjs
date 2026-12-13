@@ -496,8 +496,12 @@ export async function saveMetadataScrubSettings(stateDir, patch = {}) {
     await mkdir(stateDir, { recursive: true });
     const file = settingsFilePath(stateDir);
     const tmp = `${file}.${randomUUID()}.tmp`;
-    await writeFile(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
-    await rename(tmp, file);
+    try {
+      await writeFile(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
+      await rename(tmp, file);
+    } finally {
+      await rm(tmp, { force: true }).catch(() => {});
+    }
   }
   return next;
 }

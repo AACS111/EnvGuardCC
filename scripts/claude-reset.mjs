@@ -4,6 +4,9 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { recordPreResetExitSnapshot } from './exit-history.mjs';
+import { windowsSystemExecutable } from './windows-timezone.mjs';
+
+const winPowerShellExe = () => windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
 
 const exec = promisify(execFile);
 const bundle = 'com.anthropic.claudefordesktop';
@@ -647,7 +650,7 @@ export async function isClaudeRunning({ platform = process.platform, run = exec 
     return stdout.split('\n').some(line => /\/Claude\.app\/Contents\//.test(line) || /^Claude(?: Helper.*)?$/.test(line.trim()));
   }
   if (platform === 'win32') {
-    const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "@(Get-Process -Name 'Claude','Claude Helper*' -ErrorAction SilentlyContinue).Count"], { windowsHide: true, timeout: 10000, maxBuffer: 4096 });
+    const { stdout } = await run(winPowerShellExe(), ['-NoProfile', '-NonInteractive', '-Command', "@(Get-Process -Name 'Claude','Claude Helper*' -ErrorAction SilentlyContinue).Count"], { windowsHide: true, timeout: 10000, maxBuffer: 4096 });
     if (!/^\d+$/.test(stdout.trim())) throw new Error('无法确认 Claude 是否已退出。');
     return Number(stdout.trim()) > 0;
   }
@@ -664,7 +667,7 @@ export async function isClaudeCodeRunning({ platform = process.platform, run = e
   if (platform === 'win32') {
     try {
       const cmd = "@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { ($_.Name -ieq 'claude.exe' -and (-not $_.ExecutablePath -or ($_.ExecutablePath -notmatch '[\\\\/]AnthropicClaude(?:[\\\\/]|$)|[\\\\/]WindowsApps[\\\\/]Claude_')) -and (-not $_.CommandLine -or ($_.CommandLine -notmatch '(?:^|\\s)--(?:type|user-data-dir)(?:=|\\s)'))) -or ($_.Name -ieq 'node.exe' -and $_.CommandLine -match '@anthropic-ai[\\\\/]claude-code|\\\\claude(\\.cmd|\\.js)?(\\s|$)' -and $_.CommandLine -notmatch 'claude-reset') }).Count";
-      const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], { windowsHide: true, timeout: 10000, maxBuffer: 4096 });
+      const { stdout } = await run(winPowerShellExe(), ['-NoProfile', '-NonInteractive', '-Command', cmd], { windowsHide: true, timeout: 10000, maxBuffer: 4096 });
       return /^\d+$/.test(stdout.trim()) && Number(stdout.trim()) > 0;
     } catch { return false; }
   }
@@ -675,7 +678,7 @@ export async function detectRunningBrowsers(affectedBrowsers, { platform = proce
   if (!Array.isArray(affectedBrowsers) || !affectedBrowsers.length) return [];
   if (platform === 'win32') {
     try {
-      const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "Get-Process -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName -Unique"], { windowsHide: true, timeout: 10000, maxBuffer: 512 * 1024 });
+      const { stdout } = await run(winPowerShellExe(), ['-NoProfile', '-NonInteractive', '-Command', "Get-Process -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName -Unique"], { windowsHide: true, timeout: 10000, maxBuffer: 512 * 1024 });
       const active = new Set(stdout.split(/\r?\n/).map(line => line.trim().toLowerCase()).filter(Boolean));
       return affectedBrowsers.filter(b => b.processNames.some(name => active.has(name.toLowerCase()))).map(b => b.name);
     } catch { return []; }
@@ -772,7 +775,7 @@ export async function detectWindowsMsixClaude({ platform = process.platform, run
   if (platform !== 'win32') return { installed: false, packageFamilyName: null, packageFullName: null, resetSupported: false };
   const cmd = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'Stop'; $pkgs = @(Get-AppxPackage -Name Claude -ErrorAction SilentlyContinue | Where-Object { $_.PackageFamilyName -ieq 'Claude_pzs8sxrjxfjjc' }); $canReset = [bool](Get-Command Reset-AppxPackage -ErrorAction SilentlyContinue); ConvertTo-Json -Compress -InputObject @{ resetSupported = $canReset; packages = @($pkgs | ForEach-Object { @{ packageFamilyName = $_.PackageFamilyName; packageFullName = $_.PackageFullName; version = [string]$_.Version } }) }";
   try {
-    const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
+    const { stdout } = await run(winPowerShellExe(), ['-NoProfile', '-NonInteractive', '-Command', cmd], {
       windowsHide: true,
       timeout: 15000,
       maxBuffer: 256 * 1024,
@@ -814,7 +817,7 @@ export async function resetWindowsMsixClaude({ platform = process.platform, run 
   if (platform !== 'win32') throw new Error('MSIX 应用重置仅支持 Windows。');
   const cmd = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'Stop'; $pkgs = @(Get-AppxPackage -Name Claude | Where-Object { $_.PackageFamilyName -ieq 'Claude_pzs8sxrjxfjjc' }); if ($pkgs.Count -eq 0) { throw 'MSIX_PACKAGE_NOT_FOUND' }; if (-not (Get-Command Reset-AppxPackage -ErrorAction SilentlyContinue)) { throw 'MSIX_RESET_UNSUPPORTED' }; $pkgs | Reset-AppxPackage";
   try {
-    await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
+    await run(winPowerShellExe(), ['-NoProfile', '-NonInteractive', '-Command', cmd], {
       windowsHide: true,
       timeout: 60000,
       maxBuffer: 512 * 1024,

@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { join, normalize } from 'node:path';
 import { promisify } from 'node:util';
+import { windowsSystemExecutable } from './windows-timezone.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -189,7 +190,7 @@ $items = @(
   }
 )
 ConvertTo-Json -InputObject $items -Compress`;
-    const result = await run('powershell.exe', [
+    const result = await run(windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe'), [
       '-NoProfile',
       '-NonInteractive',
       '-ExecutionPolicy',

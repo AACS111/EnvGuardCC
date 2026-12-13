@@ -5,6 +5,9 @@ import { appendFile, mkdir, open, readdir, readFile, rename, rm, stat, writeFile
 import { homedir, networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { windowsSystemExecutable } from './windows-timezone.mjs';
+
+const winPowerShellExe = () => windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe');
 
 const execFileAsync = promisify(execFile);
 
@@ -180,7 +183,7 @@ export async function detectBypassSockets({
       '$udp = @(Get-NetUDPEndpoint -OwningProcess $pids | ForEach-Object { @{ proto = "UDP"; local = "$($_.LocalAddress):$($_.LocalPort)"; localIp = $_.LocalAddress; port = $_.LocalPort; pid = $_.OwningProcess } })',
       'ConvertTo-Json -InputObject @($tcp + $udp) -Compress',
     ].join('; ');
-    const result = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript]);
+    const result = await run(winPowerShellExe(), ['-NoProfile', '-NonInteractive', '-Command', psScript]);
     const stdout = String(result?.stdout ?? result ?? '').trim();
     if (!stdout) return [];
     const parsed = JSON.parse(stdout);
@@ -446,7 +449,7 @@ export async function countClaudeInstances({
         '$items = @(Get-CimInstance Win32_Process -Filter "Name=\'claude.exe\' OR Name=\'node.exe\' OR Name=\'bun.exe\'" | ForEach-Object { @{ name = $_.Name; exe = $_.ExecutablePath; cmd = $_.CommandLine } })',
         'ConvertTo-Json -InputObject $items -Compress',
       ].join('; ');
-      const result = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript]);
+      const result = await run(winPowerShellExe(), ['-NoProfile', '-NonInteractive', '-Command', psScript]);
       const stdout = String(result?.stdout ?? result ?? '').trim();
       if (!stdout) return { total: web, desktop: 0, claudeCode: 0, web };
       // Backward compatibility for tests returning legacy tasklist CSV
@@ -1709,7 +1712,7 @@ export async function inspectBootWakeRisks({
         '$wakes = @(Get-WinEvent -FilterHashtable @{ LogName = "System"; ProviderName = "Microsoft-Windows-Power-Troubleshooter","Microsoft-Windows-Kernel-Power"; Id = 1,107,507; StartTime = (Get-Date).AddDays(-7) } -MaxEvents 30 | Where-Object { ($_.Id -eq 1 -and $_.ProviderName -eq "Microsoft-Windows-Power-Troubleshooter") -or (($_.Id -eq 107 -or $_.Id -eq 507) -and $_.ProviderName -eq "Microsoft-Windows-Kernel-Power") } | Select-Object -First 15 | ForEach-Object { @{ at = $_.TimeCreated.ToUniversalTime().ToString("o"); id = $_.Id } })',
         '@{ lastBootAt = $bootIso; autostartEntries = $auto; claudeProcesses = $procs; wakeEvents = $wakes } | ConvertTo-Json -Depth 4 -Compress',
       ].join('; ');
-      const result = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript]);
+      const result = await run(winPowerShellExe(), ['-NoProfile', '-NonInteractive', '-Command', psScript]);
       const stdout = String(result?.stdout ?? result ?? '').trim();
       if (stdout) {
         const parsed = JSON.parse(stdout);
@@ -1835,7 +1838,7 @@ export async function detectEnvironmentConflicts({
       '$proxyServer = [string]$ie.ProxyServer',
       'ConvertTo-Json -InputObject @{ adapters = $adapters; defaultRouteIfIndexes = $defaultIfs; procs = $procs; proxyOn = $proxyOn; proxyServer = $proxyServer } -Compress -Depth 3',
     ].join('; ');
-    const result = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript]);
+    const result = await run(winPowerShellExe(), ['-NoProfile', '-NonInteractive', '-Command', psScript]);
     const stdout = String(result?.stdout ?? result ?? '').trim();
     if (!stdout) return conflicts;
     const data = JSON.parse(stdout);

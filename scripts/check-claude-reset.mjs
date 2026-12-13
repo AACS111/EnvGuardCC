@@ -564,7 +564,8 @@ test('Windows MSIX 一键 Reset-AppxPackage：成功时移除 Helium 手动提�
   assert.equal(result.complete, true);
   assert.equal(result.msixReset.attempted, true);
   assert.equal(result.msixReset.succeeded, true);
-  assert.ok(calls.some(c => c[0] === 'powershell.exe' && c.join(' ').includes('$pkgs | Reset-AppxPackage')));
+  const expectedPsExe = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  assert.ok(calls.some(c => c[0].toLowerCase() === expectedPsExe.toLowerCase() && c.join(' ').includes('$pkgs | Reset-AppxPackage')));
   assert.ok(result.cleared.some(item => item.includes('Claude_pzs8sxrjxfjjc')));
   assert.equal(result.manualReminders.some(r => r.id.startsWith('msix-helium:')), false);
   assert.equal(result.manualReminders.some(r => r.path === msixLocalState), false);
