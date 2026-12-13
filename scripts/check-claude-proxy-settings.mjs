@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, symlink, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createClaudeProxySettings } from './claude-proxy-settings.mjs';
@@ -57,6 +57,29 @@ test('重启恢复旧备份并支持端口变化及连续调用', async t => {
   assert.equal((await read(f.file)).env.HTTPS_PROXY, nextProxy);
   await recovered.restore();
   assert.deepEqual(await read(f.file), settings);
+});
+
+test('符号链接祖先下首次创建多级配置目录后，重启仍可恢复且保留用户设置', async t => {
+  const f = await fixture(t);
+  const realDir = path.join(f.stateDir, 'real');
+  const aliasDir = path.join(f.stateDir, 'alias');
+  await mkdir(realDir);
+  await symlink(realDir, aliasDir, 'junction');
+  const configDir = path.join(aliasDir, 'new', 'claude');
+  const file = path.join(configDir, 'settings.json');
+  const manager = createClaudeProxySettings({ stateDir: f.stateDir, configDir });
+  await manager.apply(proxy);
+  assert.equal((await read(f.backup)).targetFile, path.join(await realpath(realDir), 'new', 'claude', 'settings.json'));
+  const recovered = createClaudeProxySettings({ stateDir: f.stateDir, configDir });
+  await recovered.restore();
+  await assert.rejects(readFile(file), { code: 'ENOENT' });
+  await recovered.apply(proxy);
+  const settings = await read(file);
+  settings.model = 'keep';
+  await writeFile(file, JSON.stringify(settings));
+  await recovered.restore();
+  assert.deepEqual(await read(file), { model: 'keep' });
+  await assert.rejects(readFile(f.backup), { code: 'ENOENT' });
 });
 
 test('恢复时保留用户手动修改、删除的代理及其它设置', async t => {

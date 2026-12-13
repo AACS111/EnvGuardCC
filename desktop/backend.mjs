@@ -6,6 +6,7 @@ import { createProtocol } from './protocol.mjs';
 import { closeServer, startSite } from './site.mjs';
 import { createShutdown } from './lifecycle.mjs';
 import { startDesktopServices } from './start-services.mjs';
+import { smokeHelperOptions } from './verification.mjs';
 import { createDesktopSettings } from '../scripts/desktop-settings.mjs';
 import { createClaudeReset } from '../scripts/claude-reset.mjs';
 
@@ -322,6 +323,7 @@ try {
   process.env.CHECKCC_GATEWAY_URL = `http://127.0.0.1:${gateway.address().port}`;
   const { startRepairHelper } = await import('../scripts/local-repair.mjs');
   helper = await startRepairHelper(devURL ? 3001 : 0, {
+    ...(await smokeHelperOptions()),
     authToken,
     allowedOrigin: () => origin,
     requireAuthToken: true,

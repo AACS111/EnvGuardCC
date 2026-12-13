@@ -65,6 +65,8 @@ Rust 检查前需有 `node_modules/.checkcc-tauri-backend` 目录，开发/打�
 
 `pnpm test:desktop:smoke` 会自动准备上述隔离环境、从 PATH 移除外部 Node，并测试当前平台已打包的客户端。Windows 应用位于 `node_modules/.checkcc-dist/EnvGuardCC-tauri-win32-x64`，macOS 位于 `EnvGuardCC-tauri-darwin-arm64`，与旧 Electron 输出目录分开。
 
+冒烟测试的防误连生命周期使用独立状态目录中的 `smoke-hosts` 文件，不修改系统 hosts、防火墙或安装特权服务。它覆盖真实宿主、WebView、后台连接与设置保存；系统防误连和授权仍需在对应平台单独验收。缺少独立的数据、状态或报告目录时，测试拒绝启动。
+
 默认冒烟测试将隔离端口配置为测试实例的 frontendDist，覆盖与正式 3030 地址相同的 Local ACL 路径；`node scripts/smoke-desktop.mjs --remote-acl` 覆盖 Remote 路径。测试保留正式插件链，只隔离单实例标识、数据和端口，并断言使用正式 Tauri 配置、URL 分类符合预期、无关 autostart 插件命令被拒绝。此前仅随机端口测试覆盖 Remote，漏掉了正式地址的 Local 权限；现已修正并纳入 Windows CI。
 
 macOS 的 CI 构建成功不能替代原生功能验收；尚未完成实际验证时应明确标记，不能声明已验证。

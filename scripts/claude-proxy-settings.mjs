@@ -42,11 +42,11 @@ async function resolveTargetFile(file) {
     return await realpath(file);
   } catch (error) {
     if (error.code === 'ENOENT') {
-      try {
-        return path.join(await realpath(path.dirname(file)), path.basename(file));
-      } catch {
-        return file;
-      }
+      // Resolve the nearest existing ancestor before creating directories, so
+      // aliases such as macOS /var remain stable after the first write.
+      const parent = path.dirname(file);
+      if (parent === file) throw error;
+      return path.join(await resolveTargetFile(parent), path.basename(file));
     }
     throw error;
   }
