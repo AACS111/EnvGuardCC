@@ -426,7 +426,10 @@ internal sealed class GuardService : ServiceBase
         start.EnvironmentVariables.Clear();
         start.EnvironmentVariables["SystemRoot"] = windows;
         start.EnvironmentVariables["WINDIR"] = windows;
-        start.EnvironmentVariables["PATH"] = SystemDirectory + ";" + Path.Combine(SystemDirectory, "WindowsPowerShell", "v1.0");
+        start.EnvironmentVariables["SystemDrive"] = Path.GetPathRoot(windows).TrimEnd('\\');
+        start.EnvironmentVariables["COMSPEC"] = Path.Combine(SystemDirectory, "cmd.exe");
+        start.EnvironmentVariables["PATHEXT"] = ".COM;.EXE;.BAT;.CMD";
+        start.EnvironmentVariables["PATH"] = SystemDirectory + ";" + Path.Combine(SystemDirectory, "Wbem") + ";" + Path.Combine(SystemDirectory, "WindowsPowerShell", "v1.0");
         start.EnvironmentVariables["PSModulePath"] = Path.Combine(SystemDirectory, "WindowsPowerShell", "v1.0", "Modules");
         start.EnvironmentVariables["TEMP"] = Root;
         start.EnvironmentVariables["TMP"] = Root;
