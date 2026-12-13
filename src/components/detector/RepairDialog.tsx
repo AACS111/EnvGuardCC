@@ -201,14 +201,15 @@ export function RepairDialog({ signal, browser, claude, signals, locale, loading
       </div>
       <footer className="repair-dialog__footer">
         {isTimezone && session?.canRestore && <button type="button" className="repair-button" disabled={locked || connection !== "ready"} onClick={() => void applyTimezone(true)}>{zh ? "恢复原始系统时区" : "Restore original system timezone"}</button>}
-        <button type="button" className="repair-button repair-button--primary" disabled={locked || (isTimezone && connection !== "ready")} onClick={() => {
-          if (isTimezone && selected?.action === "timezone" && connection === "ready") void applyTimezone();
-          else if (observationOnly || !protectionEnabled || !selected) { setBusy(true); report(""); void onRecheck().then(() => report(zh ? "已完成当前环境重测。" : "Environment retested.")).catch((error) => report(String(error), true)).finally(() => setBusy(false)); }
+        <button type="button" className="repair-button repair-button--primary" disabled={locked || (isTimezone && Boolean(protectionEnabled) && connection !== "ready")} onClick={() => {
+          const nativeTriggerError = signal.id === "claudeTrigger" && (claude ?? signal).assessment === "error" && (claude ?? signal).sampleKind !== "simulation";
+          if (observationOnly || !protectionEnabled || !selected) { setBusy(true); report(""); void (nativeTriggerError && onRuntimeRecheck ? onRuntimeRecheck : onRecheck)().then(() => report(zh ? "已完成当前环境重测。" : "Environment retested.")).catch((error) => report(String(error), true)).finally(() => setBusy(false)); }
+          else if (isTimezone && selected.action === "timezone" && connection === "ready") void applyTimezone();
           else if (isTimezone && selected.action === "timezone") void applyTimezone();
           else if (runtimeChoice) void applyScripts();
           else if (policy.treatment === "gateway" && selected.action !== "information") void applyGateway();
           else void confirmTarget();
-        }}>{locked ? (zh ? "执行中…" : "Working…") : isTimezone ? (zh ? "设置系统时区并复检" : "Set system timezone & recheck") : observationOnly ? (zh ? "重新检测" : "Retest") : (zh ? "确认并重测" : "Confirm & retest")}</button>
+        }}>{locked ? (zh ? "执行中…" : "Working…") : (observationOnly || protectionEnabled === false) ? (zh ? "重新检测" : "Retest") : isTimezone ? (zh ? "设置系统时区并复检" : "Set system timezone & recheck") : (zh ? "确认并重测" : "Confirm & retest")}</button>
       </footer>
     </dialog>
   );

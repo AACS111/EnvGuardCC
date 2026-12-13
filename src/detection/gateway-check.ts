@@ -125,6 +125,17 @@ export function gatewayExitGeo(report: GatewayReport, locale: LocaleCode): ExitG
 
 const BROWSER_ONLY = ["timezone", "geolocation", "chineseFonts", "vendorFonts", "domesticBrowser", "domesticDevice", "timezoneOffset", "emojiStyle", "webrtcSupport", "webrtcCandidates", "webrtcLeak", "webrtcLeakCount", "webrtcFirstIp", "webrtcRegion", "webrtcConsistency", "browser", "device"];
 
+function isBeforeConfig(eventAt: string | null | undefined, ...configTimestamps: Array<string | null | undefined>): boolean {
+  if (!eventAt) return false;
+  const eventMs = Date.parse(eventAt);
+  if (!Number.isFinite(eventMs)) return false;
+  return configTimestamps.some((ts) => {
+    if (!ts) return false;
+    const configMs = Date.parse(ts);
+    return Number.isFinite(configMs) && eventMs < configMs;
+  });
+}
+
 export function buildGatewayCheck(report: GatewayReport | null, locale: LocaleCode, error: string | null = null): GatewayCheck {
   const zh = locale.startsWith("zh");
   const tr = (cn: string, en: string) => zh ? cn : en;
@@ -159,7 +170,7 @@ export function buildGatewayCheck(report: GatewayReport | null, locale: LocaleCo
     : tr("拦截迷惑层已关闭：网关原样转发客户端声明，可直接对比未改写状态。", "Cloak layer disabled: client declarations pass through unchanged for direct comparison.");
   const headerDetail = tr("仅对真实转发记录计分。预览值不是 Claude 已收到的值；网关改写区域时只用标准 Accept-Language，自定义 x-checkcc-* 标记永不上行。", "Only observed forwarded headers are scored. Previews are not observed Claude values; locale rewrites use only standard Accept-Language, and x-checkcc-* markers are never sent upstream.");
 
-  const current = report.lastRequest && report.lastRequest.profileUpdatedAt === (report.profile?.updatedAt ?? null) ? report.lastRequest : null;
+  const current = report.lastRequest && report.lastRequest.profileUpdatedAt === (report.profile?.updatedAt ?? null) && !isBeforeConfig(report.lastRequest.startedAt, report.cloak?.updatedAt) ? report.lastRequest : null;
   const successful = Boolean(current?.status && current.status >= 200 && current.status < 300);
   const headers = current?.headers;
   // 区域声明只存在于本地改写意图中，从不上行；旧版报告没有该字段时回退到 headers。
@@ -203,13 +214,15 @@ export function buildGatewayCheck(report: GatewayReport | null, locale: LocaleCo
     put("proxyCountry", sources.map((source) => `${source.source}: ${source.countryCode}`).join(" / ") || missing, exit.consistentCountry === true ? "ok" : exit.consistentCountry === false ? "warning" : sources.length ? "not_applicable" : "unknown", tr("至少两家 IP 情报源同意国家才标为核对通过；单源结果无法验证一致性。", "A country cross-check needs at least two agreeing providers. One provider cannot verify consistency."));
     put("ipv4", exit.ipv4 ?? missing, exit.ipv4 ? "ok" : "unknown", `${networkDetail} IPv4: ${exit.ipv4Error ?? "OK"}; IPv6: ${exit.ipv6Error ?? "OK"}`);
   }
-  for (const [id, probe] of [["claudeReachability", report.probes?.claude], ["anthropicReachability", report.probes?.anthropic]] as const) {
+  for (const [id, probe] of [["claudeReachability", report.probes?.claude], ["anthropicReachability", report.probes?.anthropic], ["apiReachability", report.probes?.api]] as const) {
     if (!probe) { put(id, missing, "unknown", offline); continue; }
     const status = probe.status;
     const value = status ? `HTTP ${status} · ${probe.elapsedMs} ms${status >= 300 && status < 400 ? tr(" · 已收到响应，网络可达", " · response received, network reachable") : status === 401 ? tr(" · 未验证授权", " · authorization not verified") : ""}` : probe.error ?? missing;
     put(id, value, !status ? "error" : status >= 400 ? "warning" : "ok", tr("网关直出探测，不携带 API Key、不创建消息、不验证账号或模型权限。收到 HTTP 响应表示网络已连通，3xx 按网络可达计分；401/403/429 不等于账号可用。重定向未跟随，未验证最终页面。", "Gateway egress probe without API keys or message creation. An HTTP response proves network reachability; 3xx counts as reachable. 401/403/429 do not verify account access. Redirects are not followed and the final page is not verified."), id === "claudeReachability" && !status ? 1 : 0);
   }
-  put("claudeTrigger", report.lastFailure ? tr(`上游失败：${report.lastFailure.error}`, `Upstream failure: ${report.lastFailure.error}`) : current?.status ? `HTTP ${current.status} · ${current.startedAt}` : tr("等待真实 Claude 请求", "Awaiting a real Claude request"), report.lastFailure ? "error" : current?.status ? successful ? "ok" : "warning" : "unknown", `${tr("仅记录经此网关转发后收到的真实上游响应，自动诊断请求不计入。保存配置后需要再发起一次 Claude 请求。", "Only actual forwarded upstream responses count; diagnostic probes do not. Send a new Claude request after changing the profile.")} ${cloakNote}`);
+  const activeFailure = report.lastFailure && !isBeforeConfig(report.lastFailure.at, report.profile?.updatedAt, report.cloak?.updatedAt) ? report.lastFailure : null;
+  put("claudeTrigger", activeFailure ? tr(`上游失败：${activeFailure.error}`, `Upstream failure: ${activeFailure.error}`) : current?.status ? `HTTP ${current.status} · ${current.startedAt}` : tr("等待真实 Claude 请求", "Awaiting a real Claude request"), activeFailure ? "error" : current?.status ? successful ? "ok" : "warning" : "unknown", `${tr("仅记录经此网关转发后收到的真实上游响应，自动诊断请求不计入。保存配置后需要再发起一次 Claude 请求。", "Only actual forwarded upstream responses count; diagnostic probes do not. Send a new Claude request after changing the profile.")} ${cloakNote}`);
+  if (activeFailure) observations.get("claudeTrigger")!.testedAt = activeFailure.at;
   put("claudeLatency", current?.elapsedMs != null ? `${current.elapsedMs} ms` : missing, current?.elapsedMs != null ? "ok" : "unknown", tr("从收到真实请求至上游返回响应头的耗时，不是完整生成耗时或首 token 延迟。", "Time from actual inbound request to upstream response headers, not generation completion or first-token latency."));
 
   const httpLanguageObserved = original?.["accept-language"] ?? language ?? null;
@@ -293,7 +306,7 @@ export function buildGatewayCheck(report: GatewayReport | null, locale: LocaleCo
     if (!signal.value || signal.value === missing || signal.assessment === "unknown" || signal.assessment === "not_applicable") continue;
     signal.testedAt = report.checkedAt ?? new Date().toISOString();
   }
-  return { signals: sortSignals(observations), geo, report, error: null, verifiedRequest: successful && !report.lastFailure, cloak };
+  return { signals: sortSignals(observations), geo, report, error: null, verifiedRequest: successful && !activeFailure, cloak };
 }
 
 function sortSignals(observations: Map<string, SignalResult>) {

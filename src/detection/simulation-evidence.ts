@@ -11,6 +11,17 @@ export function nativeClientSignals(signals: SignalResult[], configurationMatche
     : signal);
 }
 
+function isStaleNativeFailure(testedAt: string | undefined, live: CloakState | null): boolean {
+  if (!testedAt) return false;
+  const failureMs = Date.parse(testedAt);
+  if (!Number.isFinite(failureMs)) return false;
+  return [live?.target?.updatedAt, live?.updatedAt].some((ts) => {
+    if (!ts) return false;
+    const configMs = Date.parse(ts);
+    return Number.isFinite(configMs) && failureMs < configMs;
+  });
+}
+
 export function currentSimulation(job: SimulationJob | null, live: CloakState | null, error = "") {
   return !error && live?.enabled && job?.profileUpdatedAt === live.target?.updatedAt && job?.cloakUpdatedAt === live.updatedAt ? job : null;
 }
@@ -36,13 +47,17 @@ export function simulationSignals(signals: SignalResult[], job: SimulationJob | 
       clientHints: [headers["sec-ch-ua"] || headers["sec-ch-ua-platform"] || absent, 0, false],
       deviceLineage: [[locale.startsWith("zh") ? "模拟客户端" : "Simulated client", headers["x-stainless-os"], headers["x-stainless-runtime"], headers["x-stainless-arch"]].filter(Boolean).join(" · "), 0, false],
       claudeTrigger: [`${locale.startsWith("zh") ? "模拟消息已接收" : "Simulated message received"} · HTTP ${probe.status}`, 0, false],
-      claudeLatency: [`${probe.elapsedMs ?? 0} ms`, 0, false],
+      ...(typeof probe.elapsedMs === "number" && Number.isFinite(probe.elapsedMs) ? { claudeLatency: [`${probe.elapsedMs} ms`, 0, false] as [string, number, boolean] } : {}),
     });
   }
   return signals.map((signal) => {
     const observation = values[signal.id];
     const headerRule = ["language", "languageVariant", "locale"].includes(signal.id);
-    if (!observation || headerRule && current.signalResults[signal.id]?.state !== "passed") return signal;
+    const signalResult = current.signalResults[signal.id];
+    if (!observation) return signal;
+    if (headerRule && signalResult?.state !== "passed") return signal;
+    if (signalResult && signalResult.state !== "passed") return signal;
+    if (signal.id === "claudeTrigger" && signal.sampleKind !== "simulation" && signal.assessment === "error" && !isStaleNativeFailure(signal.testedAt, live)) return signal;
     const [value, score, cloaked] = observation;
     const originalValue = signal.id === "locale" ? probe.sentLocale : ["language", "languageVariant", "httpLanguage"].includes(signal.id) ? probe.sentLanguage : undefined;
     return { ...signal, value, originalValue, testedAt: new Date().toISOString(), settingValue: undefined, observation: undefined, score, contribution: Math.round(score * signal.weight), assessment: score > 0 ? "warning" as const : "ok" as const, cloaked, sampleKind: "simulation" as const,

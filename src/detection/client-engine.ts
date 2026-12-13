@@ -69,10 +69,11 @@ export function makeSignalScore(id: string, label: string, value: string | null,
   return { id, label, value: value || text.unknown, score: normalized, weight, contribution: Math.round(normalized * weight), assessment: !value || !Number.isFinite(normalized) ? "unknown" : normalized > 0 ? "warning" : "ok", source: getSignalConfig(id, config)?.source ?? "browser" };
 }
 
-function hasFont(font: string) {
+function hasFont(font: string): boolean | null {
+  if (typeof document === "undefined") return null;
   const canvas = document.createElement("canvas");
   const ctx = canvas.getContext("2d");
-  if (!ctx) return false;
+  if (!ctx) return null;
   const sample = "\u4e2d\u6587\u5b57\u4f53\u68c0\u6d4bABCabc012";
   return ["monospace", "sans-serif", "serif"].some((base) => {
     ctx.font = `72px ${base}`;
@@ -80,6 +81,21 @@ function hasFont(font: string) {
     ctx.font = `72px "${font}", ${base}`;
     return Math.abs(ctx.measureText(sample).width - baseWidth) > 0.5;
   });
+}
+
+function detectFonts(fonts: string[], enabled: boolean): { matched: string[]; unavailable: boolean } {
+  if (!enabled) return { matched: [], unavailable: false };
+  const matched: string[] = [];
+  let unavailable = false;
+  for (const font of fonts) {
+    const present = hasFont(font);
+    if (present === null) {
+      unavailable = true;
+      break;
+    }
+    if (present) matched.push(font);
+  }
+  return { matched, unavailable };
 }
 
 function matchAny(value: string, patterns: string[]) {
@@ -163,9 +179,16 @@ export type BrowserSignalExtras = {
 export function collectBrowserSignals(region: RegionCode, text: DetectorLocaleText, config: DetectionConfig = detectionConfig, snapshot = collectBrowserEnvironment(text), extras: BrowserSignalExtras = {}) {
   const { languages, timezone, locale, userAgent: ua, platform, brands } = snapshot;
   const uaLower = ua.toLowerCase();
-  const simplifiedFonts = ["Microsoft YaHei", "Microsoft JhengHei", "PingFang SC", "Hiragino Sans GB", "STHeiti", "STSong", "SimSun", "SimHei", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei"].filter((font) => (!extras.signalId || extras.signalId === "chineseFonts") && hasFont(font));
-  const traditionalFonts = ["PingFang TC", "Heiti TC", "Hiragino Sans CNS", "Noto Sans CJK TC", "Source Han Sans TC", "MingLiU", "PMingLiU"].filter((font) => (!extras.signalId || extras.signalId === "chineseFonts") && hasFont(font));
-  const vendorFonts = ["MiSans", "HarmonyOS Sans", "OPPO Sans", "vivo Sans", "Honor Sans", "Alibaba PuHuiTi", "WPS Fangzheng", "FZLanTingHeiS"].filter((font) => (!extras.signalId || extras.signalId === "vendorFonts") && hasFont(font));
+  const probeChinese = !extras.signalId || extras.signalId === "chineseFonts";
+  const probeVendor = !extras.signalId || extras.signalId === "vendorFonts";
+  const simplifiedResult = detectFonts(["Microsoft YaHei", "Microsoft JhengHei", "PingFang SC", "Hiragino Sans GB", "STHeiti", "STSong", "SimSun", "SimHei", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei"], probeChinese);
+  const traditionalResult = detectFonts(["PingFang TC", "Heiti TC", "Hiragino Sans CNS", "Noto Sans CJK TC", "Source Han Sans TC", "MingLiU", "PMingLiU"], probeChinese && !simplifiedResult.unavailable);
+  const vendorResult = detectFonts(["MiSans", "HarmonyOS Sans", "OPPO Sans", "vivo Sans", "Honor Sans", "Alibaba PuHuiTi", "WPS Fangzheng", "FZLanTingHeiS"], probeVendor);
+  const chineseFontsUnavailable = simplifiedResult.unavailable || traditionalResult.unavailable;
+  const vendorFontsUnavailable = vendorResult.unavailable;
+  const simplifiedFonts = simplifiedResult.matched;
+  const traditionalFonts = traditionalResult.matched;
+  const vendorFonts = vendorResult.matched;
   const domesticBrowser = matchAny(`${uaLower} ${brands.toLowerCase()}`, ["micromessenger", "qqbrowser", "mqqbrowser", "quark", "ucbrowser", "ucweb", "baiduboxapp", "baidubrowser", "miuibrowser", "mibrowser", "huaweibrowser", "heytapbrowser", "oppobrowser", "vivobrowser", "360se", "360ee", "qihoobrowser", "sogoumobilebrowser", "2345browser", "lbbrowser"]);
   const domesticDevice = matchAny(`${uaLower} ${platform ?? ""}`, ["harmonyos", "huawei", "honor", "xiaomi", "redmi", "oppo", "vivo", "realme", "oneplus", "miui"]);
   const chineseVariant = languages.some((lang) => /zh-(tw|hk|mo)|zh-hant/i.test(lang)) ? text.signalValues.traditionalChinese : languages.some((lang) => /zh-cn|zh-sg|zh-hans|zh/i.test(lang)) ? text.signalValues.simplifiedChinese : null;
@@ -183,8 +206,12 @@ export function collectBrowserSignals(region: RegionCode, text: DetectorLocaleTe
       makeSignalScore("timezone", label.timezone, timezone, 26, rules.timezoneScore(timezone ?? ""), text, config),
       makeSignalScore("language", label.language, languages.join(", "), 5, rules.languageScore(languages), text, config),
       makeSignal("languageVariant", label.languageVariant, chineseVariant || value.noLanguageVariant, 12, Boolean(chineseVariant), text, config),
-      makeSignalScore("chineseFonts", label.chineseFonts, simplifiedFonts.length ? `${value.scFonts}：${simplifiedFonts.join(" / ")}` : traditionalFonts.length ? `${value.tcFonts}：${traditionalFonts.join(" / ")}` : value.noFonts, 16, rules.fontScore(simplifiedFonts.length, traditionalFonts.length), text, config),
-      makeSignalScore("vendorFonts", label.vendorFonts, vendorFonts.length ? `${value.vendorFontsFound}：${vendorFonts.join(" / ")}` : value.noVendorFonts, 0, rules.vendorFontScore(vendorFonts.length), text, config),
+      chineseFontsUnavailable
+        ? { ...makeSignalScore("chineseFonts", label.chineseFonts, value.notMeasured, 16, 0, text, config), assessment: "unknown" as const, observation: "unavailable" as const }
+        : makeSignalScore("chineseFonts", label.chineseFonts, simplifiedFonts.length ? `${value.scFonts}：${simplifiedFonts.join(" / ")}` : traditionalFonts.length ? `${value.tcFonts}：${traditionalFonts.join(" / ")}` : value.noFonts, 16, rules.fontScore(simplifiedFonts.length, traditionalFonts.length), text, config),
+      vendorFontsUnavailable
+        ? { ...makeSignalScore("vendorFonts", label.vendorFonts, value.notMeasured, 0, 0, text, config), assessment: "unknown" as const, observation: "unavailable" as const }
+        : makeSignalScore("vendorFonts", label.vendorFonts, vendorFonts.length ? `${value.vendorFontsFound}：${vendorFonts.join(" / ")}` : value.noVendorFonts, 0, rules.vendorFontScore(vendorFonts.length), text, config),
       makeSignal("domesticBrowser", label.domesticBrowser, domesticBrowser ? `${value.domesticBrowserFound}：${domesticBrowser}` : value.noDomesticBrowser, 0, Boolean(domesticBrowser), text, config),
       makeSignal("domesticDevice", label.domesticDevice, domesticDevice ? `${value.domesticDeviceFound}：${domesticDevice}` : value.noDomesticDevice, 0, Boolean(domesticDevice), text, config),
       makeSignalScore("locale", label.locale, locale, 4, rules.localeScore(locale ?? ""), text, config),
@@ -205,12 +232,113 @@ export function collectBrowserSignals(region: RegionCode, text: DetectorLocaleTe
   };
 }
 
-export function isPublicIp(ip: string) {
-  if (ip.includes(":")) return !/^(::1|fc|fd|fe80:)/i.test(ip);
-  const parts = ip.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((part) => Number.isNaN(part))) return false;
+function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+  const match = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!match) return null;
+  const rawParts = match.slice(1);
+  if (rawParts.some((part) => part.length > 1 && part.startsWith("0"))) return null;
+  const parts = rawParts.map(Number);
+  if (parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return null;
+  return [parts[0], parts[1], parts[2], parts[3]];
+}
+
+function isPublicIpv4Octets(parts: [number, number, number, number]): boolean {
   const [a, b] = parts;
-  return !(a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) || a === 0);
+  return !(
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a >= 224
+  );
+}
+
+function parseIpv6Groups(ip: string): number[] | null {
+  const lower = ip.toLowerCase();
+  if (!lower || /[^0-9a-f:.]/.test(lower)) return null;
+  const doubleColons = lower.split("::");
+  if (doubleColons.length > 2) return null;
+  const parseSide = (side: string, allowV4: boolean): number[] | null => {
+    if (!side) return [];
+    if (side.startsWith(":") || side.endsWith(":")) return null;
+    const parts = side.split(":");
+    const groups: number[] = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (!part) return null;
+      if (part.includes(".")) {
+        if (!allowV4 || i !== parts.length - 1) return null;
+        const octets = parseIpv4Octets(part);
+        if (!octets) return null;
+        groups.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+        groups.push(parseInt(part, 16));
+      }
+    }
+    return groups;
+  };
+  if (doubleColons.length === 2) {
+    const [leftRaw, rightRaw] = doubleColons;
+    const left = parseSide(leftRaw, false);
+    const right = parseSide(rightRaw, true);
+    if (!left || !right) return null;
+    const fill = 8 - left.length - right.length;
+    if (fill < 1) return null;
+    return [...left, ...new Array<number>(fill).fill(0), ...right];
+  }
+  const groups = parseSide(lower, true);
+  return groups && groups.length === 8 ? groups : null;
+}
+
+export function isPublicIp(ip: string): boolean {
+  const clean = ip.trim();
+  if (!clean) return false;
+  if (clean.includes(":")) {
+    const groups = parseIpv6Groups(clean);
+    if (!groups) return false;
+    // Reject ::/96 (unspecified ::, loopback ::1, and deprecated IPv4-compatible ::w.x.y.z).
+    if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0) {
+      return false;
+    }
+    // Check embedded IPv4 for IPv4-mapped ::ffff:0:0/96 and NAT64 64:ff9b::/96.
+    const isMapped = groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff;
+    const isNat64 = groups[0] === 0x0064 && groups[1] === 0xff9b && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0;
+    if (isMapped || isNat64) {
+      return isPublicIpv4Octets([(groups[6] >> 8) & 0xff, groups[6] & 0xff, (groups[7] >> 8) & 0xff, groups[7] & 0xff]);
+    }
+    const first = groups[0];
+    if ((first & 0xfe00) === 0xfc00) return false; // fc00::/7 ULA
+    if ((first & 0xffc0) === 0xfe80) return false; // fe80::/10 link-local
+    if ((first & 0xffc0) === 0xfec0) return false; // fec0::/10 site-local
+    if ((first & 0xff00) === 0xff00) return false; // ff00::/8 multicast
+    if (first === 0x2001 && groups[1] === 0x0db8) return false; // 2001:db8::/32 documentation
+    if (first === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return false; // 100::/64 discard
+    return true;
+  }
+  const parts = parseIpv4Octets(clean);
+  return parts ? isPublicIpv4Octets(parts) : false;
+}
+
+function canonicalIpKey(ip: string | null | undefined): string | null {
+  const clean = ip?.trim();
+  if (!clean) return null;
+  if (clean.includes(":")) {
+    const groups = parseIpv6Groups(clean);
+    return groups ? `v6:${groups.map((group) => group.toString(16)).join(":")}` : clean.toLowerCase();
+  }
+  const octets = parseIpv4Octets(clean);
+  return octets ? `v4:${octets.join(".")}` : clean.toLowerCase();
+}
+
+export function sameIpAddress(a: string | null | undefined, b: string | null | undefined): boolean {
+  const keyA = canonicalIpKey(a);
+  const keyB = canonicalIpKey(b);
+  return Boolean(keyA && keyB && keyA === keyB);
 }
 
 // 总分 = 所有命中项加分之�和，封顶 100；浏览器侧与 Claude 侧同一项只取一次更高分。
@@ -223,5 +351,5 @@ export function signalsScore(...groups: SignalResult[][]) {
       if (signal.contribution > current) scoreMap.set(signal.id, signal.contribution);
     }
   }
-  return Array.from(scoreMap.values()).reduce((sum, value) => sum + value, 0);
+  return Math.min(100, Array.from(scoreMap.values()).reduce((sum, value) => sum + value, 0));
 }
