@@ -11,6 +11,15 @@ import { activeRuntimePolicy } from "./environment-runtime";
 import { policyAffectsSignal } from "./environment-actions";
 import { exitNetworkType } from "./network-type";
 
+export function evaluateWebrtcExitConsistency(
+  publicIps: string[],
+  ipIntel: Pick<BrowserIpIntelligence, "ipv4" | "ipv6" | "primary"> | null,
+): boolean | null {
+  const knownExits = [ipIntel?.ipv4, ipIntel?.ipv6, ipIntel?.primary?.ip].filter((ip): ip is string => Boolean(ip));
+  if (knownExits.length === 0) return null;
+  return publicIps.every((ip) => knownExits.some((exitIp) => sameIpAddress(ip, exitIp)));
+}
+
 export type BrowserScan = {
   signals: SignalResult[];
   snapshot: BrowserEnvironmentSnapshot;
@@ -56,8 +65,7 @@ export async function runBrowserScan(region: RegionCode, locale: LocaleCode, tex
   const consistency = byId.get("webrtcConsistency");
   if (consistency && webrtc.supported && !webrtc.error) {
     const noCandidates = webrtc.publicIps.length === 0;
-    const knownExit = ipIntel?.ipv4 ?? primary?.ip;
-    const matches = knownExit ? webrtc.publicIps.every((ip) => ip === knownExit) : null;
+    const matches = evaluateWebrtcExitConsistency(webrtc.publicIps, ipIntel);
     Object.assign(consistency, {
       value: noCandidates ? (locale.startsWith("zh") ? "无公网候选地址，无需出口核对" : "No public candidates; exit comparison unnecessary") : matches === null ? (locale.startsWith("zh") ? "候选地址已采样，出口数据不足" : "Candidates sampled; exit data unavailable") : matches ? (locale.startsWith("zh") ? "候选地址与出口一致" : "Candidates match exit") : (locale.startsWith("zh") ? "候选地址与出口不同" : "Candidates differ from exit"),
       assessment: noCandidates || matches === true ? "ok" : matches === false ? "warning" : "unknown",

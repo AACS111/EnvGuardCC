@@ -753,3 +753,217 @@ test('GuardSitesSettings 在保存失败时不清空用户草稿输入', async (
   assert.equal(inputAfter.props.value, 'bad.example.com');
   assert.ok(collectText(tree).includes('无效域名：bad domain'));
 });
+
+function mockFetchWindow(t, fetchImpl, runtimeToken) {
+  const prevFetch = globalThis.fetch;
+  const prevWindowDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  globalThis.fetch = fetchImpl;
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    writable: true,
+    value: runtimeToken === undefined ? {} : { __CHECKCC_TOKEN__: runtimeToken },
+  });
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+    if (prevWindowDesc) Object.defineProperty(globalThis, 'window', prevWindowDesc);
+    else delete globalThis.window;
+  });
+}
+
+test('PR3 回归: repairLocalGuardService 复用运行时令牌或降级拉取 /session 令牌', async (t) => {
+  const { repairLocalGuardService } = require(path.join(root, 'src/detection/protection.ts'));
+  const calls = [];
+  mockFetchWindow(t, async (url, init) => {
+    calls.push({ url, method: init?.method, headers: init?.headers || {} });
+    if (url.endsWith('/session?tokenOnly=1')) {
+      return new Response(JSON.stringify({ token: 'fallback-token-123' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ ok: true, service: 'ready' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  });
+
+  const res1 = await repairLocalGuardService();
+  assert.deepEqual(res1, { ok: true, service: 'ready' });
+  assert.equal(calls.length, 2);
+  assert.match(calls[0].url, /\/session\?tokenOnly=1$/);
+  assert.match(calls[1].url, /\/local-guard\/service$/);
+  assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[1].headers['X-CheckCC-Token'], 'fallback-token-123');
+
+  calls.length = 0;
+  globalThis.window.__CHECKCC_TOKEN__ = 'injected-token-456';
+  const res2 = await repairLocalGuardService();
+  assert.deepEqual(res2, { ok: true, service: 'ready' });
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /\/local-guard\/service$/);
+  assert.equal(calls[0].headers['X-CheckCC-Token'], 'injected-token-456');
+});
+
+test('PR3 回归: helperRequest 与 protectionRequest 在非 JSON 502 响应时返回 HTTP 状态而非 SyntaxError', async (t) => {
+  const { helperRequest } = require(path.join(root, 'src/detection/local-helper.ts'));
+  const { protectionRequest } = require(path.join(root, 'src/detection/protection.ts'));
+  mockFetchWindow(t, async () => new Response('<html>502 Bad Gateway</html>', {
+    status: 502,
+    headers: { 'Content-Type': 'text/html' },
+  }), 'tok-1');
+
+  await assert.rejects(() => helperRequest('/protection'), (err) => {
+    assert.equal(err.message, 'HTTP 502');
+    assert.equal(err instanceof SyntaxError, false);
+    return true;
+  });
+  await assert.rejects(() => protectionRequest('status'), (err) => {
+    assert.equal(err.message, 'HTTP 502');
+    assert.equal(err instanceof SyntaxError, false);
+    return true;
+  });
+});
+
+test('PR3 回归: anti-ban 请求优先复用注入令牌并在缺失时降级读取 /session', async (t) => {
+  const { accountProfilesAction, updateExitPolicyRequest } = require(path.join(root, 'src/detection/anti-ban.ts'));
+  const seenUrls = [];
+  const seenTokens = [];
+  mockFetchWindow(t, async (url, init) => {
+    seenUrls.push(url);
+    if (url.endsWith('/session?tokenOnly=1')) {
+      return new Response(JSON.stringify({ token: 'fallback-anti-ban' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    seenTokens.push(init?.headers?.['X-CheckCC-Token']);
+    return new Response(JSON.stringify({ mode: 'country', activeId: 'default', profiles: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }, 'injected-anti-ban');
+
+  await updateExitPolicyRequest({ mode: 'country' });
+  assert.equal(seenUrls.some((u) => u.includes('/session?tokenOnly=1')), false);
+  assert.deepEqual(seenTokens, ['injected-anti-ban']);
+
+  seenUrls.length = 0;
+  seenTokens.length = 0;
+  delete globalThis.window.__CHECKCC_TOKEN__;
+  await accountProfilesAction({ action: 'verify-exit', id: 'default' });
+  assert.equal(seenUrls.filter((u) => u.includes('/session?tokenOnly=1')).length, 1);
+  assert.deepEqual(seenTokens, ['fallback-anti-ban']);
+});
+
+test('PR3 回归: evaluateWebrtcExitConsistency 规范化 IPv6 与双栈出口地址比较', () => {
+  const { evaluateWebrtcExitConsistency } = require(path.join(root, 'src/detection/browser-scan.ts'));
+  assert.equal(evaluateWebrtcExitConsistency(['2001:0DB8:0000:0000:0000:0000:0000:0001'], { ipv4: null, ipv6: '2001:db8::1', primary: null }), true);
+  assert.equal(evaluateWebrtcExitConsistency(['203.0.113.5', '2001:db8::9'], { ipv4: '203.0.113.5', ipv6: '2001:0db8::9', primary: null }), true);
+  assert.equal(evaluateWebrtcExitConsistency(['198.51.100.7'], { ipv4: '203.0.113.5', ipv6: null, primary: null }), false);
+  assert.equal(evaluateWebrtcExitConsistency(['203.0.113.5'], null), null);
+});
+
+test('PR3 回归: useProtection 仅在初始状态读取 TimeoutError 标为断连，follow-up resume 超时保留已连接态', async (t) => {
+  const prevWindow = globalThis.window;
+  globalThis.window = globalThis.window || {};
+  t.after(() => {
+    globalThis.window = prevWindow;
+  });
+
+  // Scenario A: GET /protection succeeds, follow-up resume throws TimeoutError -> stays connected
+  const followUpHarness = mountWithMockReact(t, path.join(root, 'src/components/detector/useProtection.ts'), {
+    '@/detection/protection': {
+      protectionRequest: async (action) => {
+        if (action === 'resume') throw new DOMException('timeout', 'TimeoutError');
+        return { enabled: false, desiredEnabled: true, phase: 'idle', issues: [], history: [], tun: { state: 'ready' } };
+      },
+    },
+    '@/detection/protection-connection.mjs': { watchProtectionConnection: () => () => {} },
+    '@/detection/page-visibility': { isAppWindowHidden: () => false, subscribeAppVisibility: () => () => {} },
+  });
+  let stateA = followUpHarness.render(followUpHarness.mod.useProtection, undefined);
+  await followUpHarness.flushEffects();
+  await settle();
+  stateA = followUpHarness.render(followUpHarness.mod.useProtection, undefined);
+  assert.equal(stateA.connected, true);
+  assert.equal(stateA.error, 'timeout');
+
+  // Scenario B: initial GET /protection throws TimeoutError -> marks disconnected
+  const initialHarness = mountWithMockReact(t, path.join(root, 'src/components/detector/useProtection.ts'), {
+    '@/detection/protection': {
+      protectionRequest: async () => {
+        throw new DOMException('timeout', 'TimeoutError');
+      },
+    },
+    '@/detection/protection-connection.mjs': { watchProtectionConnection: () => () => {} },
+    '@/detection/page-visibility': { isAppWindowHidden: () => false, subscribeAppVisibility: () => () => {} },
+  });
+  let stateB = initialHarness.render(initialHarness.mod.useProtection, undefined);
+  await initialHarness.flushEffects();
+  await settle();
+  stateB = initialHarness.render(initialHarness.mod.useProtection, undefined);
+  assert.equal(stateB.connected, false);
+});
+
+test('PR3 回归: ProtectionWorkspace 在熔断且本地防误连存在 guardError 时不宣称防误连已合闸或已拦截直连', async (t) => {
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    scrollTo() {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  t.after(() => {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  });
+  const harness = mountWithMockReact(t, path.join(root, 'src/components/detector/ProtectionWorkspace.tsx'), {
+    '@/detection/anti-ban': {
+      exitPolicyRequest: async () => ({ mode: 'country', anchor: { countryCode: 'US' }, circuitBreak: { active: true, reason: 'country drift' } }),
+      confirmExitAnchorRequest: async () => ({ mode: 'country', anchor: { countryCode: 'US' }, circuitBreak: null }),
+      accountProfilesRequest: async () => ({ activeId: 'default', profiles: [] }),
+    },
+    '@/detection/page-visibility': { isAppWindowHidden: () => true, subscribeAppVisibility: () => () => {} },
+  });
+  const { ProtectionWorkspace } = harness.mod;
+  const { verificationScores } = require(path.join(root, 'src/detection/verification-score.ts'));
+  const props = {
+    locale: 'zh',
+    connected: true,
+    busy: false,
+    browser: [],
+    claude: [],
+    signals: [],
+    scores: verificationScores([], []),
+    baseline: null,
+    geo: null,
+    target: null,
+    cards: null,
+    filter: 'all',
+    search: '',
+    onFilter: () => {},
+    onSearch: () => {},
+    onToggle: () => {},
+    onStop: () => {},
+    onMonitor: () => {},
+    onRefresh: () => {},
+    onSelect: () => {},
+    onEnableTun: async () => {},
+    proxyAddress: null,
+    onProxyAddress: () => {},
+    onProxyChanged: () => {},
+    report: {
+      phase: 'idle',
+      enabled: false,
+      target: null,
+      issues: [],
+      history: [],
+      lastTestAt: null,
+      nextTestAt: null,
+      runId: null,
+      score: null,
+      alarm: false,
+      monitoring: false,
+      intervalMs: 60000,
+      tun: { state: 'ready', guardError: 'WFP bind failed', guardPending: false },
+    },
+  };
+  harness.render(ProtectionWorkspace, props);
+  await harness.flushEffects();
+  const tree = harness.render(ProtectionWorkspace, props);
+  const rendered = collectText(tree);
+  assert.ok(rendered.includes('本地拦截状态待确认') || rendered.includes('本地防误连状态待确认'));
+  assert.equal(rendered.includes('防误连已合闸'), false);
+  assert.equal(rendered.includes('防误连已自动合闸'), false);
+  assert.equal(rendered.includes('已拦截直连'), false);
+  assert.equal(rendered.includes('已合闸拦截'), false);
+});
