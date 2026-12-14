@@ -39,6 +39,15 @@ function isValidStoredPolicyShape(raw) {
   if (raw.mode === "static" && raw.anchor !== undefined && raw.anchor !== null && !normalized.anchor?.ip) {
     return false;
   }
+  if (raw.mode === "region" && raw.anchor !== undefined && raw.anchor !== null && !normalized.anchor?.region) {
+    return false;
+  }
+  if (raw.mode === "city" && raw.anchor !== undefined && raw.anchor !== null && !normalized.anchor?.city) {
+    return false;
+  }
+  if (raw.mode !== "any" && raw.anchor !== undefined && raw.anchor !== null && !normalized.anchor?.countryCode) {
+    return false;
+  }
   return true;
 }
 
@@ -122,6 +131,12 @@ export function updateExitPolicySettings(stateDir, patch = {}) {
     if (next.mode === "static" && next.anchor && !next.anchor.ip) {
       throw new Error("切换到静态出口模式前请清除缺少 IP 的旧锚点或重新确认当前出口。");
     }
+    if (next.mode === "region" && next.anchor && !next.anchor.region) {
+      throw new Error("切换到州/省锚定模式前请清除缺少州/省信息的旧锚点或重新确认当前出口。");
+    }
+    if (next.mode === "city" && next.anchor && !next.anchor.city) {
+      throw new Error("切换到城市锚定模式前请清除缺少城市信息的旧锚点或重新确认当前出口。");
+    }
     if (corrupted) await backupCorruptedPolicy(stateDir);
     return saveExitPolicyUnlocked(stateDir, next);
   });
@@ -134,9 +149,19 @@ export function confirmExitAnchor(stateDir, exit) {
     if (anchor.ip && isIP(anchor.ip) === 0) {
       throw new Error("出口 IP 格式无效，无法绑定新锚点。");
     }
+    const compliance = evaluateExitPolicy({ mode: "any", anchor: null }, exit);
+    if (!compliance.allowed) {
+      throw new Error(compliance.reason || "当前出口不在 Claude 支持地区范围内，无法绑定新锚点。");
+    }
     const current = await readExitPolicyUnlocked(stateDir);
     if (current.mode === "static" && !anchor.ip) {
       throw new Error("静态出口模式需要有效的出口 IP，无法绑定新锚点。");
+    }
+    if (current.mode === "region" && !anchor.region) {
+      throw new Error("州/省锚定模式需要有效的出口州/省信息，无法绑定新锚点。");
+    }
+    if (current.mode === "city" && !anchor.city) {
+      throw new Error("城市锚定模式需要有效的出口城市信息，无法绑定新锚点。");
     }
     const next = {
       ...current,
@@ -155,11 +180,58 @@ export function ensureExitAnchorBound(stateDir, exit) {
     if (current.mode === "static" && (!candidate?.ip || isIP(candidate.ip) === 0)) {
       throw new Error("静态出口模式需要有效的出口 IP，无法自动绑定锚点。");
     }
+    if (current.mode === "region" && !candidate?.region) {
+      throw new Error("州/省锚定模式需要有效的出口州/省信息，无法自动绑定锚点。");
+    }
+    if (current.mode === "city" && !candidate?.city) {
+      throw new Error("城市锚定模式需要有效的出口城市信息，无法自动绑定锚点。");
+    }
     const bound = bindAnchorIfEmpty(current, exit);
     if (bound.anchor !== current.anchor) {
       return saveExitPolicyUnlocked(stateDir, bound);
     }
     return current;
+  });
+}
+
+export function evaluateAndBindExitPolicy(stateDir, exit) {
+  return serialize(stateDir, async () => {
+    const current = await readExitPolicyUnlocked(stateDir);
+    if (current.circuitBreak?.active) {
+      return {
+        allowed: false,
+        violation: "circuit_break_active",
+        severity: "critical",
+        reason: current.circuitBreak.reason || "当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再放行。",
+        matchedCidr: null,
+        anchor: current.anchor,
+        current: createAnchorFromExit(exit),
+        needsAnchorBind: false,
+        policy: current,
+      };
+    }
+    const evaluation = evaluateExitPolicy(current, exit);
+    if (!evaluation.allowed) {
+      return { ...evaluation, policy: current };
+    }
+    if (evaluation.needsAnchorBind) {
+      const candidate = createAnchorFromExit(exit);
+      if (current.mode === "static" && (!candidate?.ip || isIP(candidate.ip) === 0)) {
+        throw new Error("静态出口模式需要有效的出口 IP，无法自动绑定锚点。");
+      }
+      if (current.mode === "region" && !candidate?.region) {
+        throw new Error("州/省锚定模式需要有效的出口州/省信息，无法自动绑定锚点。");
+      }
+      if (current.mode === "city" && !candidate?.city) {
+        throw new Error("城市锚定模式需要有效的出口城市信息，无法自动绑定锚点。");
+      }
+      const bound = bindAnchorIfEmpty(current, exit);
+      if (bound.anchor !== current.anchor) {
+        const saved = await saveExitPolicyUnlocked(stateDir, bound);
+        return { ...evaluation, anchor: saved.anchor, policy: saved };
+      }
+    }
+    return { ...evaluation, policy: current };
   });
 }
 

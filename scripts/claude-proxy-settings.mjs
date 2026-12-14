@@ -4,9 +4,12 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 const proxyKeys = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'all_proxy'];
-const fileQueues = new Map();
+const sharedQueue = (globalThis[Symbol.for('envguardcc.claudeSettingsQueue')] ??= {
+  fileQueues: new Map(),
+  dispatchLock: Promise.resolve(),
+});
+const { fileQueues } = sharedQueue;
 const activeStacks = new Map();
-let dispatchLock = Promise.resolve();
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 // 崩溃后配置里可能留着 EGCC 自己的代理；它既不能当用户原值保存，也不能在恢复时写回去。
 function isOwnProxy(value, proxy) {
@@ -52,7 +55,7 @@ async function resolveTargetFile(file) {
   }
 }
 
-async function writeAtomic(file, content, { expectedBeforeRaw, hasExpected = false } = {}) {
+async function writeAtomic(file, content, { expectedBeforeRaw, hasExpected = false, settingsFile = null, expectedTargetFile = null } = {}) {
   await mkdir(path.dirname(file), { recursive: true });
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
@@ -60,6 +63,10 @@ async function writeAtomic(file, content, { expectedBeforeRaw, hasExpected = fal
     if (hasExpected) {
       const latestRaw = await readRaw(file);
       if (latestRaw !== expectedBeforeRaw) return false;
+    }
+    if (expectedTargetFile && settingsFile) {
+      const latestTarget = await resolveTargetFile(settingsFile);
+      if (latestTarget !== expectedTargetFile) return false;
     }
     await rename(temporary, file);
     return true;
@@ -73,12 +80,18 @@ async function save(file, value) {
 export function createClaudeProxySettings({ stateDir, configDir = process.env.CLAUDE_CONFIG_DIR || path.join(homedir(), '.claude') }) {
   const settingsFile = path.resolve(configDir, 'settings.json');
   const backupFile = path.join(stateDir, 'claude-proxy-backup.json');
-  const serialize = action => (...args) => {
+  const serialize = (action, { allowDanglingFallback = false } = {}) => (...args) => {
     let run;
     const result = new Promise((resolve, reject) => {
       run = async () => {
         try {
-          const queueKey = await resolveTargetFile(settingsFile);
+          let queueKey;
+          try {
+            queueKey = await resolveTargetFile(settingsFile);
+          } catch (error) {
+            if (!allowDanglingFallback) throw error;
+            queueKey = settingsFile;
+          }
           const previous = fileQueues.get(queueKey) ?? Promise.resolve();
           const pending = previous.then(() => action(...args));
           const tail = pending.catch(() => {}).finally(() => {
@@ -91,8 +104,8 @@ export function createClaudeProxySettings({ stateDir, configDir = process.env.CL
         }
       };
     });
-    const nextDispatch = dispatchLock.then(run, run);
-    dispatchLock = nextDispatch.catch(() => {});
+    const nextDispatch = sharedQueue.dispatchLock.then(run, run);
+    sharedQueue.dispatchLock = nextDispatch.catch(() => {});
     return result;
   };
 
@@ -209,6 +222,8 @@ export function createClaudeProxySettings({ stateDir, configDir = process.env.CL
       const wrote = await writeAtomic(targetFile, JSON.stringify(settings, null, 2) + '\n', {
         expectedBeforeRaw: beforeRaw,
         hasExpected: true,
+        settingsFile,
+        expectedTargetFile: targetFile,
       });
       if (wrote) {
         registerStackEntry(targetFile, proxy, backup);
@@ -258,11 +273,14 @@ export function createClaudeProxySettings({ stateDir, configDir = process.env.CL
           try { isSymlink = (await lstat(settingsFile)).isSymbolicLink(); } catch { isSymlink = false; }
           if (!backup.hadFile && Object.keys(settings).length === 0 && !isSymlink && targetFile === resolvedSettings) {
             if ((await readRaw(targetFile)) !== beforeRaw) continue;
+            if ((await resolveTargetFile(settingsFile)) !== targetFile) continue;
             await rm(targetFile);
           } else {
             const wrote = await writeAtomic(targetFile, JSON.stringify(settings, null, 2) + '\n', {
               expectedBeforeRaw: beforeRaw,
               hasExpected: true,
+              settingsFile,
+              expectedTargetFile: targetFile,
             });
             if (!wrote) continue;
           }
@@ -275,5 +293,5 @@ export function createClaudeProxySettings({ stateDir, configDir = process.env.CL
     throw new Error('Claude 配置文件正被并发修改，原始备份已保留，请重试恢复。');
   }
 
-  return { apply: serialize(apply), restore: serialize(restore) };
+  return { apply: serialize(apply), restore: serialize(restore, { allowDanglingFallback: true }) };
 }
