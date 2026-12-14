@@ -17,16 +17,26 @@ const connectionDetails = {
   EGCC_QUERY_SERVICE: '无法读取防误连服务的运行状态。',
   EGCC_SERVICE_STOPPED: 'Windows 防误连服务目前已停止。',
   EGCC_SERVICE_OUTDATED: '已安装的防误连服务版本已过期，请点击「安装或修复防误连服务」更新。',
+  EGCC_SERVICE_CORRUPT: '防误连服务组件文件缺失或已损坏，请点击「安装或修复防误连服务」重新修复。',
   EGCC_PIPE_ACCESS: '当前 Windows 账号无法连接防误连服务的命名管道。',
   EGCC_PIPE_TIMEOUT: '防误连服务未及时打开命名管道。',
   EGCC_PIPE_IDENTITY: '无法验证命名管道属于 Windows 防误连服务。',
 };
 
-function connectionFailure(stderr, exitCode) {
+function connectionFailure(stderr, exitCode, phase = 'request') {
   const code = stderr.trim().split(/\r?\n/).at(-1) ?? '';
   const detail = connectionDetails[code] ?? connectionDetails[code.split(':')[0]] ??
     (exitCode === 0 ? '已连接命名管道，防误连工作进程未完成握手。' : null);
-  return new Error(detail ? `${serviceUnavailable}。 ${detail}` : SERVICE_UNAVAILABLE);
+  return Object.assign(
+    new Error(detail ? `${serviceUnavailable}。 ${detail}` : SERVICE_UNAVAILABLE),
+    { serviceCode: code || null, servicePhase: phase },
+  );
+}
+
+export function isWindowsGuardServiceAbsentOrStopped(error) {
+  const target = error?.serviceCode || error?.servicePhase ? error : error?.cause;
+  return target?.servicePhase === 'handshake'
+    && (target?.serviceCode === 'EGCC_OPEN_SERVICE:1060' || target?.serviceCode === 'EGCC_SERVICE_STOPPED');
 }
 
 export async function repairWindowsGuardService() {
@@ -50,8 +60,13 @@ export function createWindowsGuardServiceClient({ launch = spawn } = {}) {
     let nextId = 0;
     let closed = false;
     let stderr = '';
+    let readySettled = false;
 
-    function close(error = connectionFailure(stderr)) {
+    function failConnection(stderrSnapshot, exitCode, phase = readySettled ? 'request' : 'handshake') {
+      return connectionFailure(stderrSnapshot, exitCode, phase);
+    }
+
+    function close(error = failConnection(stderr)) {
       if (closed) return;
       closed = true;
       if (session === connection) session = undefined;
@@ -66,7 +81,10 @@ export function createWindowsGuardServiceClient({ launch = spawn } = {}) {
     }
 
     function request(method, params, timeout) {
-      if (closed) return Promise.reject(new Error(SERVICE_UNAVAILABLE));
+      if (closed) return Promise.reject(Object.assign(new Error(SERVICE_UNAVAILABLE), {
+        serviceCode: null,
+        servicePhase: readySettled ? 'request' : 'handshake',
+      }));
       return new Promise((resolve, reject) => {
         const id = ++nextId;
         const timer = setTimeout(() => {
@@ -81,7 +99,7 @@ export function createWindowsGuardServiceClient({ launch = spawn } = {}) {
     const connection = { request, close, ready: null };
     child.stderr?.on('data', chunk => { stderr = (stderr + chunk).slice(-2048); });
     child.on('error', () => close());
-    child.on('close', code => close(connectionFailure(stderr, code)));
+    child.on('close', code => close(failConnection(stderr, code)));
     child.stdin.on('error', () => {
       if (!child.stderr) close();
     });
@@ -100,19 +118,34 @@ export function createWindowsGuardServiceClient({ launch = spawn } = {}) {
       else waiter.resolve(response.result);
     });
     connection.ready = request('health', null, 8000).then(result => {
-      if (result?.version !== 1) throw new Error(SERVICE_UNAVAILABLE);
+      if (result?.version !== 1) {
+        throw Object.assign(new Error(SERVICE_UNAVAILABLE), { serviceCode: null, servicePhase: 'handshake' });
+      }
+      readySettled = true;
     }).catch(error => {
       close();
-      throw error.message.startsWith(serviceUnavailable) ? error : new Error(SERVICE_UNAVAILABLE, { cause: error });
+      const base = error?.message?.startsWith(serviceUnavailable)
+        ? error
+        : new Error(SERVICE_UNAVAILABLE, { cause: error });
+      throw Object.assign(base, {
+        serviceCode: error?.serviceCode ?? null,
+        servicePhase: 'handshake',
+      });
     });
     return connection;
   }
 
   return {
-    async apply({ programs = [], quicPrograms = [], tunPrograms = null, ...options }) {
+    async apply({ programs = [], quicPrograms = [], tunPrograms = null, canApply = null, hostsContent = null, hostsDomains = null, ...options }) {
       const current = session ??= open();
       await current.ready;
-      await current.request('apply', { ...options, programs, quicPrograms, tunPrograms }, 45000);
+      if (typeof canApply === 'function' && !canApply()) {
+        throw new Error('虚拟网卡状态已变化，请重新检测后再启动保护。');
+      }
+      const nextHostsContent = options.action === 'release' || (Array.isArray(hostsDomains) && hostsDomains.length > 0)
+        ? null
+        : hostsContent;
+      await current.request('apply', { ...options, hostsContent: nextHostsContent, hostsDomains, programs, quicPrograms, tunPrograms }, 45000);
     },
     async syncExitLock(lockOnExit) {
       const current = session;
@@ -120,10 +153,15 @@ export function createWindowsGuardServiceClient({ launch = spawn } = {}) {
       await current.ready;
       await current.request('exit-lock', { lockOnExit }, 4000);
     },
-    async shutdown() {
+    async shutdown({ detach = true } = {}) {
       const current = session;
       if (!current) return;
-      try { await current.ready; await current.request('detach', null, 4000); }
+      try {
+        if (detach !== false) {
+          await current.ready;
+          await current.request('detach', null, 4000);
+        }
+      }
       catch { /* A disconnected client is cleaned up by the service. */ }
       finally { current.close(); }
     },

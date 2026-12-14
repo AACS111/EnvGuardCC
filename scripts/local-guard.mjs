@@ -2,7 +2,7 @@
 // 未开启环境防护时，通过受管 hosts 区块 + Windows 防火墙出站规则（按 Claude.exe 路径）
 // 阻止本机直连或 TUN 下的 Claude 误连；开启保护时仅允许经已验证的 TUN 出站。
 
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
@@ -14,7 +14,7 @@ import { applyHostsGuardWithService } from './timezone-service.mjs';
 import { detectInstalledBrowsers, loadBrowserPreference, pickBrowser } from './browser-catalog.mjs';
 import { readWindowsFirewallDrops } from './session-monitor.mjs';
 import { PROBE_TARGETS, TUN_PATTERN } from './windows-tun.mjs';
-import { createWindowsGuardServiceClient } from './windows-guard-service.mjs';
+import { createWindowsGuardServiceClient, isWindowsGuardServiceAbsentOrStopped } from './windows-guard-service.mjs';
 
 
 export const GUARD_START_MARKER = '# >>> EnvGuardCC Local Guard START';
@@ -146,7 +146,7 @@ export async function saveLocalGuardSettings(stateDir, input) {
 }
 
 function psSingleQuote(value) {
-  return `'${String(value).replace(/'/g, "''")}'`;
+  return `'${String(value).replace(/['\u2018-\u201b]/g, '$&$&')}'`;
 }
 
 function normalizeProgramList(programs, platform = process.platform) {
@@ -169,14 +169,47 @@ function normalizeProgramList(programs, platform = process.platform) {
 }
 
 const FIREWALL_LOG_ENABLE_LINES = [
-  '$egccLogBackup = if ($env:ENVGUARD_GUARD_STATE) { Join-Path $env:ENVGUARD_GUARD_STATE "firewall-log-backup.json" } else { Join-Path $env:ProgramData "EnvGuardCC\\firewall-log-backup.json" }',
-  'if (-not (Test-Path $egccLogBackup)) { try { New-Item -ItemType Directory -Force -Path (Split-Path $egccLogBackup) | Out-Null; $egccProfiles = @(Get-NetFirewallProfile -Profile Domain,Public,Private -ErrorAction SilentlyContinue | ForEach-Object { @{ Name = $_.Name; LogBlocked = $_.LogBlocked.ToString() } }); if ($egccProfiles.Count -gt 0) { ConvertTo-Json -InputObject $egccProfiles -Compress | Set-Content -Path $egccLogBackup -Encoding UTF8 } } catch {} }',
-  'Set-NetFirewallProfile -Profile Domain,Public,Private -LogBlocked True -ErrorAction SilentlyContinue',
+  '$egccProgramData = if ($env:ProgramData) { $env:ProgramData } else { [Environment]::GetFolderPath("CommonApplicationData") }',
+  '$egccLegacyLogBackup = Join-Path $egccProgramData "EnvGuardCC\\firewall-log-backup.json"',
+  '$egccLogBackup = if ($env:ENVGUARD_GUARD_STATE) { Join-Path $env:ENVGUARD_GUARD_STATE "firewall-log-backup.json" } else { $egccLegacyLogBackup }',
+  'if ((-not (Test-Path $egccLogBackup)) -and ($egccLogBackup -ne $egccLegacyLogBackup) -and (Test-Path $egccLegacyLogBackup)) {',
+  '  try {',
+  '    $egccItem = Get-Item -LiteralPath $egccLegacyLogBackup -Force -ErrorAction Stop',
+  '    if (($egccItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {',
+  '      $egccLegacyRaw = Get-Content -LiteralPath $egccLegacyLogBackup -Raw -Encoding UTF8',
+  '      $egccLegacyParsed = @($egccLegacyRaw | ConvertFrom-Json)',
+  '      if ($egccLegacyParsed.Count -gt 0 -and $egccLegacyParsed[0].Name -and $egccLegacyParsed[0].LogBlocked) {',
+  '        New-Item -ItemType Directory -Force -Path (Split-Path $egccLogBackup) | Out-Null',
+  '        Set-Content -LiteralPath $egccLogBackup -Value $egccLegacyRaw -Encoding UTF8',
+  '      }',
+  '    }',
+  '  } catch {}',
+  '}',
+  'if (-not (Test-Path $egccLogBackup)) { try { New-Item -ItemType Directory -Force -Path (Split-Path $egccLogBackup) | Out-Null; $egccProfiles = @(Get-NetFirewallProfile -Profile Domain,Public,Private -ErrorAction SilentlyContinue | ForEach-Object { @{ Name = $_.Name; LogBlocked = $_.LogBlocked.ToString() } }); if ($egccProfiles.Count -gt 0) { ConvertTo-Json -InputObject $egccProfiles -Compress | Set-Content -LiteralPath $egccLogBackup -Encoding UTF8 } } catch {} }',
+  'if (Test-Path $egccLogBackup) { Set-NetFirewallProfile -Profile Domain,Public,Private -LogBlocked True -ErrorAction SilentlyContinue }',
 ];
 
 const FIREWALL_LOG_RESTORE_LINES = [
-  '$egccLogBackup = if ($env:ENVGUARD_GUARD_STATE) { Join-Path $env:ENVGUARD_GUARD_STATE "firewall-log-backup.json" } else { Join-Path $env:ProgramData "EnvGuardCC\\firewall-log-backup.json" }',
-  'if (Test-Path $egccLogBackup) { try { $egccSaved = Get-Content -Path $egccLogBackup -Raw -Encoding UTF8 | ConvertFrom-Json; foreach ($p in @($egccSaved)) { if ($p.Name -and $p.LogBlocked) { Set-NetFirewallProfile -Name $p.Name -LogBlocked $p.LogBlocked -ErrorAction SilentlyContinue } }; Remove-Item -Path $egccLogBackup -Force -ErrorAction SilentlyContinue } catch {} }',
+  '$egccProgramData = if ($env:ProgramData) { $env:ProgramData } else { [Environment]::GetFolderPath("CommonApplicationData") }',
+  '$egccLegacyLogBackup = Join-Path $egccProgramData "EnvGuardCC\\firewall-log-backup.json"',
+  '$egccLogBackup = if ($env:ENVGUARD_GUARD_STATE) { Join-Path $env:ENVGUARD_GUARD_STATE "firewall-log-backup.json" } else { $egccLegacyLogBackup }',
+  '$egccRestoreSource = if (Test-Path $egccLogBackup) { $egccLogBackup } elseif (($egccLogBackup -ne $egccLegacyLogBackup) -and (Test-Path $egccLegacyLogBackup)) { $egccLegacyLogBackup } else { $null }',
+  'if ($egccRestoreSource) {',
+  '  $egccRestoreOk = $true',
+  '  $egccRestoredCount = 0',
+  '  try {',
+  '    $egccSaved = Get-Content -LiteralPath $egccRestoreSource -Raw -Encoding UTF8 | ConvertFrom-Json',
+  '    foreach ($p in @($egccSaved)) {',
+  '      if ($p -and $p.Name -and $p.LogBlocked) {',
+  '        try { Set-NetFirewallProfile -Name $p.Name -LogBlocked $p.LogBlocked -ErrorAction Stop; $egccRestoredCount++ } catch { $egccRestoreOk = $false }',
+  '      } else { $egccRestoreOk = $false }',
+  '    }',
+  '    if ($egccRestoreOk -and $egccRestoredCount -gt 0) {',
+  '      if (Test-Path $egccLogBackup) { Remove-Item -LiteralPath $egccLogBackup -Force -ErrorAction SilentlyContinue }',
+  '      if (($egccLogBackup -ne $egccLegacyLogBackup) -and (Test-Path $egccLegacyLogBackup)) { Remove-Item -LiteralPath $egccLegacyLogBackup -Force -ErrorAction SilentlyContinue }',
+  '    }',
+  '  } catch { $egccRestoreOk = $false }',
+  '}',
 ];
 
 const FIREWALL_ENGAGE_LIVE_AND_RESET_LINES = [
@@ -439,9 +472,13 @@ export async function runPowerShellScriptViaStdin(
       ? setTimeout(() => {
           timedOut = true;
           if (process.platform === 'win32' && child.pid) {
-            execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {
+            try {
+              execFile(windowsSystemExecutable('taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {
+                try { child.kill(); } catch {}
+              });
+            } catch {
               try { child.kill(); } catch {}
-            });
+            }
           } else {
             try { child.kill(); } catch {}
           }
@@ -693,6 +730,9 @@ export function createLocalGuard({
   }
 
   async function applyWindowsGuard({ action, programs = [], quicPrograms = [], tunPrograms = null, hostsContent, hostsDomains = null, forceHostsWrite = false, canApply = () => true }) {
+    if (!canApply()) {
+      throw new Error('虚拟网卡状态已变化，请重新检测后再启动保护。');
+    }
     if (runWindowsScript) {
       const script = buildWindowsFirewallScript({
         action,
@@ -709,7 +749,7 @@ export function createLocalGuard({
       windowsEverApplied = true;
       return;
     }
-    await workerClient.apply({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsContent, lockOnExit, forceHostsWrite });
+    await workerClient.apply({ action, programs, quicPrograms, tunPrograms, blockStunDnsUdp, blockIpv6, hostsContent, hostsDomains, lockOnExit, forceHostsWrite, canApply });
     windowsEverApplied = true;
   }
 
@@ -831,7 +871,7 @@ export function createLocalGuard({
             programs,
             quicPrograms: [],
             hostsContent: firewallHostsArg,
-            hostsDomains: hostsReadErr && useWorkerPath ? hostsDomains : null,
+            hostsDomains,
             forceHostsWrite,
           });
         } catch (error) {
@@ -875,6 +915,8 @@ export function createLocalGuard({
       throw Object.assign(new Error(lastError, { cause: error }), {
         ...(error?.code ? { code: error.code } : {}),
         ...(classified.code ? { hostsCode: classified.code } : {}),
+        ...(error?.serviceCode ? { serviceCode: error.serviceCode } : {}),
+        ...(error?.servicePhase ? { servicePhase: error.servicePhase } : {}),
       });
     }
   }
@@ -1036,24 +1078,43 @@ export function createLocalGuard({
   }
 
   async function shutdown({ keepEngaged = lockOnExit } = {}) {
+    let finalStateApplied = false;
     try {
       if (keepEngaged) {
-        const hasSystemSession = platform === 'win32'
-          ? (windowsEverApplied || hasHostsBlock(await currentHostsContent()) || windowsRulesApplied || lastTargets.length > 0 || lastQuicTargets.length > 0 || Boolean(workerClient?.hasSession?.()))
-          : (macEverApplied || active || hasHostsBlock(await currentHostsContent()));
+        const hadRuntimeSession = platform === 'win32'
+          ? (windowsEverApplied || windowsRulesApplied || lastTargets.length > 0 || lastQuicTargets.length > 0 || Boolean(workerClient?.hasSession?.()))
+          : (macEverApplied || active);
+        let hostsBlocked = false;
+        let hostsReadError = null;
+        try {
+          hostsBlocked = hasHostsBlock(await currentHostsContent());
+        } catch (error) {
+          if (error?.code !== 'ENOENT') hostsReadError = error;
+        }
+        const hasSystemSession = hadRuntimeSession || hostsBlocked || Boolean(hostsReadError);
         if (hasSystemSession) {
-          await engage();
+          try {
+            await engage();
+            finalStateApplied = true;
+          } catch (error) {
+            if (!(platform === 'win32' && !hadRuntimeSession && !hostsReadError && hostsBlocked
+              && isWindowsGuardServiceAbsentOrStopped(error))) {
+              throw error;
+            }
+          }
         } else {
           await gatekeeper?.setBlocked(false);
+          finalStateApplied = true;
         }
       } else {
         await release();
+        finalStateApplied = true;
       }
     } finally {
       try {
         await gatekeeper?.stop();
       } finally {
-        await workerClient?.shutdown({ release: false });
+        await workerClient?.shutdown({ release: false, detach: finalStateApplied });
       }
     }
   }
