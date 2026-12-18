@@ -590,3 +590,143 @@ test('TUN 掉线回退到缓存中已知物理网卡时零 PowerShell 极速判�
   assert.equal(await checkMeta(), true, '通用名 TUN 网卡从 Down 恢复为 Up 时必须刷新缓存并识别就绪');
   assert.equal(metaPsCalls, 2);
 });
+
+test('息屏/无路由瞬断 (ENETUNREACH) 经短确认防误报，持续断网时合闸但不记为运行期 TUN 掉线；物理网卡回退仍毫秒级触发', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-tun-offline-grace-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  let fakeNow = 1_000_000;
+  let mode = 'tun'; // 'tun' | 'offline' | 'physical'
+  const tun = createWindowsTun({
+    now: () => fakeNow,
+    offlineConfirmMs: 1200,
+    clockJumpThresholdMs: 4000,
+    wakeGraceMs: 10_000,
+    probeRouteIp: async () => {
+      if (mode === 'offline') throw Object.assign(new Error('network unreachable'), { code: 'ENETUNREACH' });
+      return mode === 'tun' ? '198.18.0.1' : '192.168.40.20';
+    },
+    listInterfaces: () => ({
+      WLAN: [{ address: '192.168.40.20', family: 'IPv4', internal: false }],
+      ...(mode === 'tun' ? { FlClash: [{ address: '198.18.0.1', family: 'IPv4', internal: false }] } : {}),
+    }),
+    run: async () => ({
+      stdout: JSON.stringify([
+        { name: 'WLAN', description: 'Intel Wi-Fi 6', up: true, ips: ['192.168.40.20'] },
+        ...(mode === 'tun' ? [{ name: 'FlClash', description: 'Meta Tunnel', up: true, ips: ['198.18.0.1'] }] : []),
+      ]),
+    }),
+    wait: async () => {},
+    logger: () => {},
+    maxRetries: 0,
+  });
+
+  const droppedDetails = [];
+  const pausedDetails = [];
+  let blocked = true;
+  const service = createProtectionService({
+    stateDir: dir,
+    now: () => fakeNow,
+    runtime: { policy: {}, enabled: false, clients: new Map(), load: async () => {}, restore: async () => ({ results: [] }), close: async () => ({ results: [] }) },
+    browserCloak: { sync: async () => ({ results: [], requestProbe: { state: 'verified' } }), close: async () => {} },
+    localGuard: {
+      isEnabled: () => true,
+      engage: async () => { blocked = true; },
+      release: async () => { blocked = false; },
+      blockProxy: async () => { blocked = true; },
+    },
+    tun,
+    sessionMonitor: {
+      notifyTunDropped: async (detail) => { droppedDetails.push(detail); },
+      notifyTunPaused: async (detail) => { pausedDetails.push(detail); },
+      notifyTunRecovered: async () => {},
+    },
+    platform: 'win32',
+    currentZone: async () => 'Pacific Standard Time',
+    setZone: async () => {},
+    canTest: () => true,
+    detectExit: async () => ({ primary: { ip: '198.51.100.10', countryCode: 'US', timezone: 'America/Los_Angeles', hosting: false }, consistentCountry: true }),
+    gatewayRequest: async (endpoint) => endpoint === '/__checkcc/simulation' ? { state: 'passed' } : { cloak: { enabled: false } },
+  });
+  t.after(() => service.stopTunWatch?.());
+
+  await service.start('http://localhost:3000');
+  assert.equal(blocked, false);
+
+  const stopWatch = tun.startWatch({ intervalMs: 15 });
+  t.after(() => stopWatch());
+
+  // 1. 短暂全网无路由（ENETUNREACH 持续 500ms < 1200ms）后迅速恢复：不中断保护、不报警
+  mode = 'offline';
+  await new Promise((resolve) => setTimeout(resolve, 45));
+  fakeNow += 500;
+  await new Promise((resolve) => setTimeout(resolve, 45));
+  assert.equal(tun.status().state, 'ready', '短暂 ENETUNREACH 不应触发误杀');
+  assert.equal(blocked, false);
+  mode = 'tun';
+  await new Promise((resolve) => setTimeout(resolve, 45));
+
+  // 2. 持续全网无路由超过 offlineConfirmMs：安全合闸，但归类为 network_offline 暂停，不计入运行期 TUN 掉线
+  mode = 'offline';
+  await new Promise((resolve) => setTimeout(resolve, 45));
+  fakeNow += 1500;
+  const offlineDeadline = Date.now() + 1000;
+  while (tun.status().state !== 'missing' && Date.now() < offlineDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  assert.equal(tun.status().state, 'missing');
+  assert.equal(tun.status().missingReason, 'network_offline');
+  const guardDeadline = Date.now() + 1000;
+  while (!blocked && Date.now() < guardDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  assert.equal(blocked, true, '持续断网仍须安全合闸');
+  const stopDeadline = Date.now() + 1000;
+  while (service.report().enabled && Date.now() < stopDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  assert.equal(droppedDetails.length, 0, '纯断网不应误记为运行期 TUN 掉线');
+  assert.ok(pausedDetails.length >= 1);
+
+  // 恢复后自动重新放行
+  mode = 'tun';
+  const recoverDeadline = Date.now() + 1500;
+  while ((blocked || !service.report().enabled) && Date.now() < recoverDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  assert.equal(blocked, false);
+  assert.equal(service.report().enabled, true);
+
+  // 3. 系统休眠 / Modern Standby 导致的事件循环大跳跃（clock jump）：唤醒瞬间回退到物理网卡仍立即合闸，但不误记 TUN 掉线
+  pausedDetails.length = 0;
+  droppedDetails.length = 0;
+  mode = 'physical';
+  fakeNow += 30_000; // 模拟系统休眠 30 秒后唤醒
+  const wakeGuardDeadline = Date.now() + 1000;
+  while ((!blocked || service.report().enabled) && Date.now() < wakeGuardDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  assert.equal(blocked, true, '唤醒瞬间 TUN 未就绪必须立刻合闸');
+  assert.equal(tun.status().wakeTransition, true);
+  assert.equal(droppedDetails.length, 0, '休眠唤醒过渡期不得误报 TUN 掉线');
+  assert.ok(pausedDetails.length >= 1);
+
+  // 恢复并正常推进时间离开唤醒宽限期（每次推进小于 clockJumpThresholdMs）后，真实物理网卡回退仍必须毫秒级触发并记为 TUN 掉线
+  mode = 'tun';
+  const recover2Deadline = Date.now() + 1500;
+  while ((blocked || !service.report().enabled) && Date.now() < recover2Deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  for (let i = 0; i < 6; i++) {
+    fakeNow += 2500;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  mode = 'physical';
+  const realDropDeadline = Date.now() + 1000;
+  while (droppedDetails.length === 0 && Date.now() < realDropDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  assert.equal(blocked, true);
+  assert.equal(tun.status().missingReason, 'route_fallback');
+  assert.equal(droppedDetails.length, 1, '亮屏运行期真实物理网卡回退必须记为 TUN 掉线');
+});

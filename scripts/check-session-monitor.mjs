@@ -1687,3 +1687,114 @@ test('detectBypassSockets exempts 198.18.0.0/15 UDP and IPv6 TUN IPs, and create
     assert.ok(loadedEvents.some((e) => e.kind === 'concurrent_event'));
   });
 });
+
+test('screen-off and sleep-wake TUN transitions engage guard without false tunDropCount or risk alarms, and real drops deduplicate', async () => {
+  await withTempDir(async (stateDir) => {
+    let clock = Date.parse('2026-12-16T08:00:00.000Z');
+    let tunState = 'ready';
+    let blocked = false;
+
+    const tun = {
+      status: () => ({ state: tunState }),
+      refresh: async () => ({ state: tunState }),
+      subscribe: () => () => {},
+      stopWatch: () => {},
+    };
+
+    const monitor = createSessionMonitor({
+      stateDir,
+      now: () => clock,
+      intervalMs: 0,
+      sampleSnapshot: async () => ({
+        platform: 'win32',
+        currentExit: { ip: '203.0.113.10', countryCode: 'US', city: 'Los Angeles', org: 'Clean ISP', networkType: 'residential' },
+        tunState,
+        tunPowerTransition: Boolean(service.report().tun?.powerTransition),
+        quicBlockedPrograms: 3,
+        timezoneSynced: true,
+        claudeProcessCount: 0,
+      }),
+    });
+
+    const service = createProtectionService({
+      stateDir,
+      now: () => clock,
+      wakeGraceMs: 15_000,
+      runtime: { policy: {}, enabled: false, clients: new Map(), load: async () => {}, restore: async () => ({ results: [] }), close: async () => ({ results: [] }) },
+      browserCloak: { sync: async () => ({ results: [], requestProbe: { state: 'verified' } }), close: async () => {} },
+      localGuard: {
+        isEnabled: () => true,
+        engage: async () => { blocked = true; },
+        release: async () => { blocked = false; },
+        blockProxy: async () => { blocked = true; },
+      },
+      tun,
+      sessionMonitor: monitor,
+      platform: 'win32',
+      currentZone: async () => 'Pacific Standard Time',
+      setZone: async () => {},
+      canTest: () => true,
+      detectExit: async () => ({ primary: { ip: '203.0.113.10', countryCode: 'US', timezone: 'America/Los_Angeles', hosting: false }, consistentCountry: true }),
+      gatewayRequest: async (endpoint) => (endpoint === '/__checkcc/simulation' ? { state: 'passed' } : { cloak: { enabled: false } }),
+    });
+    service.test = async () => ({ state: 'passed' });
+
+    await service.start('http://localhost:3000');
+    assert.equal(blocked, false);
+    assert.equal(monitor.snapshot().tunDropCount, 0);
+
+    // 1. 屏幕息屏期间 TUN 暂停 -> 立刻合闸保护，但不增加 tunDropCount / riskCount
+    service.setDisplayPower(false);
+    assert.equal(service.report().enabled, true, '仅息屏且 TUN 正常时不得中断运行中的保护');
+    assert.equal(blocked, false);
+
+    clock += 5_000;
+    tunState = 'missing';
+    await service.checkTun();
+    await monitor.sampleNow();
+    assert.equal(blocked, true, '息屏期间 TUN 消失仍必须立即合闸');
+    assert.equal(monitor.snapshot().tunDropCount, 0, '息屏期间 TUN 暂停不得计入掉线次数');
+    assert.equal(monitor.snapshot().riskCount, 0, '息屏期间 TUN 暂停不得计入风险事件');
+    assert.ok(monitor.snapshot().recentEvents.some((e) => e.kind === 'tun_power_paused'));
+
+    // 2. 亮屏且 TUN 恢复 -> 自动恢复放行，仍保持 0 掉线
+    clock += 5_000;
+    tunState = 'ready';
+    service.setDisplayPower(true);
+    await service.checkTun();
+    assert.equal(blocked, false);
+    assert.equal(service.report().enabled, true);
+    assert.equal(monitor.snapshot().tunDropCount, 0);
+    assert.equal(monitor.snapshot().riskCount, 0);
+
+    // 3. 系统休眠 -> 唤醒瞬间 TUN 尚未就绪 -> 保持锁闸、不计入掉线、恢复后自动放行
+    clock += 30_000;
+    await service.suspendForSleep();
+    assert.equal(blocked, true);
+    tunState = 'missing';
+    await service.resumeFromWake('http://localhost:3000');
+    await monitor.sampleNow();
+    assert.equal(blocked, true, '唤醒瞬间 TUN 未就绪必须保持锁闸');
+    assert.equal(monitor.snapshot().tunDropCount, 0);
+    assert.equal(monitor.snapshot().riskCount, 0);
+
+    clock += 2_000;
+    tunState = 'ready';
+    await service.checkTun();
+    assert.equal(blocked, false);
+    assert.equal(service.report().enabled, true);
+    assert.equal(monitor.snapshot().tunDropCount, 0);
+
+    // 4. 离开唤醒宽限期后，正常亮屏使用中 TUN 真实掉线 -> 精确计为 1 次（sampleNow + notifyTunDropped 不重复计数）
+    clock += 30_000;
+    tunState = 'missing';
+    await monitor.sampleNow();
+    await service.checkTun();
+    assert.equal(blocked, true);
+    assert.equal(monitor.snapshot().tunDropCount, 1, '同一次真实掉线不得被 sampleNow 与 notifyTunDropped 重复计数');
+    assert.equal(monitor.snapshot().riskCount, 1);
+
+    service.stopTunWatch();
+    await monitor.stopSession();
+  });
+});

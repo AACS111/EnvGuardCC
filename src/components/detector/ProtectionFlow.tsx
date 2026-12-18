@@ -188,6 +188,7 @@ export type ProtectionFlowProps = {
   protectionEnabled: boolean;
   circuitBreakActive?: boolean;
   guardUnverified?: boolean;
+  guardBlocking?: boolean;
   starting: boolean;
   stopping: boolean;
   timezoneMismatch: boolean;
@@ -231,18 +232,19 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
   const transitioning = starting || stopping;
   const active = protectionEnabled && connected && !stopping && !circuitBreakActive;
   const guardUnknown = !connected || props.guardUnverified;
+  const guardAllowed = active && !props.guardBlocking;
   const guardBadge = guardUnknown
     ? text('未确认', 'Unverified')
     : circuitBreakActive
       ? text('硬熔断拦截', 'Breaker blocked')
-      : active
+      : guardAllowed
         ? text('已放行', 'Allowed')
         : text('拦截中', 'Blocking');
   const guardLabel = guardUnknown
     ? text('本地拦截状态待确认', 'Local blocking status is unverified')
     : circuitBreakActive
       ? text('出口硬熔断已合闸，等待确认锚点', 'Exit circuit breaker engaged; confirm anchor')
-      : active
+      : guardAllowed
         ? text('受保护通道已就绪', 'Protected session ready')
         : text('Claude 直连已阻断', 'Direct Claude access blocked');
 
@@ -931,7 +933,7 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
       </div>
 
       <span className="eflow-sr-only">
-        {active && !guardUnknown ? text('环境防护链路已激活', 'Protection pipeline active') : guardLabel}
+        {guardAllowed && !guardUnknown ? text('环境防护链路已激活', 'Protection pipeline active') : guardLabel}
       </span>
     </div>
   );

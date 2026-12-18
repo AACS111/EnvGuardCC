@@ -20,7 +20,7 @@ export type ProtectionReport = {
   systemTimezone?: string | null;
   systemTimezoneError?: string | null;
   systemTimezonePending?: boolean;
-  tun?: { state: 'checking' | 'ready' | 'missing' | 'error'; error?: string | null; guardError?: string | null; guardPending?: boolean };
+  tun?: { state: 'checking' | 'ready' | 'missing' | 'error'; error?: string | null; guardError?: string | null; guardPending?: boolean; guardArmed?: boolean; sleepSuspended?: boolean };
   hostsHealth?: HostsHealth | null;
   unmanagedClaudeDesktop?: { detected: boolean; hasZhCnLang?: boolean; count?: number; pids?: number[]; message?: string | null } | null;
   desiredEnabled?: boolean;

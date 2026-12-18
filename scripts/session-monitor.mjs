@@ -3158,6 +3158,7 @@ export function createSessionMonitor({
   let latestBootWake = null;
   let latestAccountCheck = null;
   let latestConflicts = [];
+  let tunPausedByPower = false;
   const seenInterceptionIds = new Set();
   const recentInterceptionKeys = new Map();
 
@@ -3431,22 +3432,40 @@ export function createSessionMonitor({
       const nextTun = normalizeTunState(ctx.tunState);
       const prevTun = state.tunState;
       if (prevTun === 'ready' && nextTun === 'missing') {
-        state.tunDropCount += 1;
-        await recordEvent({
-          at: timestamp,
-          level: 'risk',
-          kind: 'tun_dropped',
-          title: '虚拟网卡路由掉线',
-          detail: '检测到 TUN 虚拟网卡路由不可用，保护已暂停放行。',
-        });
+        if (ctx.tunPowerTransition) {
+          tunPausedByPower = true;
+          await recordEvent({
+            at: timestamp,
+            level: 'info',
+            kind: 'tun_power_paused',
+            title: '息屏/休眠期间虚拟网卡暂停',
+            detail: '系统息屏、休眠或网络切换期间虚拟网卡暂不可用，防误连门禁已锁定，恢复后将自动重连。',
+          });
+        } else {
+          tunPausedByPower = false;
+          state.tunDropCount += 1;
+          await recordEvent({
+            at: timestamp,
+            level: 'risk',
+            kind: 'tun_dropped',
+            title: '虚拟网卡路由掉线',
+            detail: '检测到 TUN 虚拟网卡路由不可用，保护已暂停放行。',
+          });
+        }
       } else if (prevTun === 'missing' && nextTun === 'ready') {
+        const wasPowerPaused = tunPausedByPower;
+        tunPausedByPower = false;
         await recordEvent({
           at: timestamp,
           level: 'info',
           kind: 'tun_recovered',
-          title: '虚拟网卡路由已恢复',
-          detail: 'TUN 虚拟网卡路由重新进入就绪状态。',
+          title: wasPowerPaused ? '息屏/休眠后虚拟网卡已自动恢复' : '虚拟网卡路由已恢复',
+          detail: wasPowerPaused
+            ? '系统唤醒后 TUN 虚拟网卡路由已重新就绪，保护已自动恢复。'
+            : 'TUN 虚拟网卡路由重新进入就绪状态。',
         });
+      } else if (nextTun === 'ready') {
+        tunPausedByPower = false;
       }
       state.tunState = nextTun;
     }
@@ -3655,6 +3674,7 @@ export function createSessionMonitor({
     const preservedAccounts = [...state.seenAccountHashes];
     seenInterceptionIds.clear();
     recentInterceptionKeys.clear();
+    tunPausedByPower = false;
     state = {
       ...defaultState(),
       active: true,
@@ -3742,26 +3762,52 @@ export function createSessionMonitor({
 
   async function notifyTunDropped(detail = '检测到虚拟网卡路由不可用，已暂停放行。') {
     await load();
+    const alreadyCountedMissing = state.tunState === 'missing' && !tunPausedByPower;
     state.tunState = 'missing';
-    state.tunDropCount += 1;
-    await recordEvent({
-      level: 'risk',
-      kind: 'tun_dropped',
-      title: '虚拟网卡路由掉线',
-      detail,
-    });
+    tunPausedByPower = false;
+    if (!alreadyCountedMissing) {
+      state.tunDropCount += 1;
+      await recordEvent({
+        level: 'risk',
+        kind: 'tun_dropped',
+        title: '虚拟网卡路由掉线',
+        detail,
+      });
+    }
+    return snapshot();
+  }
+
+  async function notifyTunPaused(detail = '息屏/休眠期间虚拟网卡暂未就绪，防误连门禁已锁定，恢复后将自动重连。') {
+    await load();
+    const alreadyMissing = state.tunState === 'missing';
+    state.tunState = 'missing';
+    tunPausedByPower = true;
+    if (!alreadyMissing) {
+      await recordEvent({
+        level: 'info',
+        kind: 'tun_power_paused',
+        title: '息屏/休眠期间虚拟网卡暂停',
+        detail,
+      });
+    }
     return snapshot();
   }
 
   async function notifyTunRecovered(detail = '虚拟网卡路由已恢复，保护已自动重新开启。') {
     await load();
+    const wasMissing = state.tunState === 'missing';
+    const wasPowerPaused = tunPausedByPower;
     state.tunState = 'ready';
-    await recordEvent({
-      level: 'info',
-      kind: 'tun_recovered',
-      title: '虚拟网卡路由已恢复',
-      detail,
-    });
+    tunPausedByPower = false;
+    const lastKind = events.length ? events[events.length - 1]?.kind : null;
+    if (wasMissing || lastKind !== 'tun_recovered') {
+      await recordEvent({
+        level: 'info',
+        kind: 'tun_recovered',
+        title: wasPowerPaused ? '息屏/休眠后虚拟网卡已自动恢复' : '虚拟网卡路由已恢复',
+        detail,
+      });
+    }
     return snapshot();
   }
 
@@ -3809,6 +3855,7 @@ export function createSessionMonitor({
     latestHistory = null;
     latestBootWake = null;
     latestConflicts = [];
+    tunPausedByPower = false;
 
     state = {
       ...defaultState(),
@@ -3970,6 +4017,7 @@ export function createSessionMonitor({
     recordNetworkInterception,
     notifyExitChanged,
     notifyTunDropped,
+    notifyTunPaused,
     notifyTunRecovered,
     recordCircuitBreak,
     snapshot,

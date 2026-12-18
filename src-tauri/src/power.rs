@@ -5,6 +5,7 @@ use std::sync::{
 use tauri::Manager;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static DISPLAY_OFF: AtomicBool = AtomicBool::new(false);
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 static ON_EVENT: OnceLock<Box<dyn Fn(&'static str) + Send + Sync>> = OnceLock::new();
 
@@ -16,7 +17,22 @@ fn suspend() {
         handler("powerSuspend");
     }
 }
+fn display_off() {
+    if !DISPLAY_OFF.swap(true, Ordering::SeqCst) {
+        if let Some(handler) = ON_EVENT.get() {
+            handler("powerDisplayOff");
+        }
+    }
+}
+fn display_on() {
+    if DISPLAY_OFF.swap(false, Ordering::SeqCst) {
+        if let Some(handler) = ON_EVENT.get() {
+            handler("powerDisplayOn");
+        }
+    }
+}
 fn wake() {
+    DISPLAY_OFF.store(false, Ordering::SeqCst);
     if let Some(handler) = ON_EVENT.get() {
         handler("powerWake");
     }
@@ -40,26 +56,70 @@ where
 #[cfg(windows)]
 fn platform_loop() {
     use std::{ptr::null, thread, time::Duration};
-    use windows_sys::Win32::{
-        System::{
-            LibraryLoader::GetModuleHandleW,
-            Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED},
-            RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification},
+    use windows_sys::{
+        core::GUID,
+        Win32::{
+            Foundation::HANDLE,
+            System::{
+                LibraryLoader::GetModuleHandleW,
+                Power::{
+                    RegisterPowerSettingNotification, RegisterSuspendResumeNotification,
+                    SetThreadExecutionState, UnregisterPowerSettingNotification,
+                    UnregisterSuspendResumeNotification, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+                    POWERBROADCAST_SETTING,
+                },
+                RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification},
+            },
+            UI::WindowsAndMessaging::*,
         },
-        UI::WindowsAndMessaging::*,
     };
+    const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID {
+        data1: 0x6fe69556,
+        data2: 0x704a,
+        data3: 0x47a0,
+        data4: [0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47],
+    };
+    const PBT_POWERSETTINGCHANGE_W: usize = 0x8013;
+    const WTS_SESSION_LOCK_W: usize = 7;
+    const WTS_SESSION_UNLOCK_W: usize = 8;
+
     unsafe extern "system" fn procedure(
         hwnd: windows_sys::Win32::Foundation::HWND,
         message: u32,
         w: usize,
         l: isize,
     ) -> isize {
-        if message == WM_POWERBROADCAST && w == 4 {
-            suspend();
-        } else if (message == WM_POWERBROADCAST && matches!(w, 7 | 18))
-            || (message == WM_WTSSESSION_CHANGE && w == 8)
-        {
-            wake();
+        if message == WM_POWERBROADCAST {
+            if w == 4 {
+                suspend();
+            } else if matches!(w, 7 | 18) {
+                wake();
+            } else if w == PBT_POWERSETTINGCHANGE_W && l != 0 {
+                let setting = &*(l as *const POWERBROADCAST_SETTING);
+                let is_display_guid = setting.PowerSetting.data1 == GUID_CONSOLE_DISPLAY_STATE.data1
+                    && setting.PowerSetting.data2 == GUID_CONSOLE_DISPLAY_STATE.data2
+                    && setting.PowerSetting.data3 == GUID_CONSOLE_DISPLAY_STATE.data3
+                    && setting.PowerSetting.data4 == GUID_CONSOLE_DISPLAY_STATE.data4;
+                if is_display_guid && setting.DataLength >= 4 {
+                    let state = u32::from_ne_bytes([
+                        *setting.Data.as_ptr(),
+                        *setting.Data.as_ptr().add(1),
+                        *setting.Data.as_ptr().add(2),
+                        *setting.Data.as_ptr().add(3),
+                    ]);
+                    if state == 0 {
+                        display_off();
+                    } else if state == 1 {
+                        display_on();
+                    }
+                }
+            }
+        } else if message == WM_WTSSESSION_CHANGE {
+            if w == WTS_SESSION_LOCK_W {
+                display_off();
+            } else if w == WTS_SESSION_UNLOCK_W {
+                wake();
+            }
         }
         unsafe { DefWindowProcW(hwnd, message, w, l) }
     }
@@ -88,8 +148,17 @@ fn platform_loop() {
             instance,
             null(),
         );
+        let mut suspend_notify = 0;
+        let mut display_notify = 0;
         if !hwnd.is_null() {
             WTSRegisterSessionNotification(hwnd, 0);
+            // Required on Windows 10/11 Modern Standby (S0ix) so PBT_APMSUSPEND/PBT_APMRESUME* are delivered.
+            suspend_notify = RegisterSuspendResumeNotification(hwnd as HANDLE, DEVICE_NOTIFY_WINDOW_HANDLE);
+            display_notify = RegisterPowerSettingNotification(
+                hwnd as HANDLE,
+                &GUID_CONSOLE_DISPLAY_STATE,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            );
         }
         let mut previous = false;
         loop {
@@ -113,6 +182,12 @@ fn platform_loop() {
             thread::sleep(Duration::from_millis(250));
         }
         SetThreadExecutionState(ES_CONTINUOUS);
+        if display_notify != 0 {
+            UnregisterPowerSettingNotification(display_notify);
+        }
+        if suspend_notify != 0 {
+            UnregisterSuspendResumeNotification(suspend_notify);
+        }
         if !hwnd.is_null() {
             WTSUnRegisterSessionNotification(hwnd);
             DestroyWindow(hwnd);
@@ -135,6 +210,12 @@ unsafe fn mac_observers() {
     extern "C" fn resumed(_: &Object, _: Sel, _: *mut Object) {
         wake();
     }
+    extern "C" fn screen_slept(_: &Object, _: Sel, _: *mut Object) {
+        display_off();
+    }
+    extern "C" fn screen_woke(_: &Object, _: Sel, _: *mut Object) {
+        display_on();
+    }
     let mut declaration = ClassDecl::new("EnvGuardCCPowerObserver", class!(NSObject)).unwrap();
     declaration.add_method(
         sel!(suspended:),
@@ -144,11 +225,23 @@ unsafe fn mac_observers() {
         sel!(resumed:),
         resumed as extern "C" fn(&Object, Sel, *mut Object),
     );
+    declaration.add_method(
+        sel!(screenSlept:),
+        screen_slept as extern "C" fn(&Object, Sel, *mut Object),
+    );
+    declaration.add_method(
+        sel!(screenWoke:),
+        screen_woke as extern "C" fn(&Object, Sel, *mut Object),
+    );
     let observer: *mut Object = msg_send![declaration.register(), new];
     let workspace: *mut Object = msg_send![class!(NSWorkspace), sharedWorkspace];
     let center: *mut Object = msg_send![workspace, notificationCenter];
     let sleep_name: *mut Object = msg_send![class!(NSString), stringWithUTF8String: b"NSWorkspaceWillSleepNotification\0".as_ptr()];
     let _: () = msg_send![center, addObserver: observer selector: sel!(suspended:) name: sleep_name object: std::ptr::null_mut::<Object>()];
+    let screen_sleep: *mut Object = msg_send![class!(NSString), stringWithUTF8String: b"NSWorkspaceScreensDidSleepNotification\0".as_ptr()];
+    let _: () = msg_send![center, addObserver: observer selector: sel!(screenSlept:) name: screen_sleep object: std::ptr::null_mut::<Object>()];
+    let screen_wake: *mut Object = msg_send![class!(NSString), stringWithUTF8String: b"NSWorkspaceScreensDidWakeNotification\0".as_ptr()];
+    let _: () = msg_send![center, addObserver: observer selector: sel!(screenWoke:) name: screen_wake object: std::ptr::null_mut::<Object>()];
     for name in [
         "NSWorkspaceDidWakeNotification\0",
         "NSWorkspaceSessionDidBecomeActiveNotification\0",

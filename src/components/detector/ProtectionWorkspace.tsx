@@ -491,18 +491,20 @@ export function ProtectionWorkspace(props: Props) {
 
   const circuitBreakActive = Boolean(connected && exitPolicy?.circuitBreak?.active);
   const guardUnverified = Boolean(tun?.guardPending || tun?.guardError || tun?.state === 'checking');
+  const guardBlocking = Boolean(tun?.guardArmed || tun?.sleepSuspended);
   const protectionHealthy = Boolean(
     connected
     && protectionEnabled
     && !tunUnavailable
     && !tun?.guardError
+    && !guardBlocking
     && !circuitBreakActive
     && report?.phase !== 'restart_required'
     && report?.phase !== 'restore_failed'
     && !timezoneMismatch,
   );
   const flowHasError = Boolean(error || !connected || tunUnavailable || tun?.guardError || circuitBreakActive || report?.phase === 'restore_failed' || report?.phase === 'restart_required' || timezoneMismatch);
-  const flowTone = flowHasError ? 'danger' : protectionEnabled ? 'ok' : 'muted';
+  const flowTone = flowHasError ? 'danger' : protectionEnabled && !guardBlocking ? 'ok' : 'muted';
   const flowStatusTitle = !connected
     ? text('本机服务未连接', 'Local service disconnected')
     : starting
@@ -513,6 +515,8 @@ export function ProtectionWorkspace(props: Props) {
           ? (guardUnverified
               ? text('出口硬熔断已触发 · 本地拦截状态待确认', 'Exit circuit breaker tripped · local guard unverified')
               : text('出口硬熔断已触发 · 防误连已合闸', 'Exit circuit breaker tripped · local guard engaged'))
+        : protectionEnabled && !tunUnavailable && guardBlocking
+          ? text('正在复检并恢复防护通道…', 'Verifying and restoring protected tunnel…')
           : protectionEnabled && !tunUnavailable
             ? (timezoneMismatch ? text('防护已开启 · 时区待对齐', 'Protection on · timezone mismatch') : text('环境防护已开启', 'Environment protection active'))
             : tun ? text('尚未满足站点放行条件', 'Site access requirements not met') : text('环境防护未开启 · 防误连拦截中', 'Protection off · local guard active');
@@ -522,6 +526,8 @@ export function ProtectionWorkspace(props: Props) {
             ? text('当前出口已触发硬熔断，但本地防误连合闸未完整生效，请先处理上方拦截异常并切换合规节点。', 'Exit circuit breaker tripped, but local blocking is incomplete. Resolve the local guard issue above and switch to a compliant node.')
             : text('当前出口已触发硬熔断，正在核验本地防误连状态；请切回合规节点并确认新锚点后再恢复。', 'Exit circuit breaker tripped and local guard verification is pending. Switch to a compliant node and confirm the anchor to recover.'))
         : text('当前出口偏离锚点或位于不支持地区，已拦截直连；请切回合规节点并确认新锚点后再恢复。', 'Exit drifted or hit an unsupported region and direct traffic is blocked. Switch to a compliant node and confirm the anchor to recover.'))
+    : protectionEnabled && !tunUnavailable && guardBlocking
+    ? text('防误连门禁保持拦截，等待虚拟网卡与出口锚定复检通过后自动放行', 'Local guard remains engaged until TUN and exit verification succeed')
     : protectionEnabled && !tunUnavailable
       ? text('已同步目标环境与当前网络出口，可随时查看检测结果', 'Target environment and current network exit are synced')
       : tun ? text('虚拟网卡和环境防护均就绪后，才会放行 Claude 等受保护站点。', 'Protected sites such as Claude require both an active TUN and environment protection.')
@@ -688,6 +694,7 @@ export function ProtectionWorkspace(props: Props) {
             protectionEnabled={protectionEnabled && !tunUnavailable && !circuitBreakActive}
             circuitBreakActive={circuitBreakActive}
             guardUnverified={guardUnverified}
+            guardBlocking={guardBlocking}
             starting={starting}
             stopping={stopping}
             timezoneMismatch={timezoneMismatch}

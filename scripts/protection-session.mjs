@@ -387,8 +387,12 @@ export class ProtectionSession {
         await this.afterStop(options);
         if (guardError) throw new Error(guardError);
         this.state.phase = 'idle'; this.state.issues = [];
+        try { await this.onStopped(options); } catch { /* monitor errors must not break stop */ }
       }
-      catch (error) { this.state.phase = 'restore_failed'; this.state.issues = [error.message]; }
+      catch (error) {
+        this.state.phase = 'restore_failed'; this.state.issues = [error.message];
+        try { await this.onStopped({ ...options, restoreFailed: true }); } catch { /* ignore */ }
+      }
       return;
     }
     try {

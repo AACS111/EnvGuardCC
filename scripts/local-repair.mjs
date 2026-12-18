@@ -313,6 +313,20 @@ async function closeRuntime({ reusable = false } = {}) {
   return pending;
 }
 
+function canReleaseLocalGuard({ report = protection.report(), breakerActive = false, tunReady = !tun || tun.status().state === "ready" } = {}) {
+  return Boolean(
+    !closing
+    && report.enabled
+    && !breakerActive
+    && !protection.isCircuitBreakActive?.()
+    && !protection.isGuardExpectedBlocked?.()
+    && report.phase !== "restart_required"
+    && report.phase !== "starting"
+    && report.phase !== "stopping"
+    && tunReady
+  );
+}
+
 async function handleRequest(req, res) {
   const send = (status, data) => { res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); res.end(JSON.stringify(data)); };
   const origin = req.headers.origin;
@@ -363,7 +377,9 @@ async function handleRequest(req, res) {
     if (changing || protectionChanging) return send(409, { error: "保护配置正在更新，请稍后启动 Claude。" });
     if (process.platform === "darwin" && operation?.action !== "open") return send(409, { error: "Mac 客户端仅支持显式普通打开，不支持托管启动。" });
     const protectionState = protection.report();
-    if (!protectionState.enabled || !["active", "partial"].includes(protectionState.phase)) return send(409, { error: "请先开启保护，再启动 Claude。" });
+    if (!protectionState.enabled || !["active", "partial"].includes(protectionState.phase) || protection.isGuardExpectedBlocked?.()) {
+      return send(409, { error: protectionState.enabled && protection.isGuardExpectedBlocked?.() ? "正在复检防误连通道，请稍候再启动 Claude。" : "请先开启保护，再启动 Claude。" });
+    }
     changing = true;
     desktopChanging = true;
     try {
@@ -396,10 +412,10 @@ async function handleRequest(req, res) {
       if (protection.isCircuitBreakActive?.()) {
         return send(409, { error: "当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再启动桌面端。" });
       }
-      if (process.platform === "win32" && tun) {
+      if (process.platform === "win32" && tun && canReleaseLocalGuard()) {
         await localGuard.syncQuicGuard({
           tunOnly: true,
-          canUnblock: () => tun.status().state === "ready" && protection.report().enabled && !protection.isCircuitBreakActive?.(),
+          canUnblock: () => canReleaseLocalGuard(),
         });
       }
       const launched = await desktopLauncher.launch(desktopTarget);
@@ -424,7 +440,7 @@ async function handleRequest(req, res) {
         } catch {
           breakerActive = true;
         }
-        const expectedBlocked = !(report.enabled && !breakerActive && !protection.isCircuitBreakActive?.() && report.phase !== 'restart_required' && (!tun || tun.status().state === 'ready'));
+        const expectedBlocked = !canReleaseLocalGuard({ report, breakerActive });
         report.hostsHealth = await localGuard.inspectHostsHealth({ expectedBlocked }).catch(() => null);
       }
       return send(200, report);
@@ -448,6 +464,12 @@ async function handleRequest(req, res) {
       }
       if (body.action === 'power-wake') {
         return send(200, await protection.resumeFromWake(origin));
+      }
+      if (body.action === 'power-display-off') {
+        return send(200, protection.setDisplayPower?.(false) ?? protection.report());
+      }
+      if (body.action === 'power-display-on') {
+        return send(200, protection.setDisplayPower?.(true) ?? protection.report());
       }
       if (body.action === 'startup') {
         const current = protection.report();
@@ -496,9 +518,6 @@ async function handleRequest(req, res) {
     if (strictTokenMode && !authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效。" });
     return send(200, { token: secret });
   }
-  const canSyncQuicGuard = () => protection.report().enabled
-    && !protection.isCircuitBreakActive?.()
-    && (!tun || tun.status().state === "ready");
   // 本地浏览器清单与接入偏好：只做存在性探测，不启动任何浏览器。
   if (req.method === "GET" && req.url === "/browsers") {
     if (!authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效，请重新打开详情。" });
@@ -506,8 +525,8 @@ async function handleRequest(req, res) {
       const preference = await loadBrowserPreference(stateDir);
       const browsers = await detectInstalledBrowsers();
       const active = pickBrowser(browsers, preference);
-      if (canSyncQuicGuard()) {
-        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: canSyncQuicGuard }).catch(() => {});
+      if (canReleaseLocalGuard()) {
+        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: () => canReleaseLocalGuard() }).catch(() => {});
       }
       return send(200, { browsers, ...preference, active: active ? { id: active.id, name: active.name, path: active.path } : null });
     } catch (error) { return send(500, { error: error.message }); }
@@ -521,8 +540,8 @@ async function handleRequest(req, res) {
       browserCloak.invalidate();
       const browsers = await detectInstalledBrowsers();
       const active = pickBrowser(browsers, preference);
-      if (canSyncQuicGuard()) {
-        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: canSyncQuicGuard }).catch(() => {});
+      if (canReleaseLocalGuard()) {
+        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: () => canReleaseLocalGuard() }).catch(() => {});
       }
       return send(200, { browsers, ...preference, active: active ? { id: active.id, name: active.name, path: active.path } : null });
     } catch (error) { return send(400, { error: error.message }); }
@@ -576,8 +595,8 @@ async function handleRequest(req, res) {
           await localGuard?.engage?.().catch(() => {});
         }
       }
-      if (firewallChanged && process.platform === 'win32' && canSyncQuicGuard()) {
-        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: canSyncQuicGuard }).catch(() => {});
+      if (firewallChanged && process.platform === 'win32' && canReleaseLocalGuard()) {
+        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: () => canReleaseLocalGuard() }).catch(() => {});
       }
       return send(200, payload());
     } catch (error) { return send(400, { error: error.message }); }
@@ -1011,7 +1030,7 @@ async function handleRequest(req, res) {
         } catch {
           breakerActive = true;
         }
-        const expectedBlocked = !(report.enabled && !breakerActive && !protection.isCircuitBreakActive?.() && report.phase !== 'restart_required' && (!tun || tun.status().state === 'ready'));
+        const expectedBlocked = !canReleaseLocalGuard({ report, breakerActive });
         return send(200, await localGuard.inspect({ expectedBlocked }));
       } catch (error) { return send(500, { error: error.message }); }
     }
@@ -1039,24 +1058,12 @@ async function handleRequest(req, res) {
           } catch {
             breakerActive = true;
           }
-          const canRelease = Boolean(
-            currentReport.enabled
-            && !breakerActive
-            && !protection.isCircuitBreakActive?.()
-            && currentReport.phase !== 'restart_required'
-            && tunVerified
-          );
+          const canRelease = canReleaseLocalGuard({ report: currentReport, breakerActive, tunReady: tunVerified });
           const expectedBlocked = !canRelease;
           const initialGuardErrorVersion = protection.getGuardErrorVersion?.() ?? null;
           const guard = await localGuard.repairHosts({
             expectedBlocked,
-            canUnblock: () => (
-              !closing
-              && protection.report().enabled
-              && !protection.isCircuitBreakActive?.()
-              && protection.report().phase !== 'restart_required'
-              && (!tun || tun.status().state === 'ready')
-            ),
+            canUnblock: () => canReleaseLocalGuard(),
             blockQuic: !expectedBlocked && process.platform === 'win32',
             tunOnly: !expectedBlocked && Boolean(tun) && process.platform === 'win32',
           });
@@ -1377,7 +1384,15 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
         ? await detectBypassSockets({ platform: process.platform }).catch(() => [])
         : [];
       const latestReport = protection?.report?.() ?? report;
-      const tunState = tun?.status?.().state ?? "unknown";
+      const tunInfo = tun?.status?.() ?? {};
+      const tunState = tunInfo.state ?? "unknown";
+      const tunPowerTransition = Boolean(
+        latestReport?.tun?.powerTransition
+        || latestReport?.tun?.sleepSuspended
+        || latestReport?.tun?.displayOff
+        || tunInfo.wakeTransition
+        || tunInfo.missingReason === "network_offline"
+      );
       if (bypassEvents.length > 0 && tun && (tunState !== "ready" || latestReport?.enabled || latestReport?.phase === "starting")) {
         void protection?.remediateDirectBypass?.(bypassEvents)?.catch?.(() => {});
       }
@@ -1396,6 +1411,7 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
         platform: process.platform,
         currentExit,
         tunState,
+        tunPowerTransition,
         guardActive: Boolean(guardInfo?.active),
         quicBlockedPrograms: guardInfo?.quicBlockedPrograms ?? 0,
         timezoneSynced,
