@@ -277,7 +277,7 @@ export function evaluateExitPolicy(rawPolicy, exit) {
       needsAnchorBind: false,
     };
   }
-  if (claudeRegionSupport(current.countryCode) === "unsupported") {
+  if (claudeRegionSupport(current.countryCode) !== "supported") {
     return {
       allowed: false,
       violation: "unsupported_region",
@@ -314,6 +314,30 @@ export function evaluateExitPolicy(rawPolicy, exit) {
         needsAnchorBind: false,
       };
     }
+    if (policy.mode === "region" && !current?.region) {
+      return {
+        allowed: false,
+        violation: "missing_region",
+        severity: "critical",
+        reason: "州/省锚定模式下未获取到有效出口州/省，已拒绝放行。",
+        matchedCidr: null,
+        anchor: null,
+        current,
+        needsAnchorBind: false,
+      };
+    }
+    if (policy.mode === "city" && !current?.city) {
+      return {
+        allowed: false,
+        violation: "missing_city",
+        severity: "critical",
+        reason: "城市锚定模式下未获取到有效出口城市，已拒绝放行。",
+        matchedCidr: null,
+        anchor: null,
+        current,
+        needsAnchorBind: false,
+      };
+    }
     return {
       allowed: true,
       violation: null,
@@ -338,6 +362,18 @@ export function evaluateExitPolicy(rawPolicy, exit) {
       needsAnchorBind: false,
     };
   }
+  if (policy.mode === "region" && !anchor.region) {
+    return {
+      allowed: false,
+      violation: "region_unverified",
+      severity: "critical",
+      reason: `州/省锚定模式下未能核验当前出口州/省（锚定 ${anchor.countryCode}/${anchor.region || "未知"}），已拒绝放行。`,
+      matchedCidr: null,
+      anchor,
+      current,
+      needsAnchorBind: false,
+    };
+  }
   if ((policy.mode === "region" || policy.mode === "city") && anchor.region) {
     if (!current.region) {
       return {
@@ -351,7 +387,7 @@ export function evaluateExitPolicy(rawPolicy, exit) {
         needsAnchorBind: false,
       };
     }
-    if (current.region && !sameLooseText(anchor.region, current.region)) {
+    if (!sameLooseText(anchor.region, current.region)) {
       return {
         allowed: false,
         violation: "region_drift",
@@ -364,13 +400,13 @@ export function evaluateExitPolicy(rawPolicy, exit) {
       };
     }
   }
-  if (policy.mode === "city" && anchor.city) {
-    if (!current.city) {
+  if (policy.mode === "city") {
+    if (!anchor.city || !current.city) {
       return {
         allowed: false,
         violation: "city_unverified",
         severity: "critical",
-        reason: `城市锚定模式下未能核验当前出口城市（锚定 ${anchor.countryCode}/${anchor.city}），已拒绝放行。`,
+        reason: `城市锚定模式下未能核验当前出口城市（锚定 ${anchor.countryCode}/${anchor.city || "未知"}），已拒绝放行。`,
         matchedCidr: null,
         anchor,
         current,

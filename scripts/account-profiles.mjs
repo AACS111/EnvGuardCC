@@ -49,7 +49,8 @@ export function validateProfileProxyUrl(raw) {
   if (parsed.username || parsed.password) {
     throw new Error("受管浏览器暂不支持带认证的专属代理，请使用无认证的本机回环端口。");
   }
-  return `${parsed.protocol}//${parsed.hostname}:${port}`;
+  const protocol = parsed.protocol === "socks5h:" ? "socks5:" : parsed.protocol;
+  return `${protocol}//${parsed.hostname}:${port}`;
 }
 
 export function validateWindowSize(raw) {
@@ -436,7 +437,8 @@ export function resolveProfileProxy(profile, fallbackProxy = null) {
     throw new Error(`账号配置代理无效（${profile.proxyError}），已拒绝回退系统路由，请先修复该配置。`);
   }
   if (profile?.proxyUrl) {
-    return { url: new URL(profile.proxyUrl), source: "profile" };
+    const normalizedUrl = profile.proxyUrl.replace(/^socks5h:/i, "socks5:");
+    return { url: new URL(normalizedUrl), source: "profile" };
   }
   return fallbackProxy;
 }

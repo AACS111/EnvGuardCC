@@ -10,6 +10,7 @@ import { isHostingExit } from '../src/detection/exit-quality.mjs';
 import {
   confirmExitAnchor,
   ensureExitAnchorBound,
+  evaluateAndBindExitPolicy,
   evaluateExitPolicy,
   readExitPolicy,
   recordExitCircuitBreak,
@@ -154,6 +155,9 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     stateDir, canTest,
     tunStatus: tun && (() => ({ ...tun.status(), guardError, guardPending })),
     beforeActivate: async () => {
+      if (session.isCircuitBreakActive()) {
+        throw new Error('当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再放行。');
+      }
       if (tun) {
         if (platform === 'win32' && !guardArmed) await engageGuard();
         await requireTun();
@@ -161,11 +165,14 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       else await releaseGuard({ blockQuic: platform === 'win32' });
     },
     afterApply: async ({ signal } = {}) => {
+      if (session.isCircuitBreakActive()) {
+        throw new Error('当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再放行。');
+      }
       if (!tun) return;
       await requireTun();
       signal?.throwIfAborted();
       await releaseGuard({
-        canUnblock: () => tunReady() && !signal?.aborted,
+        canUnblock: () => tunReady() && !signal?.aborted && !session.isCircuitBreakActive(),
         blockQuic: platform === 'win32',
         tunOnly: platform === 'win32',
       });
@@ -208,12 +215,60 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       await sessionMonitor?.stopSession?.({ reason: shutdown ? 'shutdown' : 'manual' });
     },
     detect: async () => {
+      if (unpersistedCircuitBreak) {
+        circuitBreakActive = true;
+        await engageGuardSafely('出口硬熔断锁定');
+        throw new Error('当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再放行。');
+      }
       const exit = detectExit ? await detectExit() : (await collectNetworkDiagnostics(new URL(process.env.CHECKCC_UPSTREAM || 'https://api.anthropic.com'), { signalId: 'country', proxy: selectedProxy({ stateDir }) })).exit;
+      if (exit?.primary) {
+        let prePolicy;
+        try {
+          prePolicy = await readPolicy(stateDir);
+        } catch (error) {
+          await session.triggerExitCircuitBreak(
+            { violation: 'corrupt_policy', reason: error.message },
+            { closeBrowser: true, stopSession: false },
+          ).catch(() => {});
+          throw error;
+        }
+        if (prePolicy?.circuitBreak?.active) {
+          circuitBreakActive = true;
+          await engageGuardSafely('出口硬熔断锁定');
+          throw new Error(prePolicy.circuitBreak.reason || '当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再放行。');
+        }
+        const preCheck = evaluateExitPolicy({ mode: 'any', anchor: null }, exit.primary);
+        const unsupportedDrift = preCheck.violation === 'unsupported_region'
+          && Boolean(prePolicy?.anchor || session.state.enabled);
+        if (preCheck.violation === 'mainland_cn' || unsupportedDrift) {
+          if (prePolicy?.autoCircuitBreak !== false) {
+            await session.triggerExitCircuitBreak(preCheck, { closeBrowser: Boolean(prePolicy?.closeBrowserOnBreak), stopSession: false });
+          }
+          assertClaudeSupportedExit(exit.primary);
+        }
+      }
       const target = targetFromExit(exit);
-      assertClaudeSupportedExit(exit.primary);
-      let policy;
+      let evaluation;
       try {
-        policy = await readExitPolicy(stateDir);
+        if (readPolicy === readExitPolicy) {
+          evaluation = await evaluateAndBindExitPolicy(stateDir, { ...exit.primary, ...target });
+        } else {
+          const policy = await readPolicy(stateDir);
+          if (policy?.circuitBreak?.active) {
+            evaluation = {
+              allowed: false,
+              violation: 'circuit_break_active',
+              reason: policy.circuitBreak.reason || '当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再放行。',
+              policy,
+            };
+          } else {
+            const evalRes = evaluateExitPolicy(policy, { ...exit.primary, ...target });
+            if (evalRes.allowed && evalRes.needsAnchorBind) {
+              await ensureExitAnchorBound(stateDir, { ...exit.primary, ...target });
+            }
+            evaluation = { ...evalRes, policy };
+          }
+        }
       } catch (error) {
         await session.triggerExitCircuitBreak(
           { violation: 'corrupt_policy', reason: error.message },
@@ -221,16 +276,21 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
         ).catch(() => {});
         throw error;
       }
-      const evaluation = evaluateExitPolicy(policy, { ...exit.primary, ...target });
       if (!evaluation.allowed) {
-        if (policy.autoCircuitBreak !== false && (evaluation.violation === 'mainland_cn' || evaluation.violation?.endsWith('_drift'))) {
-          await session.triggerExitCircuitBreak(evaluation, { closeBrowser: policy.closeBrowserOnBreak, stopSession: false });
+        if (evaluation.violation === 'circuit_break_active') {
+          circuitBreakActive = true;
+          await engageGuardSafely('出口硬熔断锁定');
+          throw new Error(evaluation.reason || '当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再放行。');
         }
+        const unsupportedDrift = evaluation.violation === 'unsupported_region'
+          && Boolean(evaluation.anchor || session.state.enabled);
+        if (evaluation.policy?.autoCircuitBreak !== false && (evaluation.violation === 'mainland_cn' || evaluation.violation?.endsWith('_drift') || unsupportedDrift)) {
+          await session.triggerExitCircuitBreak(evaluation, { closeBrowser: evaluation.policy.closeBrowserOnBreak, stopSession: false });
+        }
+        assertClaudeSupportedExit(exit.primary);
         throw new Error(evaluation.reason || '当前出口不符合已配置的出口锚定策略。');
       }
-      if (evaluation.needsAnchorBind) {
-        await ensureExitAnchorBound(stateDir, { ...exit.primary, ...target }).catch(() => {});
-      }
+      assertClaudeSupportedExit(exit.primary);
       await recordExit(stateDir, target.ip, { countryCode: target.countryCode }).catch(() => {});
       return target;
     },
@@ -555,23 +615,41 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
         persistFailed = true;
         unpersistedCircuitBreak = true;
       });
+      const runtimeClosePromise = closeBrowser
+        ? Promise.resolve(runtime?.close?.()).catch((error) => ({
+            results: [{ target: 'web', state: 'failed', detail: error?.message || String(error) }],
+          }))
+        : Promise.resolve(null);
       const tasks = [
         engageGuardSafely('出口硬熔断'),
         localGuard?.blockProxy?.(),
         Promise.resolve().then(() => onTunDropped?.()).catch(() => {}),
         sessionMonitor?.recordCircuitBreak?.(evaluation || { violation: 'drift', reason })?.catch?.(() => {}),
+        runtimeClosePromise,
       ];
-      if (closeBrowser) {
-        tasks.push(runtime?.close?.().catch?.(() => {}));
-      }
-      const [engaged] = await Promise.all(tasks);
+      const [engaged, , , , runtimeCloseResult] = await Promise.all(tasks);
+      const breakerIssues = [];
       if (!engaged.ok && engaged.skipped) {
         const skippedIssue = '出口硬熔断时防误连合闸被跳过，请立即检查通道门禁状态。';
         session.event(skippedIssue);
-        session.updateIssues([...(session.state.issues ?? []), skippedIssue]);
+        breakerIssues.push(skippedIssue);
+      }
+      for (const item of runtimeCloseResult?.results || []) {
+        if (item?.state !== 'failed') continue;
+        const closeIssue = `出口硬熔断关闭受管实例（${item.target || 'unknown'}）失败：${item.detail || '未知错误'}`;
+        session.event(closeIssue);
+        breakerIssues.push(closeIssue);
       }
       if (stopSession && (session.state.enabled || session.state.phase === 'starting')) {
         await session.stop({ preserveIntent: false }).catch(() => {});
+      }
+      if (breakerIssues.length) {
+        const mergedIssues = [...new Set([...(session.state.issues ?? []), ...breakerIssues])];
+        if (session.state.enabled && ['active', 'partial'].includes(session.state.phase)) {
+          session.updateIssues(mergedIssues);
+        } else {
+          session.state.issues = mergedIssues;
+        }
       }
       let policy;
       try {
@@ -582,12 +660,19 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
         throw readErr;
       }
       if (persistFailed || !policy?.circuitBreak?.active) {
-        unpersistedCircuitBreak = true;
+        if (myTriggerEpoch === circuitBreakEpoch) {
+          unpersistedCircuitBreak = true;
+        }
       } else if (myTriggerEpoch === circuitBreakEpoch) {
         unpersistedCircuitBreak = false;
       }
-      if (circuitBreakInFlight === 1 && myTriggerEpoch === circuitBreakEpoch) {
-        circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
+      if (circuitBreakInFlight === 1) {
+        if (myTriggerEpoch === circuitBreakEpoch) {
+          circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
+        } else {
+          const latest = await readPolicy(stateDir).catch(() => null);
+          circuitBreakActive = unpersistedCircuitBreak || (latest ? Boolean(latest.circuitBreak?.active) : true);
+        }
       }
       circuitBreakEpoch++;
       return policy;
@@ -595,6 +680,11 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       if (circuitBreakInFlight === 1) circuitBreakEpoch++;
       circuitBreakInFlight--;
     }
+  };
+  const originalRecover = session.recover.bind(session);
+  session.recover = async (...args) => {
+    await session.getExitPolicy().catch(() => {});
+    return originalRecover(...args);
   };
   session.getExitPolicy = async () => {
     const epochBefore = circuitBreakEpoch;
@@ -610,31 +700,21 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     }
   };
   session.updateExitPolicy = async (patch) => {
-    const epochBefore = circuitBreakEpoch;
     const policy = await updateExitPolicySettings(stateDir, patch);
-    if (epochBefore === circuitBreakEpoch) {
-      circuitBreakEpoch++;
-      if (!policy?.circuitBreak?.active && patch?.circuitBreak && typeof patch.circuitBreak === 'object') {
-        unpersistedCircuitBreak = false;
-      }
-      if (circuitBreakInFlight === 0) {
-        circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
-      }
+    circuitBreakEpoch++;
+    if (!policy?.circuitBreak?.active && (patch?.clearAnchor === true || patch?.circuitBreak?.active === false)) {
+      unpersistedCircuitBreak = false;
     }
+    circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
     return policy;
   };
   session.confirmExitAnchor = async (exit) => {
-    const epochBefore = circuitBreakEpoch;
     const policy = await confirmExitAnchor(stateDir, exit);
-    if (epochBefore === circuitBreakEpoch) {
-      circuitBreakEpoch++;
-      if (!policy?.circuitBreak?.active) {
-        unpersistedCircuitBreak = false;
-      }
-      if (circuitBreakInFlight === 0) {
-        circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
-      }
+    circuitBreakEpoch++;
+    if (!policy?.circuitBreak?.active) {
+      unpersistedCircuitBreak = false;
     }
+    circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
     return policy;
   };
   session.isCircuitBreakActive = () => circuitBreakActive || circuitBreakInFlight > 0;

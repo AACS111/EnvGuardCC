@@ -43,6 +43,7 @@ import { detectUnmanagedClaudeDesktop, createUnmanagedClaudeStatusReader } from 
 import { listMacClaudeDesktopPids, stopClaudeDesktopProcesses } from "./claude-desktop-processes.mjs";
 import { createSessionMonitor, countClaudeInstances, detectBypassSockets, detectEnvironmentConflicts, checkRiskDomainRouting, inspectClaudeIdentities, inspectClaudeHistory, inspectBootWakeRisks } from "./session-monitor.mjs";
 import { isHostingExit } from "../src/detection/exit-quality.mjs";
+import { evaluateExitPolicy } from "../src/detection/exit-policy.mjs";
 
 const port = 3001;
 const localOrigin = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
@@ -101,6 +102,7 @@ const desktopLauncher = new DesktopLauncher({ stateDir, resolveProxy: selectProx
 let changing = false;
 let protectionChanging = 0;
 let desktopChanging = false;
+let accountSwitchGeneration = 0;
 let stopDesktop = stopClaudeDesktopProcesses;
 let closing = false;
 let closePending = null;
@@ -151,7 +153,7 @@ const sampleExit = async () => {
 };
 // 受管浏览器按偏好挑选：列表里被排除的浏览器不会被拉起。
 const browserChoice = async () => pickBrowser(await detectInstalledBrowsers(), await loadBrowserPreference(stateDir));
-const environmentRuntime = new EnvironmentRuntime({ stateDir, resolveProxy: selectProxy, browserPathProvider: async () => {
+const environmentRuntime = new EnvironmentRuntime({ stateDir, resolveProxy: selectProxy, canLaunch: () => !protection?.isCircuitBreakActive?.(), browserPathProvider: async () => {
   const choice = await browserChoice();
   if (!choice?.path) throw new Error("没有可接入的浏览器：请至少在列表里保留一个 Chromium 内核浏览器（Chrome / Edge / Brave / Vivaldi / Chromium）。");
   return { id: choice.id, path: choice.path };
@@ -383,7 +385,7 @@ async function handleRequest(req, res) {
           claudeProcessStatus.invalidate();
         }
       }
-      const activeProfile = await getActiveProfile(stateDir).catch(() => null);
+      const activeProfile = await getActiveProfile(stateDir);
       await verifyProfileBoundExit(activeProfile);
       const desktopTarget = {
         ...protectionState.target,
@@ -391,10 +393,13 @@ async function handleRequest(req, res) {
         ...(activeProfile && !activeProfile.builtin && activeProfile.claudeConfigDir ? { claudeConfigDir: activeProfile.claudeConfigDir } : {}),
         ...(activeProfile?.proxyUrl || activeProfile?.proxyError ? { proxy: resolveProfileProxy(activeProfile, selectProxy()) } : {}),
       };
+      if (protection.isCircuitBreakActive?.()) {
+        return send(409, { error: "当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再启动桌面端。" });
+      }
       if (process.platform === "win32" && tun) {
         await localGuard.syncQuicGuard({
           tunOnly: true,
-          canUnblock: () => tun.status().state === "ready" && protection.report().enabled,
+          canUnblock: () => tun.status().state === "ready" && protection.report().enabled && !protection.isCircuitBreakActive?.(),
         });
       }
       const launched = await desktopLauncher.launch(desktopTarget);
@@ -491,6 +496,9 @@ async function handleRequest(req, res) {
     if (strictTokenMode && !authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效。" });
     return send(200, { token: secret });
   }
+  const canSyncQuicGuard = () => protection.report().enabled
+    && !protection.isCircuitBreakActive?.()
+    && (!tun || tun.status().state === "ready");
   // 本地浏览器清单与接入偏好：只做存在性探测，不启动任何浏览器。
   if (req.method === "GET" && req.url === "/browsers") {
     if (!authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效，请重新打开详情。" });
@@ -498,8 +506,8 @@ async function handleRequest(req, res) {
       const preference = await loadBrowserPreference(stateDir);
       const browsers = await detectInstalledBrowsers();
       const active = pickBrowser(browsers, preference);
-      if (protection.report().enabled && (!tun || tun.status().state === "ready")) {
-        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: () => !tun || tun.status().state === "ready" }).catch(() => {});
+      if (canSyncQuicGuard()) {
+        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: canSyncQuicGuard }).catch(() => {});
       }
       return send(200, { browsers, ...preference, active: active ? { id: active.id, name: active.name, path: active.path } : null });
     } catch (error) { return send(500, { error: error.message }); }
@@ -513,8 +521,8 @@ async function handleRequest(req, res) {
       browserCloak.invalidate();
       const browsers = await detectInstalledBrowsers();
       const active = pickBrowser(browsers, preference);
-      if (protection.report().enabled && (!tun || tun.status().state === "ready")) {
-        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: () => !tun || tun.status().state === "ready" }).catch(() => {});
+      if (canSyncQuicGuard()) {
+        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: canSyncQuicGuard }).catch(() => {});
       }
       return send(200, { browsers, ...preference, active: active ? { id: active.id, name: active.name, path: active.path } : null });
     } catch (error) { return send(400, { error: error.message }); }
@@ -568,8 +576,8 @@ async function handleRequest(req, res) {
           await localGuard?.engage?.().catch(() => {});
         }
       }
-      if (firewallChanged && process.platform === 'win32' && protection.report().enabled && (!tun || tun.status().state === 'ready')) {
-        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: () => !tun || tun.status().state === 'ready' }).catch(() => {});
+      if (firewallChanged && process.platform === 'win32' && canSyncQuicGuard()) {
+        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: canSyncQuicGuard }).catch(() => {});
       }
       return send(200, payload());
     } catch (error) { return send(400, { error: error.message }); }
@@ -583,17 +591,22 @@ async function handleRequest(req, res) {
     if (req.method !== 'POST') return send(405, { error: '仅支持 GET/POST。' });
     if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
     if (!req.headers['content-type']?.startsWith('application/json')) return send(415, { error: '必须使用 JSON。' });
+    if (changing || protectionChanging) return send(409, { error: '已有配置执行中，请稍后重试。' });
+    changing = true;
     try {
       const body = await parseBody(req);
       if (body?.action === 'confirm-anchor') {
-        const candidate = body.exit || exitSample?.value?.primary || protection.report().target;
-        const exitToBind = candidate || (await sampleExit()).primary;
-        const updated = await protection.confirmExitAnchor(exitToBind);
+        const liveExit = await sampleExit();
+        if (liveExit.consistentCountry === false) {
+          throw new Error('多来源出口国家判定冲突，无法确认锚点，请检查代理节点后重试。');
+        }
+        const updated = await protection.confirmExitAnchor(liveExit.primary);
         return send(200, updated);
       }
       const updated = await protection.updateExitPolicy(body || {});
       return send(200, updated);
     } catch (error) { return send(400, { error: error.message }); }
+    finally { changing = false; }
   }
   if (req.url === '/clash-proxies') {
     if (req.method !== 'GET') return send(405, { error: '仅支持 GET。' });
@@ -611,50 +624,108 @@ async function handleRequest(req, res) {
     try {
       const body = await parseBody(req);
       if (body?.action === 'create') {
-        return send(200, await createAccountProfile(stateDir, body));
+        if (changing || protectionChanging) return send(409, { error: '已有配置执行中，请稍后重试。' });
+        changing = true;
+        try { return send(200, await createAccountProfile(stateDir, body)); }
+        finally { changing = false; }
       }
       if (body?.action === 'update') {
-        return send(200, await updateAccountProfile(stateDir, body.id, body));
+        if (changing || protectionChanging) return send(409, { error: '已有配置执行中，请稍后重试。' });
+        changing = true;
+        try {
+          const updated = await updateAccountProfile(stateDir, body.id, body);
+          if (!body.id || body.id === updated.activeId) {
+            accountSwitchGeneration++;
+            sessionMonitor?.setAccountCheck?.(null);
+            exitSample = null;
+            exitSampleError = null;
+            browserCloak.invalidate();
+          }
+          return send(200, updated);
+        }
+        finally { changing = false; }
       }
       if (body?.action === 'switch') {
-        const store = await loadAccountProfiles(stateDir);
-        const targetProfile = store.profiles.find((p) => p.id === body.id);
-        if (!targetProfile) throw new Error("未找到指定的账号配置。");
-        if (targetProfile.clashGroup && targetProfile.clashNode) {
-          await selectClashProxyNode(targetProfile.clashGroup, targetProfile.clashNode);
+        if (changing || protectionChanging) return send(409, { error: '已有配置执行中，请稍后重试。' });
+        changing = true;
+        let previousActiveId = null;
+        let didSwitchStore = false;
+        try {
+          const store = await loadAccountProfiles(stateDir);
+          previousActiveId = store.activeId;
+          const targetProfile = store.profiles.find((p) => p.id === body.id);
+          if (!targetProfile) throw new Error("未找到指定的账号配置。");
+          if (targetProfile.clashGroup && targetProfile.clashNode) {
+            await selectClashProxyNode(targetProfile.clashGroup, targetProfile.clashNode);
+          }
+          const verifiedExit = await verifyProfileBoundExit(targetProfile);
+          const switched = await switchAccountProfile(stateDir, body.id);
+          didSwitchStore = true;
+          if (targetProfile.proxyUrl) {
+            await saveProxySettings(stateDir, { mode: 'custom', address: targetProfile.proxyUrl });
+          }
+          accountSwitchGeneration++;
+          exitSample = null;
+          exitSampleError = null;
+          sessionMonitor?.setAccountCheck?.(null);
+          browserCloak.invalidate();
+          if (protection.report().enabled) {
+            await protection.resume(origin, { background: true }).catch(() => {});
+          }
+          return send(200, { ...switched, verifiedExit });
+        } catch (error) {
+          if (didSwitchStore && previousActiveId && previousActiveId !== body.id) {
+            await switchAccountProfile(stateDir, previousActiveId).catch(() => {});
+          }
+          throw error;
+        } finally {
+          changing = false;
         }
-        const verifiedExit = await verifyProfileBoundExit(targetProfile);
-        const switched = await switchAccountProfile(stateDir, body.id);
-        if (targetProfile.proxyUrl) {
-          await saveProxySettings(stateDir, { mode: 'custom', address: targetProfile.proxyUrl });
-        }
-        exitSample = null;
-        exitSampleError = null;
-        browserCloak.invalidate();
-        if (protection.report().enabled) {
-          await protection.resume(origin, { background: true }).catch(() => {});
-        }
-        return send(200, { ...switched, verifiedExit });
       }
       if (body?.action === 'bind-current-exit') {
-        const store = await loadAccountProfiles(stateDir);
-        const targetProfile = body?.id
-          ? store.profiles.find((p) => p.id === body.id)
-          : (store.profiles.find((p) => p.id === store.activeId) || store.profiles[0]);
-        if (!targetProfile) throw new Error('未找到指定的账号配置。');
-        const proxy = resolveProfileProxy(targetProfile, selectProxy());
-        const upstream = new URL(process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com");
-        const { exit } = await collectNetworkDiagnostics(upstream, { signalId: "country", proxy });
-        if (!exit?.primary?.ip) throw new Error("未能取得当前出口 IP，请检查代理是否正常运行。");
-        const label = [exit.primary.countryCode, exit.primary.city, exit.primary.org].filter(Boolean).join(" · ") || null;
-        const updatedStore = await updateAccountProfile(stateDir, targetProfile.id, {
-          boundExitIp: exit.primary.ip,
-          boundExitLabel: label,
-        });
-        return send(200, { ...updatedStore, verifiedExit: exit.primary });
+        if (changing || protectionChanging) return send(409, { error: '已有配置执行中，请稍后重试。' });
+        changing = true;
+        try {
+          const store = await loadAccountProfiles(stateDir);
+          const targetProfile = body?.id
+            ? store.profiles.find((p) => p.id === body.id)
+            : (store.profiles.find((p) => p.id === store.activeId) || store.profiles[0]);
+          if (!targetProfile) throw new Error('未找到指定的账号配置。');
+          const proxy = resolveProfileProxy(targetProfile, selectProxy());
+          const upstream = new URL(process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com");
+          const { exit } = await collectNetworkDiagnostics(upstream, { signalId: "country", proxy });
+          if (!exit?.primary?.ip) throw new Error("未能取得当前出口 IP，请检查代理是否正常运行。");
+          const label = [exit.primary.countryCode, exit.primary.city, exit.primary.org].filter(Boolean).join(" · ") || null;
+          const updatedStore = await updateAccountProfile(stateDir, targetProfile.id, {
+            boundExitIp: exit.primary.ip,
+            boundExitLabel: label,
+          });
+          accountSwitchGeneration++;
+          sessionMonitor?.setAccountCheck?.(null);
+          exitSample = null;
+          exitSampleError = null;
+          browserCloak.invalidate();
+          return send(200, { ...updatedStore, verifiedExit: exit.primary });
+        } finally {
+          changing = false;
+        }
       }
       if (body?.action === 'delete') {
-        return send(200, await deleteAccountProfile(stateDir, body.id));
+        if (changing || protectionChanging) return send(409, { error: '已有配置执行中，请稍后重试。' });
+        changing = true;
+        try {
+          const beforeDelete = await loadAccountProfiles(stateDir);
+          const deleted = await deleteAccountProfile(stateDir, body.id);
+          if (body.id === beforeDelete.activeId || beforeDelete.activeId !== deleted.activeId) {
+            accountSwitchGeneration++;
+            sessionMonitor?.setAccountCheck?.(null);
+            exitSample = null;
+            exitSampleError = null;
+            browserCloak.invalidate();
+          }
+          return send(200, deleted);
+        }
+        finally { changing = false; }
       }
       if (body?.action === 'verify-exit') {
         const store = await loadAccountProfiles(stateDir);
@@ -669,32 +740,68 @@ async function handleRequest(req, res) {
         return send(200, { profileId: targetProfile.id, proxyUrl: targetProfile.proxyUrl, exit: { ...exit, checkedAt } });
       }
       if (body?.action === 'launch-oauth') {
-        if (tun && (await tun.refresh()).state !== 'ready') return send(409, { error: '请先开启虚拟网卡并确认路由，再打开无痕 OAuth 登录。' });
-        if (!protection.report().enabled && localGuard.isEnabled()) {
-          return send(409, { error: '已开启本地防误连：请先启动环境防护后再打开无痕 OAuth 登录。' });
+        if (changing || protectionChanging) return send(409, { error: '已有配置执行中，请稍后重试。' });
+        if (protection.isCircuitBreakActive?.()) {
+          return send(409, { error: '当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再打开无痕 OAuth 登录。' });
         }
-        const store = await loadAccountProfiles(stateDir);
-        const targetProfile = store.profiles.find((p) => p.id === body.id) || store.profiles.find((p) => p.id === store.activeId) || store.profiles[0];
-        const proxy = resolveProfileProxy(targetProfile, selectProxy());
-        const requestedUrl = typeof body.url === 'string' && /^https:\/\/(claude\.ai|accounts\.google\.com|console\.anthropic\.com)\//i.test(body.url)
-          ? body.url
-          : 'https://claude.ai/login';
-        let verifiedExit = null;
-        if (body.verifyExitFirst === true || targetProfile.boundExitIp) {
-          const upstream = new URL(process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com");
-          const diag = await collectNetworkDiagnostics(upstream, { signalId: "country", proxy });
-          if (!diag.exit?.primary) throw new Error("打开前核验该 Profile 出口 IP 失败，已取消启动。");
-          verifiedExit = diag.exit.primary;
-          await verifyProfileBoundExit(targetProfile, { existingExit: verifiedExit });
+        changing = true;
+        try {
+          if (tun && (await tun.refresh()).state !== 'ready') return send(409, { error: '请先开启虚拟网卡并确认路由，再打开无痕 OAuth 登录。' });
+          if (!protection.report().enabled && localGuard.isEnabled()) {
+            return send(409, { error: '已开启本地防误连：请先启动环境防护后再打开无痕 OAuth 登录。' });
+          }
+          const store = await loadAccountProfiles(stateDir);
+          const targetProfile = store.profiles.find((p) => p.id === body.id) || store.profiles.find((p) => p.id === store.activeId) || store.profiles[0];
+          const proxy = resolveProfileProxy(targetProfile, selectProxy());
+          const requestedUrl = typeof body.url === 'string' && /^https:\/\/(claude\.ai|accounts\.google\.com|console\.anthropic\.com)\//i.test(body.url)
+            ? body.url
+            : 'https://claude.ai/login';
+          let verifiedExit = null;
+          if (body.verifyExitFirst === true || targetProfile.boundExitIp) {
+            const upstream = new URL(process.env.CHECKCC_UPSTREAM || "https://api.anthropic.com");
+            const diag = await collectNetworkDiagnostics(upstream, { signalId: "country", proxy });
+            if (!diag.exit?.primary || diag.exit.consistentCountry === false) {
+              throw new Error("打开前核验该 Profile 出口信息失败或国家判定冲突，已取消启动。");
+            }
+            const activePolicy = await protection.getExitPolicy();
+            if (activePolicy?.circuitBreak?.active) {
+              return send(409, { error: '当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再打开无痕 OAuth 登录。' });
+            }
+            const compliance = evaluateExitPolicy(activePolicy, diag.exit.primary);
+            if (!compliance.allowed) {
+              throw new Error(compliance.reason || "该 Profile 出口不符合当前出口策略，已取消启动。");
+            }
+            verifiedExit = diag.exit.primary;
+            await verifyProfileBoundExit(targetProfile, { existingExit: verifiedExit });
+          }
+          const ensureOAuthLaunchAllowed = () => {
+            if (protection.isCircuitBreakActive?.()) {
+              throw Object.assign(new Error('当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再打开无痕 OAuth 登录。'), { statusCode: 409 });
+            }
+            if (tun && tun.status().state !== 'ready') {
+              throw Object.assign(new Error('请先开启虚拟网卡并确认路由，再打开无痕 OAuth 登录。'), { statusCode: 409 });
+            }
+            if (!protection.report().enabled && localGuard.isEnabled()) {
+              throw Object.assign(new Error('已开启本地防误连：请先启动环境防护后再打开无痕 OAuth 登录。'), { statusCode: 409 });
+            }
+          };
+          try {
+            ensureOAuthLaunchAllowed();
+          } catch (error) {
+            return send(error.statusCode || 409, { error: error.message });
+          }
+          await environmentRuntime.launch('web', origin, {
+            profileDir: path.join(stateDir, 'oauth-incognito', targetProfile.id),
+            networkProxy: proxy,
+            incognito: true,
+            windowSize: targetProfile.windowSize,
+            startPage: requestedUrl,
+            beforeSpawn: ensureOAuthLaunchAllowed,
+          });
+          return send(200, { launched: true, profileId: targetProfile.id, incognito: true, startPage: requestedUrl, verifiedExit });
+        } finally {
+          changing = false;
         }
-        await environmentRuntime.launch('web', origin, {
-          profileDir: targetProfile.browserProfileDir,
-          networkProxy: proxy,
-          incognito: true,
-          windowSize: targetProfile.windowSize,
-          startPage: requestedUrl,
-        });
-        return send(200, { launched: true, profileId: targetProfile.id, incognito: true, startPage: requestedUrl, verifiedExit });
       }
       return send(400, { error: '未知账号配置操作。' });
     } catch (error) { return send(400, { error: error.message }); }
@@ -734,11 +841,18 @@ async function handleRequest(req, res) {
   if (req.url === '/post-reset/rotate-profile') {
     if (req.method !== 'POST') return send(405, { error: '仅支持 POST。' });
     if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
+    if (changing || protectionChanging) return send(409, { error: '已有配置执行中，请稍后重试。' });
+    changing = true;
     try {
       const rotated = await rotateAccountProfile(stateDir);
+      accountSwitchGeneration++;
+      sessionMonitor?.setAccountCheck?.(null);
+      exitSample = null;
+      exitSampleError = null;
       browserCloak.invalidate();
       return send(200, rotated);
     } catch (error) { return send(500, { error: error.message }); }
+    finally { changing = false; }
   }
   if (req.url === '/metadata-scrub/status') {
     if (req.method !== 'GET') return send(405, { error: '仅支持 GET。' });
@@ -854,9 +968,17 @@ async function handleRequest(req, res) {
   if (req.url === "/session-monitor/account-check") {
     if (req.method !== "POST") return send(405, { error: "仅支持 POST。" });
     if (!authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效。" });
+    if (protection.isCircuitBreakActive?.()) {
+      return send(409, { error: "当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再执行账号自检。" });
+    }
+    if (changing || protectionChanging) return send(409, { error: "已有配置执行中，请稍后重试。" });
+    const genBefore = accountSwitchGeneration;
     try {
-      const activeProfile = await getActiveProfile(stateDir).catch(() => null);
+      const activeProfile = await getActiveProfile(stateDir);
       await verifyProfileBoundExit(activeProfile);
+      if (protection.isCircuitBreakActive?.()) {
+        return send(409, { error: "当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再执行账号自检。" });
+      }
       const profileProxy = activeProfile?.proxyUrl || activeProfile?.proxyError ? resolveProfileProxy(activeProfile, selectProxy()) : undefined;
       const accountCheck = await environmentRuntime.inspectClaudeAccount({
         autoLaunch: true,
@@ -867,6 +989,12 @@ async function handleRequest(req, res) {
         tunReady: isTunReady(),
         windowSize: activeProfile?.windowSize ?? null,
       });
+      if (protection.isCircuitBreakActive?.()) {
+        return send(409, { error: "当前处于出口硬熔断锁定状态，本次账号自检结果已丢弃，请先切回合规节点并确认出口锚点。" });
+      }
+      if (genBefore !== accountSwitchGeneration || changing) {
+        return send(409, { error: "账号配置已切换，本次旧账号自检结果已丢弃，请重新自检。" });
+      }
       sessionMonitor.setAccountCheck(accountCheck);
       const result = await sessionMonitor.generateReport({ refresh: false });
       return send(200, result);
@@ -1048,7 +1176,7 @@ async function handleRequest(req, res) {
     if (!authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效，请重新打开详情。" });
     if (!req.headers["content-type"]?.startsWith("application/json")) return send(415, { error: "必须使用 JSON。" });
     // Join an in-flight browser sync instead of reporting a configuration error.
-    if (!protectionChanging && changing && req.url === "/browser-cloak" && browserCloak.pending) {
+    if (!protectionChanging && changing && req.url === "/browser-cloak" && browserCloak.pending && !protection.isCircuitBreakActive?.()) {
       const pending = browserCloak.pending;
       try {
         const body = await parseBody(req);
@@ -1058,6 +1186,9 @@ async function handleRequest(req, res) {
       catch (error) { return send(400, { error: error.message }); }
     }
     if (changing || protectionChanging) return send(409, { error: "已有配置执行中。" });
+    if (protection.isCircuitBreakActive?.() && !req.url.endsWith("/restore")) {
+      return send(409, { error: "当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再接入受管环境。" });
+    }
     changing = true;
     try {
       const body = await parseBody(req);
@@ -1067,8 +1198,11 @@ async function handleRequest(req, res) {
           return send(409, { error: "已开启本地防误连：请先启动环境防护后再打开受管浏览器。" });
         }
         if (body.launch === true) {
-          const activeProfile = await getActiveProfile(stateDir).catch(() => null);
+          const activeProfile = await getActiveProfile(stateDir);
           await verifyProfileBoundExit(activeProfile);
+        }
+        if (protection.isCircuitBreakActive?.()) {
+          return send(409, { error: "当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再接入受管环境。" });
         }
         const report = await browserCloak.sync(origin, { launch: body.launch === true, force: body.force === true });
         protection.refreshBrowser(report);
@@ -1080,8 +1214,11 @@ async function handleRequest(req, res) {
         if ((await tun.refresh()).state !== 'ready') return send(409, { error: '请先开启虚拟网卡并确认路由，再接入浏览器。' });
       }
       if (!req.url.endsWith("/restore")) {
-        const activeProfile = await getActiveProfile(stateDir).catch(() => null);
+        const activeProfile = await getActiveProfile(stateDir);
         await verifyProfileBoundExit(activeProfile);
+        if (protection.isCircuitBreakActive?.()) {
+          return send(409, { error: "当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再接入受管环境。" });
+        }
       }
       browserCloak.detach();
       const targets = protection.report().enabled ? ([...environmentRuntime.clients.keys()].length ? [...environmentRuntime.clients.keys()] : ["web"]) : undefined;
