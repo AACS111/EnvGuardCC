@@ -83,7 +83,7 @@ const protocol = createProtocol({ input: process.stdin, output: process.stdout,
     if (method === 'shutdown') {
       return startupFinished.then(() => dispatch(method, params));
     }
-    if (method === 'powerSuspend' || method === 'powerWake') {
+    if (method === 'powerSuspend' || method === 'powerWake' || method === 'powerDisplayOff' || method === 'powerDisplayOn') {
       const nextPower = powerQueue.then(() => startupFinished).then(() => dispatch(method, params));
       powerQueue = nextPower.catch(() => {});
       return nextPower;
@@ -174,13 +174,18 @@ async function dispatch(method, params) {
     return shutdownPromise;
   }
   if (stopping) throw new Error('应用正在退出。');
-  if (method === 'powerSuspend' || method === 'powerWake') {
+  if (method === 'powerSuspend' || method === 'powerWake' || method === 'powerDisplayOff' || method === 'powerDisplayOn') {
     if (!helper?.url) return { ok: false };
-    const action = method === 'powerSuspend' ? 'power-suspend' : 'power-wake';
+    const actionMap = {
+      powerSuspend: 'power-suspend',
+      powerWake: 'power-wake',
+      powerDisplayOff: 'power-display-off',
+      powerDisplayOn: 'power-display-on',
+    };
     const res = await fetch(helper.url + '/protection', {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action }),
+      body: JSON.stringify({ action: actionMap[method] }),
       signal: AbortSignal.timeout(30000),
     });
     return { ok: res.ok };

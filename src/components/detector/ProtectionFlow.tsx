@@ -186,7 +186,9 @@ export type ProtectionFlowProps = {
   locale: LocaleCode;
   connected: boolean;
   protectionEnabled: boolean;
+  circuitBreakActive?: boolean;
   guardUnverified?: boolean;
+  guardBlocking?: boolean;
   starting: boolean;
   stopping: boolean;
   timezoneMismatch: boolean;
@@ -209,6 +211,7 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
     locale,
     connected,
     protectionEnabled,
+    circuitBreakActive = false,
     starting,
     stopping,
     timezoneMismatch,
@@ -227,11 +230,23 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
   const text = (cn: string, en: string) => (zh ? cn : en);
   const motion = useSyncExternalStore(subscribeMotion, canAnimate, () => false);
   const transitioning = starting || stopping;
-  const active = protectionEnabled && connected && !stopping;
+  const active = protectionEnabled && connected && !stopping && !circuitBreakActive;
   const guardUnknown = !connected || props.guardUnverified;
-  const guardBadge = guardUnknown ? text('未确认', 'Unverified') : active ? text('已放行', 'Allowed') : text('拦截中', 'Blocking');
-  const guardLabel = guardUnknown ? text('本地拦截状态待确认', 'Local blocking status is unverified')
-    : active ? text('受保护通道已就绪', 'Protected session ready') : text('Claude 直连已阻断', 'Direct Claude access blocked');
+  const guardAllowed = active && !props.guardBlocking;
+  const guardBadge = guardUnknown
+    ? text('未确认', 'Unverified')
+    : circuitBreakActive
+      ? text('硬熔断拦截', 'Breaker blocked')
+      : guardAllowed
+        ? text('已放行', 'Allowed')
+        : text('拦截中', 'Blocking');
+  const guardLabel = guardUnknown
+    ? text('本地拦截状态待确认', 'Local blocking status is unverified')
+    : circuitBreakActive
+      ? text('出口硬熔断已合闸，等待确认锚点', 'Exit circuit breaker engaged; confirm anchor')
+      : guardAllowed
+        ? text('受保护通道已就绪', 'Protected session ready')
+        : text('Claude 直连已阻断', 'Direct Claude access blocked');
 
   // 实时时钟（客户端每秒更新；窗口隐藏到托盘时暂停更新以减少后台重渲染）
   const [clockText, setClockText] = useState<string>('--:--:--');
@@ -828,13 +843,15 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
           : text('已与目标地区同步', 'Synced to target region'))
     : text('保持本机原始时区', 'Keeping local timezone');
 
-  const tone = !connected || hasError || timezoneMismatch ? 'danger' : active ? 'ok' : 'muted';
-  const showWarning = !connected || hasError || timezoneMismatch;
+  const tone = !connected || hasError || timezoneMismatch || circuitBreakActive ? 'danger' : active ? 'ok' : 'muted';
+  const showWarning = !connected || hasError || timezoneMismatch || circuitBreakActive;
   const warningLabel = !connected
     ? text('本机服务未连接', 'Local service disconnected')
-    : timezoneMismatch
-      ? text('系统时区与目标出口不一致', 'System timezone does not match target exit')
-      : text('存在运行异常，点击查看详情', 'Runtime issue detected; select to review');
+    : circuitBreakActive
+      ? text('出口硬熔断已触发，点击查看出口设置', 'Exit circuit breaker tripped; select to review')
+      : timezoneMismatch
+        ? text('系统时区与目标出口不一致', 'System timezone does not match target exit')
+        : text('存在运行异常，点击查看详情', 'Runtime issue detected; select to review');
 
   return (
     <div
@@ -916,7 +933,7 @@ export function ProtectionFlow(props: ProtectionFlowProps) {
       </div>
 
       <span className="eflow-sr-only">
-        {active && !guardUnknown ? text('环境防护链路已激活', 'Protection pipeline active') : guardLabel}
+        {guardAllowed && !guardUnknown ? text('环境防护链路已激活', 'Protection pipeline active') : guardLabel}
       </span>
     </div>
   );

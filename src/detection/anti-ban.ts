@@ -1,4 +1,4 @@
-import { helperRequest } from './local-helper';
+import { getRuntimeToken, helperRequest } from './local-helper';
 import type { ExitPolicyConfig } from './exit-policy.mjs';
 
 export type { ExitPolicyConfig };
@@ -117,6 +117,8 @@ export type MetadataScrubStatusResponse = {
 };
 
 async function getHelperToken(): Promise<string> {
+  const injectedToken = getRuntimeToken();
+  if (injectedToken) return injectedToken;
   const { token } = await helperRequest('/session?tokenOnly=1');
   return token;
 }

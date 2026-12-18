@@ -14,6 +14,9 @@ const ADAPTER_CACHE_TTL_MS = 60_000;
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_RETRY_DELAY_MS = 250;
 const MAX_TIMEOUT_RETRY_BUDGET_MS = 12_000;
+const DEFAULT_OFFLINE_CONFIRM_MS = 1500;
+const DEFAULT_CLOCK_JUMP_THRESHOLD_MS = 4000;
+const DEFAULT_WAKE_GRACE_MS = 15_000;
 
 // Non-CIM adapter metadata lookup: avoids Get-NetAdapter/Find-NetRoute WMI startup overhead.
 const adapterScript = String.raw`
@@ -225,6 +228,7 @@ export async function readWindowsTunRoutes({
   probeRouteIp,
   listInterfaces,
   adapterCache = null,
+  diagnostics = null,
   now = Date.now,
   timeoutMs = COMMAND_TIMEOUT_MS,
 } = {}) {
@@ -237,7 +241,9 @@ export async function readWindowsTunRoutes({
       { windowsHide: true, encoding: 'utf8', timeout: timeoutMs },
     );
     const routes = JSON.parse(String(stdout ?? '').trim().replace(/^\uFEFF/, ''));
-    return Array.isArray(routes) && routes.length === PROBE_TARGETS.length && routes.every(isTunAdapter);
+    const ok = Array.isArray(routes) && routes.length === PROBE_TARGETS.length && routes.every(isTunAdapter);
+    if (!ok && diagnostics) diagnostics.missingReason = 'route_fallback';
+    return ok;
   }
 
   const probe = probeRouteIp ?? probeUdpRouteIp;
@@ -245,16 +251,23 @@ export async function readWindowsTunRoutes({
   try {
     routeIps = await Promise.all(PROBE_TARGETS.map((target) => probe(target)));
   } catch (error) {
-    if (UNREACHABLE_CODES.has(error?.code)) return false;
+    if (UNREACHABLE_CODES.has(error?.code)) {
+      if (diagnostics) diagnostics.missingReason = 'network_offline';
+      return false;
+    }
     routeIps = await readRouteIpsFromTable({ run: exec, env, timeoutMs });
   }
 
   if (!Array.isArray(routeIps) || routeIps.length !== PROBE_TARGETS.length || routeIps.some((ip) => !ip || ip === '0.0.0.0')) {
+    if (diagnostics) diagnostics.missingReason = 'network_offline';
     return false;
   }
 
   const { activeByIp, internalIps, signature } = activeIpv4Interfaces((listInterfaces ?? os.networkInterfaces)());
-  if (routeIps.some((ip) => internalIps.has(ip))) return false;
+  if (routeIps.some((ip) => internalIps.has(ip))) {
+    if (diagnostics) diagnostics.missingReason = 'route_fallback';
+    return false;
+  }
 
   const matched = routeIps.map((ip) => activeByIp.get(ip) ?? null);
   if (matched.every((iface) => iface && isTunAdapter(iface))) return true;
@@ -273,16 +286,21 @@ export async function readWindowsTunRoutes({
         break;
       }
     }
-    if (anyKnownNonTun) return false;
+    if (anyKnownNonTun) {
+      if (diagnostics) diagnostics.missingReason = 'route_fallback';
+      return false;
+    }
   }
 
   const adapters = await getAdapters({ signature, run: exec, env, timeoutMs, adapterCache, now });
-  return routeIps.every((ip, index) => {
+  const ready = routeIps.every((ip, index) => {
     const iface = matched[index];
     const adapter = adapters.byIp.get(ip) ?? (iface ? adapters.byName.get(iface.name) : null);
     if (!adapter) return false;
     return isTunAdapter(iface ? { ...adapter, up: adapter.up && iface.up } : adapter);
   });
+  if (!ready && diagnostics) diagnostics.missingReason = 'route_fallback';
+  return ready;
 }
 
 async function probeIpv6RouteIp(remoteIp = '2606:4700:4700::1111', { timeoutMs = 1500, createSocket = dgram.createSocket } = {}) {
@@ -401,12 +419,19 @@ export function createWindowsTun({
   run,
   request = fetch,
   wait = delay,
+  now = Date.now,
   logger = console.error,
   maxRetries = DEFAULT_MAX_RETRIES,
   retryDelayMs = DEFAULT_RETRY_DELAY_MS,
+  offlineConfirmMs = DEFAULT_OFFLINE_CONFIRM_MS,
+  clockJumpThresholdMs = DEFAULT_CLOCK_JUMP_THRESHOLD_MS,
+  wakeGraceMs = DEFAULT_WAKE_GRACE_MS,
 } = {}) {
   let state = 'checking';
   let lastError = null;
+  let missingReason = null;
+  let wakeGraceUntil = 0;
+  let offlineSince = null;
   let ipv6DirectRoute = null;
   let checking;
   let watchTimer = null;
@@ -414,15 +439,18 @@ export function createWindowsTun({
   let watchInFlight = false;
   const listeners = new Set();
   const adapterCache = { signature: null, updatedAt: 0, byIp: new Map(), byName: new Map() };
+  const isInWakeTransition = () => now() < wakeGraceUntil;
   const status = () => ({
     state,
     ...(lastError ? { error: lastError } : {}),
+    ...(state === 'missing' && missingReason ? { missingReason } : {}),
+    ...(isInWakeTransition() ? { wakeTransition: true } : {}),
     ...(ipv6DirectRoute?.exposed ? { ipv6DirectRoute } : {}),
   });
   const usesCustomReadRoutes = readRoutes !== readWindowsTunRoutes;
 
-  function notify(previousState, previousError) {
-    if (state === previousState && lastError === previousError) return;
+  function notify(previousState, previousError, { force = false } = {}) {
+    if (!force && state === previousState && lastError === previousError) return;
     const payload = { ...status(), previousState };
     for (const listener of [...listeners]) {
       try { listener(payload); } catch { /* listener errors must not break monitoring */ }
@@ -435,21 +463,28 @@ export function createWindowsTun({
     return () => { listeners.delete(listener); };
   }
 
-  async function runReadRoutes() {
-    if (usesCustomReadRoutes) return readRoutes({ env, adapterCache });
-    return readRoutes({ env, adapterCache, probeRouteIp, listInterfaces, ...(run ? { run } : {}) });
+  async function runReadRoutes(diagnostics) {
+    if (usesCustomReadRoutes) return readRoutes({ env, adapterCache, diagnostics });
+    return readRoutes({ env, adapterCache, diagnostics, now, probeRouteIp, listInterfaces, ...(run ? { run } : {}) });
   }
 
   async function probeWithRetries() {
-    const startedAt = Date.now();
+    const startedAt = now();
     const previousState = state;
     const previousError = lastError;
     let failure;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
-        const ready = await runReadRoutes();
+        const diagnostics = {};
+        const ready = await runReadRoutes(diagnostics);
         lastError = null;
         state = ready ? 'ready' : 'missing';
+        if (ready) {
+          missingReason = null;
+          offlineSince = null;
+        } else {
+          missingReason = diagnostics.missingReason || 'route_fallback';
+        }
         if (ready && !usesCustomReadRoutes) {
           ipv6DirectRoute = await detectWindowsIpv6DirectRoute({ listInterfaces, adapterCache }).catch(() => null);
         } else {
@@ -460,7 +495,7 @@ export function createWindowsTun({
       } catch (error) {
         failure = error;
         const detail = formatTunError(error);
-        const elapsed = Date.now() - startedAt;
+        const elapsed = now() - startedAt;
         const canRetry = attempt < maxRetries && !(isTimeoutError(error) && elapsed >= MAX_TIMEOUT_RETRY_BUDGET_MS);
         logger(`[windows-tun] 虚拟网卡路由校验失败（第 ${attempt + 1}/${maxRetries + 1} 次）：${detail}`);
         if (!canRetry) break;
@@ -469,6 +504,7 @@ export function createWindowsTun({
     }
     lastError = formatTunError(failure);
     state = 'error';
+    missingReason = null;
     notify(previousState, previousError);
     return status();
   }
@@ -478,6 +514,22 @@ export function createWindowsTun({
       checking = Promise.resolve().then(probeWithRetries).finally(() => { checking = undefined; });
     }
     return checking;
+  }
+
+  async function handlePureOfflineTick() {
+    // 系统全网无路由（ENETUNREACH / 0.0.0.0）时不存在物理网卡直连泄露通道；
+    // 息屏、Modern Standby 或 Wi-Fi 重连瞬间可能出现数百毫秒空窗，短确认后再转 missing。
+    if (state === 'ready' && offlineConfirmMs > 0) {
+      const currentMs = now();
+      if (offlineSince === null) {
+        offlineSince = currentMs;
+        return;
+      }
+      if ((currentMs - offlineSince) < offlineConfirmMs) {
+        return;
+      }
+    }
+    if (state !== 'missing') await refresh();
   }
 
   async function watchTick() {
@@ -494,7 +546,7 @@ export function createWindowsTun({
         routeIps = await Promise.all(PROBE_TARGETS.map((target) => probeRouteIp(target)));
       } catch (error) {
         if (UNREACHABLE_CODES.has(error?.code)) {
-          if (state !== 'missing') await refresh();
+          await handlePureOfflineTick();
           return;
         }
         // 严格防误杀：网络延迟抖动或单次探测超时，且 TUN 网卡仍在 Up 时不触发断网阻断
@@ -504,7 +556,12 @@ export function createWindowsTun({
         await refresh();
         return;
       }
-      const fast = classifyFastRouteIps(routeIps, interfaces, adapterCache);
+      if (!Array.isArray(routeIps) || routeIps.length !== PROBE_TARGETS.length || routeIps.some((ip) => !ip || ip === '0.0.0.0')) {
+        await handlePureOfflineTick();
+        return;
+      }
+      offlineSince = null;
+      const fast = classifyFastRouteIps(routeIps, interfaces, adapterCache, now);
       if (fast === 'ready') {
         if (state !== 'ready') await refresh();
         return;
@@ -533,9 +590,15 @@ export function createWindowsTun({
     let stableTicks = 0;
     const scheduleNext = () => {
       if (generation !== watchGeneration) return;
-      const delay = stableTicks >= 8 ? idleMs : baseMs;
+      const delayMs = stableTicks >= 8 ? idleMs : baseMs;
+      const scheduledAt = now();
       watchTimer = setTimeout(async () => {
         if (generation !== watchGeneration) return;
+        const tickNow = now();
+        // 检测系统休眠 / Modern Standby 导致的事件循环冻结跳跃，即使未收到系统电源广播也能识别唤醒过渡期。
+        if ((tickNow - scheduledAt) >= Math.max(delayMs + clockJumpThresholdMs, 5000)) {
+          wakeGraceUntil = Math.max(wakeGraceUntil, tickNow + wakeGraceMs);
+        }
         await watchTick();
         if (generation !== watchGeneration) return;
         if (state === lastObservedState) {
@@ -545,7 +608,7 @@ export function createWindowsTun({
           stableTicks = 0;
         }
         scheduleNext();
-      }, delay);
+      }, delayMs);
       watchTimer.unref?.();
     };
     scheduleNext();

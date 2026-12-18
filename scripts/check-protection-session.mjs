@@ -833,3 +833,232 @@ test('Batch-2 回归: 活跃保护期内检测到直连绕行时中止放行并�
   await rejectedStartP;
   assert.equal(releaseCalls, prevReleaseBeforeSleep, '休眠中止 starting 后不得调用 releaseGuard 放行');
 });
+
+test('休眠唤醒复检空窗期应保持 isGuardExpectedBlocked=true，避免 hosts 残留误报与 UI 提前显示已放行', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'checkcc-wake-guard-status-'));
+  let detectGate = null;
+  let detectPausedResolve = null;
+  let detectCallCount = 0;
+  let hostsBlocked = false;
+  const runtime = {
+    enabled: false,
+    policy: {},
+    clients: new Map(),
+    load: async () => {},
+    apply: async () => ({ results: [] }),
+    restore: async () => ({ results: [] }),
+    close: async () => ({ results: [] }),
+  };
+  const browserCloak = {
+    sync: async () => ({ results: [], requestProbe: { state: 'verified' } }),
+    close: async () => {},
+  };
+  const tun = {
+    status: () => ({ state: 'ready', error: null }),
+    refresh: async () => ({ state: 'ready', error: null }),
+    subscribe: () => () => {},
+    stopWatch: () => {},
+  };
+  const localGuard = {
+    isEnabled: () => true,
+    engage: async () => { hostsBlocked = true; },
+    release: async () => { hostsBlocked = false; },
+    blockProxy: async () => {},
+  };
+  const service = createProtectionService({
+    stateDir: dir,
+    runtime,
+    browserCloak,
+    tun,
+    localGuard,
+    platform: 'win32',
+    currentZone: async () => 'UTC',
+    setZone: async () => {},
+    restoreTimezone: async () => {},
+    detectExit: async () => {
+      detectCallCount++;
+      if (detectGate) {
+        detectPausedResolve?.();
+        await detectGate;
+      }
+      return { primary: { ip: '203.0.113.88', countryCode: 'US', timezone: 'America/Los_Angeles', windowsTimezone: 'Pacific Standard Time' } };
+    },
+    gatewayRequest: async () => ({ cloak: { enabled: true } }),
+  });
+  service.test = async () => ({ state: 'passed' });
+
+  try {
+    // 1. 正常启动保护后：门禁已放行，isGuardExpectedBlocked 为 false
+    const started = await service.start('http://localhost:3000');
+    assert.equal(started.enabled, true);
+    assert.equal(hostsBlocked, false);
+    assert.equal(service.isGuardExpectedBlocked(), false);
+    assert.equal(started.tun?.guardArmed, false);
+    assert.equal(started.tun?.sleepSuspended, false);
+
+    // 2. 系统休眠：提前合闸，enabled 仍为 true，但 isGuardExpectedBlocked 与 tun 标记应反映拦截中
+    await service.suspendForSleep();
+    assert.equal(hostsBlocked, true);
+    assert.equal(service.isGuardExpectedBlocked(), true);
+    assert.equal(service.report().enabled, true);
+    assert.equal(service.report().tun?.guardArmed, true);
+    assert.equal(service.report().tun?.sleepSuspended, true);
+
+    // 3. 系统唤醒：在 detectExit 尚未完成、releaseGuard 尚未放行的空窗期内，不应误报 hosts 残留
+    let releaseWakeDetect;
+    detectGate = new Promise((resolve) => { releaseWakeDetect = resolve; });
+    const detectEntered = new Promise((resolve) => { detectPausedResolve = resolve; });
+    const wakePromise = service.resumeFromWake('http://localhost:3000');
+    await detectEntered;
+
+    const midReport = service.report();
+    assert.equal(midReport.enabled, true);
+    assert.equal(midReport.tun?.state, 'ready');
+    assert.equal(midReport.tun?.guardPending, false);
+    assert.equal(midReport.tun?.guardArmed, true);
+    assert.equal(midReport.tun?.sleepSuspended, true);
+    assert.equal(hostsBlocked, true);
+    assert.equal(service.isGuardExpectedBlocked(), true);
+
+    // 4. 出口复检完成后 releaseGuard 放行，状态恢复为已放行
+    detectGate = null;
+    detectPausedResolve = null;
+    releaseWakeDetect();
+    const resumed = await wakePromise;
+    assert.equal(resumed.enabled, true);
+    assert.equal(hostsBlocked, false);
+    assert.equal(service.isGuardExpectedBlocked(), false);
+    assert.equal(resumed.tun?.guardArmed, false);
+    assert.equal(resumed.tun?.sleepSuspended, false);
+
+    // 5. 未经 suspendForSleep 直接收到 power-wake 时，同样应在复检空窗期保持预期拦截
+    let releaseDirectWakeDetect;
+    detectGate = new Promise((resolve) => { releaseDirectWakeDetect = resolve; });
+    const directDetectEntered = new Promise((resolve) => { detectPausedResolve = resolve; });
+    const directWakePromise = service.resumeFromWake('http://localhost:3000');
+    await directDetectEntered;
+
+    const directMidReport = service.report();
+    assert.equal(directMidReport.tun?.guardArmed, true);
+    assert.equal(directMidReport.tun?.sleepSuspended, true);
+    assert.equal(service.isGuardExpectedBlocked(), true);
+
+    detectGate = null;
+    detectPausedResolve = null;
+    releaseDirectWakeDetect();
+    const directResumed = await directWakePromise;
+    assert.equal(service.isGuardExpectedBlocked(), false);
+    assert.equal(directResumed.tun?.guardArmed, false);
+    assert.equal(directResumed.tun?.sleepSuspended, false);
+    assert.ok(detectCallCount >= 3);
+  } finally {
+    service.stopTunWatch?.();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('唤醒恢复异常边界：detect 失败不卡死、release 失败不分裂且暴露 guardError、stop 清理 sleepSuspended', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'checkcc-wake-edge-cases-'));
+  let detectShouldFail = false;
+  let releaseShouldFail = false;
+  let tunState = 'ready';
+  let hostsBlocked = false;
+  const runtime = {
+    enabled: false,
+    policy: {},
+    clients: new Map(),
+    load: async () => {},
+    apply: async () => ({ results: [] }),
+    restore: async () => ({ results: [] }),
+    close: async () => ({ results: [] }),
+  };
+  const browserCloak = {
+    sync: async () => ({ results: [], requestProbe: { state: 'verified' } }),
+    close: async () => {},
+  };
+  const tun = {
+    status: () => ({ state: tunState, error: null }),
+    refresh: async () => ({ state: tunState, error: null }),
+    subscribe: () => () => {},
+    stopWatch: () => {},
+  };
+  const localGuard = {
+    isEnabled: () => true,
+    engage: async () => { hostsBlocked = true; },
+    release: async () => {
+      if (releaseShouldFail) throw new Error('hosts 被安全软件锁定');
+      hostsBlocked = false;
+    },
+    blockProxy: async () => {},
+  };
+  const service = createProtectionService({
+    stateDir: dir,
+    runtime,
+    browserCloak,
+    tun,
+    localGuard,
+    platform: 'win32',
+    currentZone: async () => 'UTC',
+    setZone: async () => {},
+    restoreTimezone: async () => {},
+    detectExit: async () => {
+      if (detectShouldFail) throw new Error('Wi-Fi 尚未重连');
+      return { primary: { ip: '203.0.113.99', countryCode: 'US', timezone: 'America/Los_Angeles', windowsTimezone: 'Pacific Standard Time' } };
+    },
+    gatewayRequest: async () => ({ cloak: { enabled: true } }),
+  });
+  service.test = async () => ({ state: 'passed' });
+
+  try {
+    await service.start('http://localhost:3000');
+    assert.equal(service.isGuardExpectedBlocked(), false);
+
+    // 场景 A：唤醒时 TUN 已 ready 但 detectExit 暂时失败 -> 后续周期检测不能把状态误刷成 active，且应触发自动恢复放行
+    detectShouldFail = true;
+    await service.suspendForSleep();
+    const failedWake = await service.resumeFromWake('http://localhost:3000');
+    assert.equal(failedWake.testState, 'failed');
+    assert.equal(hostsBlocked, true);
+    assert.equal(service.isGuardExpectedBlocked(), true);
+
+    detectShouldFail = false;
+    const afterRetest = await service.retest();
+    assert.equal(afterRetest.phase, 'partial', '门禁未放行前 retest 不得误刷为 active');
+    // 等待 beforeTest 异步触发的 checkTun -> resume 完成恢复
+    for (let i = 0; i < 40 && service.isGuardExpectedBlocked(); i++) {
+      await delay(20);
+    }
+    assert.equal(service.isGuardExpectedBlocked(), false, '网络恢复后应自动完成复检并放行门禁');
+    assert.equal(hostsBlocked, false);
+    assert.equal(service.report().tun?.guardArmed, false);
+    assert.equal(service.report().tun?.sleepSuspended, false);
+
+    // 场景 B：唤醒时 releaseGuard 失败 -> guardArmed 保持 true 不分裂，且设置 guardError 供前端告警修复
+    releaseShouldFail = true;
+    await service.suspendForSleep();
+    const releaseFailedWake = await service.resumeFromWake('http://localhost:3000');
+    assert.equal(releaseFailedWake.testState, 'failed');
+    assert.equal(hostsBlocked, true);
+    assert.equal(releaseFailedWake.tun?.guardArmed, true);
+    assert.equal(releaseFailedWake.tun?.sleepSuspended, true);
+    assert.match(releaseFailedWake.tun?.guardError ?? '', /hosts 被安全软件锁定/);
+
+    // 恢复 release 后，重检可正常恢复并清除 guardError
+    releaseShouldFail = false;
+    await service.resumeFromWake('http://localhost:3000');
+    assert.equal(hostsBlocked, false);
+    assert.equal(service.isGuardExpectedBlocked(), false);
+    assert.equal(service.report().tun?.guardError, null);
+
+    // 场景 C：休眠后 TUN 掉线导致 pending 已清空，随后手动 stop 仍应清理 sleepSuspended
+    await service.suspendForSleep();
+    tunState = 'missing';
+    await service.checkTun();
+    assert.equal(service.report().enabled, false);
+    await service.stop();
+    assert.equal(service.report().tun?.sleepSuspended, false);
+  } finally {
+    service.stopTunWatch?.();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

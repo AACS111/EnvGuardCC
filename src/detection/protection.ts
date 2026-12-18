@@ -20,7 +20,7 @@ export type ProtectionReport = {
   systemTimezone?: string | null;
   systemTimezoneError?: string | null;
   systemTimezonePending?: boolean;
-  tun?: { state: 'checking' | 'ready' | 'missing' | 'error'; error?: string | null; guardError?: string | null; guardPending?: boolean };
+  tun?: { state: 'checking' | 'ready' | 'missing' | 'error'; error?: string | null; guardError?: string | null; guardPending?: boolean; guardArmed?: boolean; sleepSuspended?: boolean };
   hostsHealth?: HostsHealth | null;
   unmanagedClaudeDesktop?: { detected: boolean; hasZhCnLang?: boolean; count?: number; pids?: number[]; message?: string | null } | null;
   desiredEnabled?: boolean;
@@ -47,9 +47,17 @@ export async function protectionRequest(action?: string, data: object = {}, sign
       body: action ? JSON.stringify({ action, ...data }) : undefined,
       signal: controller.signal, cache: 'no-store',
     });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
-    return result;
+    const result = await response.json().catch(() => null);
+    if (!response.ok) {
+      const errorMessage = result && typeof result === 'object' && 'error' in result && typeof result.error === 'string'
+        ? result.error
+        : null;
+      throw new Error(errorMessage ?? `HTTP ${response.status}`);
+    }
+    if (!result || typeof result !== 'object') {
+      throw new Error('本机服务返回了无效的响应格式。');
+    }
+    return result as ProtectionReport;
   } finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); }
 }
 
@@ -57,4 +65,10 @@ export async function repairLocalGuardHosts(): Promise<{ ok: boolean; report?: P
   const injectedToken = getRuntimeToken();
   const token = injectedToken ?? (await helperRequest('/session?tokenOnly=1')).token;
   return helperRequest<{ ok: boolean; report?: ProtectionReport }>('/local-guard', token, { action: 'repair-hosts' });
+}
+
+export async function repairLocalGuardService(): Promise<Record<string, unknown>> {
+  const injectedToken = getRuntimeToken();
+  const token = injectedToken ?? (await helperRequest('/session?tokenOnly=1')).token;
+  return helperRequest<Record<string, unknown>>('/local-guard/service', token, {});
 }

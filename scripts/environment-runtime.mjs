@@ -269,9 +269,11 @@ async function readReusableDebugEndpoint(profile, expectedNetworkKey) {
   return null;
 }
 
+const isOAuthKind = (kind) => typeof kind === "string" && kind.startsWith("web-oauth");
+
 export class EnvironmentRuntime {
-  clients = new Map(); policy = {}; loaded = false; enabled = true;
-  constructor({ stateDir, browserPath, browserPathProvider, headless = false, networkProxy, resolveProxy, allowDesktopDebug = false, spawnProcess = spawn }) {
+  clients = new Map(); inFlightLaunches = new Set(); policy = {}; loaded = false; enabled = true;
+  constructor({ stateDir, browserPath, browserPathProvider, headless = false, networkProxy, resolveProxy, allowDesktopDebug = false, spawnProcess = spawn, stopProcess = stopManagedProcess, canLaunch = null }) {
     this.stateDir = stateDir;
     this.browserPath = browserPath;
     this.browserPathProvider = browserPathProvider;
@@ -280,6 +282,8 @@ export class EnvironmentRuntime {
     this.resolveProxy = typeof resolveProxy === "function" ? resolveProxy : null;
     this.allowDesktopDebug = allowDesktopDebug === true;
     this.spawnProcess = spawnProcess;
+    this.stopProcess = stopProcess;
+    this.canLaunch = typeof canLaunch === "function" ? canLaunch : null;
   }
 
   proxyFor(overrideProxy) {
@@ -317,87 +321,131 @@ export class EnvironmentRuntime {
     const expectedNetworkKey = networkProxy?.url.href || null;
     const startPage = options.startPage || (this.headless ? "about:blank" : "https://www.google.com/");
     const profile = options.profileDir || path.join(this.stateDir, `protected-${kind}`);
+    const oauthSlot = String(path.basename(profile || "default")).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48) || "default";
+    const clientKey = kind === "web" && options.incognito === true ? `web-oauth-${oauthSlot}` : kind;
     const allowDesktopDebug = options.allowDesktopDebug ?? this.allowDesktopDebug;
+    let resolveDone;
+    const launchEntry = {
+      kind: clientKey,
+      aborted: false,
+      controller: new AbortController(),
+      child: null,
+      proxyRelay: null,
+      socket: null,
+      client: null,
+      done: new Promise((resolve) => { resolveDone = resolve; }),
+    };
+    const assertNotAborted = () => {
+      if (launchEntry.aborted) throw new Error("受控环境已关闭，启动已中止。");
+      if (this.canLaunch && !this.canLaunch()) throw new Error("当前处于出口硬熔断锁定状态，受控浏览器启动已中止。");
+    };
+    this.inFlightLaunches.add(launchEntry);
+    let child = null;
+    let proxyRelay = null;
+    let client = null;
+    let touchedPidOrMeta = false;
+    const pidFile = path.join(this.stateDir, `managed-${clientKey}.pid`);
+    const debugMetaFile = path.join(profile, "checkcc-debug.json");
+    try {
+    assertNotAborted();
     await mkdir(profile, { recursive: true });
+    assertNotAborted();
     // 受管浏览器已开着且代理一致时直接复用，避免重启 EnvGuardCC 后再点自检撞配置目录锁；
     // 带认证代理依赖当前进程内的临时中继端口，不能跨重启复用旧浏览器实例。
     if (kind === "web" && !this.headless && !options.incognito && options.reuseExisting !== false && !needsProxyRelay) {
       const reusable = await readReusableDebugEndpoint(profile, expectedNetworkKey);
+      assertNotAborted();
       if (reusable) {
         try {
           const socket = new WebSocket(reusable.endpoint);
+          launchEntry.socket = socket;
           await new Promise((resolve, reject) => {
-            const timeout = setTimeout(() => { socket.close(); reject(new Error("timeout")); }, 2000);
-            socket.addEventListener("open", () => { clearTimeout(timeout); resolve(); }, { once: true });
-            socket.addEventListener("error", () => { clearTimeout(timeout); reject(new Error("error")); }, { once: true });
+            const onAbort = () => { clearTimeout(timeout); try { socket.close(); } catch {} reject(new Error("受控环境已关闭，启动已中止。")); };
+            const timeout = setTimeout(() => { launchEntry.controller.signal.removeEventListener("abort", onAbort); try { socket.close(); } catch {} reject(new Error("timeout")); }, 2000);
+            if (launchEntry.aborted) { onAbort(); return; }
+            launchEntry.controller.signal.addEventListener("abort", onAbort, { once: true });
+            socket.addEventListener("open", () => { clearTimeout(timeout); launchEntry.controller.signal.removeEventListener("abort", onAbort); resolve(); }, { once: true });
+            socket.addEventListener("error", () => { clearTimeout(timeout); launchEntry.controller.signal.removeEventListener("abort", onAbort); reject(new Error("error")); }, { once: true });
           });
-          const client = new DebugConnection((text) => socket.send(text), () => socket.close());
-          socket.addEventListener("message", (event) => client.receive(event.data));
-          socket.addEventListener("close", () => { if (this.clients.get(kind)?.client === client) this.clients.delete(kind); client.disconnect(); });
-          const instance = { kind, child: null, client, origin, networkKey: expectedNetworkKey, reused: true, sessions: new Map(), tasks: new Set(), errors: [] };
-          client.listeners.add((event) => {
+          const reuseClient = new DebugConnection((text) => socket.send(text), () => socket.close());
+          client = reuseClient;
+          launchEntry.client = reuseClient;
+          socket.addEventListener("message", (event) => reuseClient.receive(event.data));
+          socket.addEventListener("close", () => { if (this.clients.get(clientKey)?.client === reuseClient) this.clients.delete(clientKey); reuseClient.disconnect(); });
+          const instance = { kind: clientKey, profileDir: path.resolve(profile), child: null, client: reuseClient, origin, networkKey: expectedNetworkKey, reused: true, sessions: new Map(), tasks: new Set(), errors: [] };
+          reuseClient.listeners.add((event) => {
             if (event.method === "Target.detachedFromTarget") instance.sessions.delete(event.params.sessionId);
             if (event.method !== "Target.attachedToTarget") return;
             const { sessionId, targetInfo } = event.params;
             const task = (async () => {
               try {
                 if (["page", "iframe"].includes(targetInfo.type)) {
-                  await client.send("Page.enable", {}, sessionId);
-                  const registration = await client.send("Page.addScriptToEvaluateOnNewDocument", { source: this.source(origin) }, sessionId);
+                  await reuseClient.send("Page.enable", {}, sessionId);
+                  const registration = await reuseClient.send("Page.addScriptToEvaluateOnNewDocument", { source: this.source(origin) }, sessionId);
                   instance.sessions.set(sessionId, { script: registration.identifier, type: targetInfo.type, targetId: targetInfo.targetId });
                   await this.configure(instance, sessionId, { evaluate: false });
-                  await client.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId).catch(() => {});
-                  await client.send("Runtime.runIfWaitingForDebugger", {}, sessionId);
+                  await reuseClient.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId).catch(() => {});
+                  await reuseClient.send("Runtime.runIfWaitingForDebugger", {}, sessionId);
                 }
               } catch (error) {
           if (instance.errors.length >= 50) instance.errors.shift();
           instance.errors.push(error.message);
         }
-              finally { await client.send("Runtime.runIfWaitingForDebugger", {}, sessionId).catch(() => {}); }
+              finally { await reuseClient.send("Runtime.runIfWaitingForDebugger", {}, sessionId).catch(() => {}); }
             })();
             instance.tasks.add(task); task.finally(() => instance.tasks.delete(task));
           });
-          await client.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+          await reuseClient.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
           await Promise.all([...instance.tasks]);
-          this.clients.set(kind, instance);
+          assertNotAborted();
+          this.clients.set(clientKey, instance);
           return instance;
-        } catch { /* Fall back to fresh launch if reuse handshake fails. */ }
+        } catch (reuseError) {
+          if (launchEntry.aborted) await client?.send?.("Browser.close").catch(() => {});
+          client?.disconnect();
+          client = null;
+          launchEntry.client = null;
+          if (launchEntry.aborted || (this.canLaunch && !this.canLaunch())) throw reuseError;
+          /* Fall back to fresh launch if reuse handshake fails. */
+        }
       }
     }
     // 同 profile 的旧实例会委托接管本次启动，并把命令行当成 URL 打开（会刷出一堆垃圾标签页）。
-    const pidFile = path.join(this.stateDir, `managed-${kind}.pid`);
-    const debugMetaFile = path.join(profile, "checkcc-debug.json");
+    touchedPidOrMeta = true;
     await clearStaleManaged(pidFile, { profile });
+    assertNotAborted();
     await rm(debugMetaFile, { force: true }).catch(() => {});
     // 受管 profile 里若残留上次的会话，下次打开会把那些垃圾标签页恢复回来。
     for (const name of ["Current Session", "Current Tabs", "Last Session", "Last Tabs"]) {
       await rm(path.join(profile, "Default", name), { force: true }).catch(() => {});
     }
     // Use the same real upstream as the gateway, without sending proxy credentials to argv.
-    let proxyRelay = null;
     let browserProxy = networkProxy;
     if (needsProxyRelay) {
       proxyRelay = createDesktopGateway({ proxy: networkProxy });
+      launchEntry.proxyRelay = proxyRelay;
       await new Promise((resolve, reject) => {
         proxyRelay.server.once("error", reject);
         proxyRelay.server.listen(0, "127.0.0.1", resolve);
       });
+      assertNotAborted();
       browserProxy = { url: new URL(`http://127.0.0.1:${proxyRelay.server.address().port}`), source: networkProxy.source };
     }
-    let child = null;
-    try {
     const networkArgs = browserProxy
       ? browserNetworkArgs(browserProxy, { protectedWeb: kind === 'web' })
       : ['--no-proxy-server', ...(kind === 'web' ? ['--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'] : [])];
     const childEnv = sanitizeChildEnv(process.env);
-    let client = null, spawnError;
+    let spawnError;
     // 受管浏览器由偏好决定；provider 可返回路径或 { id, path }。
     const chosen = kind === "web" ? await this.managedBrowser() : null;
+    assertNotAborted();
     // 受管实例默认是干净配置：只补一份书签，登录态/扩展/Cookie 一律不复制。
     if (chosen) { try { await seedManagedProfile({ browserId: chosen.id, profileDir: profile }); } catch { /* 书签是附加项，失败不影响接入 */ } }
+    assertNotAborted();
     if (kind !== "web" && !allowDesktopDebug) {
       if (process.platform === "darwin") throw new Error("当前 macOS Claude 未提供可验证的独立调试接入，请使用受控浏览器；未修改个人客户端资料。");
       const executable = await findDesktop();
+      assertNotAborted();
       const args = buildManagedLaunchArgs({
         kind,
         profile,
@@ -406,13 +454,18 @@ export class EnvironmentRuntime {
         headless: this.headless,
         allowDesktopDebug: false,
       });
+      options.beforeSpawn?.();
+      assertNotAborted();
       child = this.spawnProcess(executable, args, { env: childEnv, windowsHide: this.headless, stdio: "ignore" });
+      launchEntry.child = child;
       child.on("error", (error) => { spawnError = error; });
       child.unref();
+      assertNotAborted();
       if (child.pid) { try { await writeFile(pidFile, String(child.pid), { mode: 0o600 }); } catch { /* 记不下来也不阻断接入 */ } }
-      const instance = { kind, child, client: null, safeMode: true, origin, networkKey: networkProxy?.url.href || null, proxyRelay, sessions: new Map(), tasks: new Set(), errors: [] };
-      child.once("exit", () => { if (this.clients.get(kind) === instance) this.clients.delete(kind); void proxyRelay?.close(); void rm(pidFile, { force: true }).catch(() => {}); });
-      this.clients.set(kind, instance);
+      assertNotAborted();
+      const instance = { kind: clientKey, profileDir: path.resolve(profile), child, client: null, safeMode: true, origin, networkKey: networkProxy?.url.href || null, proxyRelay, sessions: new Map(), tasks: new Set(), errors: [] };
+      child.once("exit", () => { if (this.clients.get(clientKey) === instance) this.clients.delete(clientKey); void proxyRelay?.close(); void rm(pidFile, { force: true }).catch(() => {}); });
+      this.clients.set(clientKey, instance);
       return instance;
     }
     // headless 走 pipe（实测稳定）；Windows 上 headful 必须走 port，因为 Chrome 自我重启时管道会断。
@@ -430,17 +483,24 @@ export class EnvironmentRuntime {
         windowSize: options.windowSize ?? null,
         startPage,
       });
+      options.beforeSpawn?.();
+      assertNotAborted();
       child = this.spawnProcess(chosen.path, args, { env: childEnv, windowsHide: this.headless, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+      launchEntry.child = child;
       child.on("error", (error) => { spawnError = error; });
       client = new DebugConnection((text) => child.stdio[3].write(text + "\0"), () => child.stdio[3].end());
+      launchEntry.client = client;
       let buffer = "";
       child.stdio[3].on("error", () => client.disconnect());
       child.stdio[4].setEncoding("utf8");
       child.stdio[4].on("data", (chunk) => { buffer += chunk; let end; while ((end = buffer.indexOf("\0")) >= 0) { const raw = buffer.slice(0, end); buffer = buffer.slice(end + 1); if (raw) client.receive(raw); } });
+      assertNotAborted();
     } else {
       if (kind !== "web" && process.platform === "darwin") throw new Error("当前 macOS Claude 未提供可验证的独立调试接入，请使用受控浏览器；未修改个人客户端资料。");
       const port = await unusedPort();
+      assertNotAborted();
       const executable = kind === "web" ? chosen.path : await findDesktop();
+      assertNotAborted();
       // 受管实例是全新 profile：不带 --no-first-run 会打开首次运行页（Windows 上那个页面会自动下载 Chrome 安装包，
       // 表现就是每点一次接入多一个 chrome (N).exe）。桌面上启动 Claude 时这些开关无害。
       const args = buildManagedLaunchArgs({
@@ -456,37 +516,54 @@ export class EnvironmentRuntime {
         windowSize: options.windowSize ?? null,
         startPage,
       });
+      options.beforeSpawn?.();
+      assertNotAborted();
       child = this.spawnProcess(executable, args, { env: childEnv, windowsHide: this.headless, stdio: "ignore" });
+      launchEntry.child = child;
       child.on("error", (error) => { spawnError = error; });
       child.unref();
+      assertNotAborted();
       try {
         let endpoint;
         for (let attempt = 0; attempt < 30; attempt++) {
-          try { const info = await (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(300) })).json(); const url = new URL(info.webSocketDebuggerUrl); if (url.hostname === "127.0.0.1" || url.hostname === "localhost") { if (Number(url.port) === port && url.pathname.startsWith("/devtools/browser/")) { endpoint = url.href; break; } } } catch { /* Wait for this explicitly launched instance. */ }
-          if (child.exitCode !== null || spawnError) break;
+          if (launchEntry.aborted || child.exitCode !== null || spawnError) break;
+          try { const info = await (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.any([AbortSignal.timeout(300), launchEntry.controller.signal]) })).json(); const url = new URL(info.webSocketDebuggerUrl); if (url.hostname === "127.0.0.1" || url.hostname === "localhost") { if (Number(url.port) === port && url.pathname.startsWith("/devtools/browser/")) { endpoint = url.href; break; } } } catch { /* Wait for this explicitly launched instance. */ }
+          if (launchEntry.aborted || child.exitCode !== null || spawnError) break;
           await new Promise((resolve) => setTimeout(resolve, 200));
         }
+        assertNotAborted();
         if (!endpoint) throw new Error(kind === "web" ? "受管浏览器未开放脚本接入：请先关闭使用同一配置目录的浏览器后重试。" : "桌面端未开放脚本接入。若客户端已运行，请先正常退出后重试；当前版本也可能禁用了调试接入。未修改桌面端或系统字体。");
         const socket = new WebSocket(endpoint);
-        await new Promise((resolve, reject) => { const timeout = setTimeout(() => { socket.close(); reject(new Error(kind === "web" ? "受管浏览器接入超时" : "桌面端接入超时")); }, 3000); socket.addEventListener("open", () => { clearTimeout(timeout); resolve(); }, { once: true }); socket.addEventListener("error", () => { clearTimeout(timeout); reject(new Error(kind === "web" ? "受管浏览器接入失败" : "桌面端接入失败")); }, { once: true }); });
-        client = new DebugConnection((text) => socket.send(text), () => socket.close());
-        socket.addEventListener("message", (event) => client.receive(event.data));
-        socket.addEventListener("close", () => { if (this.clients.get(kind)?.client === client) this.clients.delete(kind); client.disconnect(); });
+        launchEntry.socket = socket;
+        await new Promise((resolve, reject) => {
+          const onAbort = () => { clearTimeout(timeout); try { socket.close(); } catch {} reject(new Error("受控环境已关闭，启动已中止。")); };
+          const timeout = setTimeout(() => { launchEntry.controller.signal.removeEventListener("abort", onAbort); try { socket.close(); } catch {} reject(new Error(kind === "web" ? "受管浏览器接入超时" : "桌面端接入超时")); }, 3000);
+          if (launchEntry.aborted) { onAbort(); return; }
+          launchEntry.controller.signal.addEventListener("abort", onAbort, { once: true });
+          socket.addEventListener("open", () => { clearTimeout(timeout); launchEntry.controller.signal.removeEventListener("abort", onAbort); resolve(); }, { once: true });
+          socket.addEventListener("error", () => { clearTimeout(timeout); launchEntry.controller.signal.removeEventListener("abort", onAbort); reject(new Error(kind === "web" ? "受管浏览器接入失败" : "桌面端接入失败")); }, { once: true });
+        });
+        const portClient = new DebugConnection((text) => socket.send(text), () => socket.close());
+        client = portClient;
+        launchEntry.client = portClient;
+        socket.addEventListener("message", (event) => portClient.receive(event.data));
+        socket.addEventListener("close", () => { if (this.clients.get(clientKey)?.client === portClient) this.clients.delete(clientKey); portClient.disconnect(); });
         if (kind === "web" && !options.incognito && !proxyRelay) {
           await writeFile(debugMetaFile, JSON.stringify({ port, networkKey: expectedNetworkKey }), { mode: 0o600 }).catch(() => {});
         }
       } catch (handshakeError) {
         // CDP 握手失败时清理已拉起的子进程，避免遗留孤儿浏览器/桌面进程。
-        await stopManagedProcess(child).catch(() => {});
+        await this.stopProcess(child).catch(() => {});
         await proxyRelay?.close().catch(() => {});
         throw handshakeError;
       }
     }
+    assertNotAborted();
     child.on("error", () => { client?.disconnect(); void proxyRelay?.close(); });
     // 记下 pid：下次接入前要先把旧实例清掉（否则会被委托接管并刷出垃圾标签页）。
     if (child.pid) { try { await writeFile(pidFile, String(child.pid), { mode: 0o600 }); } catch { /* 记不下来也不阻断接入 */ } }
-    const instance = { kind, child, client, origin, networkKey: networkProxy?.url.href || null, proxyRelay, sessions: new Map(), tasks: new Set(), errors: [] };
-    child.once("exit", () => { if (this.clients.get(kind) === instance) this.clients.delete(kind); client.disconnect(); void proxyRelay?.close(); void rm(pidFile, { force: true }).catch(() => {}); void rm(debugMetaFile, { force: true }).catch(() => {}); });
+    const instance = { kind: clientKey, profileDir: path.resolve(profile), child, client, origin, networkKey: networkProxy?.url.href || null, proxyRelay, sessions: new Map(), tasks: new Set(), errors: [] };
+    child.once("exit", () => { if (this.clients.get(clientKey) === instance) this.clients.delete(clientKey); client.disconnect(); void proxyRelay?.close(); void rm(pidFile, { force: true }).catch(() => {}); void rm(debugMetaFile, { force: true }).catch(() => {}); });
     client.listeners.add((event) => {
       if (event.method === "Target.detachedFromTarget") instance.sessions.delete(event.params.sessionId);
       if (event.method !== "Target.attachedToTarget") return;
@@ -519,11 +596,13 @@ export class EnvironmentRuntime {
     // 往用户目录写文件（典型症状：每点一次接入就多一个 chrome (N).exe）。
     await client.send("Browser.setDownloadBehavior", { behavior: "deny" }).catch(() => {});
     await Promise.all([...instance.tasks]);
-    this.clients.set(kind, instance);
+    assertNotAborted();
+    this.clients.set(clientKey, instance);
     if (kind === "web") {
       const createPage = async (url) => {
         const { targetId } = await client.send("Target.createTarget", { url: "about:blank" });
         for (let attempt = 0; attempt < 20; attempt++) {
+          assertNotAborted();
           await Promise.all([...instance.tasks]);
           const entry = [...instance.sessions].find(([, item]) => item.targetId === targetId);
           if (entry) { await client.send("Page.navigate", { url }, entry[0]); return; }
@@ -535,11 +614,24 @@ export class EnvironmentRuntime {
       // 不再额外打开 EnvGuardCC 本地页和 Claude 验证页。
       if (this.headless) await createPage(origin);
     }
+    assertNotAborted();
     return instance;
     } catch (launchError) {
-      if (child) await stopManagedProcess(child).catch(() => {});
+      if (client && this.clients.get(clientKey)?.client === client) this.clients.delete(clientKey);
+      client?.disconnect();
+      if (launchEntry.socket && launchEntry.socket.readyState <= 1) {
+        try { launchEntry.socket.close(); } catch { /* ignore */ }
+      }
+      if (child) await this.stopProcess(child).catch(() => {});
       await proxyRelay?.close().catch(() => {});
+      if (touchedPidOrMeta) {
+        await rm(pidFile, { force: true }).catch(() => {});
+        await rm(debugMetaFile, { force: true }).catch(() => {});
+      }
       throw launchError;
+    } finally {
+      this.inFlightLaunches.delete(launchEntry);
+      resolveDone();
     }
   }
   async configure(instance, sessionId, { evaluate = true } = {}) {
@@ -581,27 +673,28 @@ export class EnvironmentRuntime {
     } finally {
       await rm(tmp, { force: true }).catch(() => {});
     }
-    const results = await Promise.all(kinds.map(async (kind) => {
+    const rawResults = await Promise.all(kinds.map(async (kind) => {
       try {
-        if (!["web", "desktop"].includes(kind)) throw new Error("不支持的执行环境");
+        if (!["web", "desktop"].includes(kind) && !isOAuthKind(kind)) throw new Error("不支持的执行环境");
         let existing = this.clients.get(kind);
         // 上一次启动失败/浏览器已退出时，clients 里可能留下死实例；不清理会让后续每次重试都报“环境连接已关闭”。
         if (existing && ((existing.client && existing.client.closed) || (existing.child && existing.child.exitCode !== null))) {
           try { existing.client?.disconnect(); } catch { /* 已断开 */ }
-          await stopManagedProcess(existing.child).catch(() => {});
+          await this.stopProcess(existing.child).catch(() => {});
           await existing.proxyRelay?.close().catch(() => {});
           this.clients.delete(kind);
           existing = undefined;
         }
         const proxy = this.proxyFor();
-        if (existing && existing.networkKey !== (proxy?.url.href || null)) {
+        if (!isOAuthKind(kind) && existing && existing.networkKey !== (proxy?.url.href || null)) {
           await existing.client?.send("Browser.close").catch(() => {});
-          await stopManagedProcess(existing.child);
+          await this.stopProcess(existing.child);
           await existing.proxyRelay?.close().catch(() => {});
           existing.client?.disconnect();
           this.clients.delete(kind);
           existing = undefined;
         }
+        if (isOAuthKind(kind) && !existing) return null;
         const instance = existing ?? await this.launch(kind, origin);
         if (instance.safeMode || !instance.client) {
           return { target: kind, state: "unverified", safeMode: true, detail: "桌面端已按安全模式启动（独立配置目录 + 代理 + 环境变量清洗，未开启调试端口）。", pages: 0 };
@@ -621,10 +714,12 @@ export class EnvironmentRuntime {
             throw error;
           }
         }
+        if (isOAuthKind(kind)) return null;
         const verified = observations.some((sample) => sample.claudePage) && observations.every((sample) => verifyRuntimePolicy(this.policy, sample));
         return { target: kind, state: verified ? "verified" : "unverified", detail: verified ? "当前已接入页面的指定接口复测通过；新页面由启动器持续接入。不代表所有指纹接口或真实风控均通过。" : "脚本已尝试接入，但尚无足够的目标页面验证结果。请在受保护窗口打开对应页面后重试。", pages: observations.length };
-      } catch (error) { return { target: kind, state: "failed", detail: error.message, pages: 0 }; }
+      } catch (error) { return isOAuthKind(kind) ? null : { target: kind, state: "failed", detail: error.message, pages: 0 }; }
     }));
+    const results = rawResults.filter(Boolean);
     return { policy: this.policy, results, appliedAt: new Date().toISOString() };
   }
   async restore({ persist = true } = {}) {
@@ -633,8 +728,9 @@ export class EnvironmentRuntime {
     if (persist) await writeFile(path.join(this.stateDir, "environment-policy.json"), "{}", { mode: 0o600 });
     const results = [];
     for (const instance of this.clients.values()) {
+      const oauth = isOAuthKind(instance.kind);
       if (!instance.client) {
-        results.push({ target: instance.kind, state: "restored", detail: "安全模式桌面端未注入调试脚本。", pages: 0 });
+        if (!oauth) results.push({ target: instance.kind, state: "restored", detail: "安全模式桌面端未注入调试脚本。", pages: 0 });
         continue;
       }
       try {
@@ -657,8 +753,8 @@ export class EnvironmentRuntime {
             throw error;
           }
         }
-        results.push({ target: instance.kind, state: verified ? "restored" : "unverified", detail: verified ? "接口屏蔽与语言/区域覆盖均已撤销，并核对原始值。" : "已尝试撤销，但部分页面未能核对原始值，请重新打开受保护窗口。", pages: instance.sessions.size });
-      } catch (error) { results.push({ target: instance.kind, state: "failed", detail: error.message, pages: 0 }); }
+        if (!oauth) results.push({ target: instance.kind, state: verified ? "restored" : "unverified", detail: verified ? "接口屏蔽与语言/区域覆盖均已撤销，并核对原始值。" : "已尝试撤销，但部分页面未能核对原始值，请重新打开受保护窗口。", pages: instance.sessions.size });
+      } catch (error) { if (!oauth) results.push({ target: instance.kind, state: "failed", detail: error.message, pages: 0 }); }
     }
     return { policy: {}, results, appliedAt: new Date().toISOString() };
   }
@@ -801,7 +897,11 @@ export class EnvironmentRuntime {
     };
 
     try {
+    const expectedProfileDir = path.resolve(options.profileDir || path.join(this.stateDir, "protected-web"));
     if (isInstanceAlive(instance)) {
+      if (expectedProfileDir && instance.profileDir && path.resolve(instance.profileDir) !== expectedProfileDir) {
+        throw new Error("当前受管浏览器属于其他账号配置目录，请先关闭旧窗口或重新接入当前账号浏览器后再执行账号自检。");
+      }
       if (hasActiveProxy) {
         if (!instance.networkKey) {
           throw new Error("当前受管浏览器处于无代理直连模式，账号自检已拒绝执行。请配置代理并重新接入受管浏览器。");
@@ -1107,7 +1207,7 @@ export class EnvironmentRuntime {
         if (autoLaunched && instance) {
           try {
             await instance.client?.send("Browser.close").catch(() => {});
-            await stopManagedProcess(instance.child).catch(() => {});
+            await this.stopProcess(instance.child).catch(() => {});
             await instance.proxyRelay?.close().catch(() => {});
             instance.client?.disconnect();
             if (this.clients.get("web") === instance) this.clients.delete("web");
@@ -1122,6 +1222,7 @@ export class EnvironmentRuntime {
   async inspectCurrent() {
     const results = [];
     for (const instance of this.clients.values()) {
+      if (isOAuthKind(instance.kind)) continue;
       if (!instance.client) {
         results.push({ target: instance.kind, state: "unverified", safeMode: true, detail: "桌面端正以安全模式运行（未开启调试端口）。", pages: 0 });
         continue;
@@ -1143,11 +1244,49 @@ export class EnvironmentRuntime {
     return { policy: this.enabled ? this.policy : {}, results, appliedAt: new Date().toISOString() };
   }
   async close() {
+    const pendingInFlight = [...this.inFlightLaunches];
+    for (const entry of pendingInFlight) {
+      entry.aborted = true;
+    }
+    if (pendingInFlight.length) {
+      await Promise.allSettled(
+        pendingInFlight.map((entry) => {
+          if (!entry.client) return Promise.resolve();
+          let timer;
+          return Promise.race([
+            entry.client.send("Browser.close").catch(() => {}),
+            new Promise((resolve) => { timer = setTimeout(resolve, 1000); timer.unref?.(); }),
+          ]).finally(() => clearTimeout(timer));
+        }),
+      );
+    }
+    for (const entry of pendingInFlight) {
+      try { entry.controller.abort(new Error("受控环境已关闭，启动已中止。")); } catch { /* ignore */ }
+      try {
+        if (entry.socket && entry.socket.readyState <= 1) entry.socket.close();
+      } catch { /* ignore */ }
+      try { entry.client?.disconnect(); } catch { /* ignore */ }
+    }
+    const inFlightFailures = [];
+    if (pendingInFlight.length) {
+      await Promise.allSettled([
+        ...pendingInFlight.map(async (entry) => {
+          if (!entry.child) return;
+          try {
+            await this.stopProcess(entry.child);
+          } catch (error) {
+            inFlightFailures.push({ target: entry.kind, state: "failed", detail: error?.message || String(error), pages: 0 });
+          }
+        }),
+        ...pendingInFlight.map((entry) => entry.proxyRelay ? entry.proxyRelay.close().catch(() => {}) : Promise.resolve()),
+        ...pendingInFlight.map((entry) => entry.done),
+      ]);
+    }
     const restored = await this.restore({ persist: false });
     for (const [kind, { client, child, proxyRelay }] of [...this.clients]) {
       try {
         await client?.send("Browser.close").catch(() => {});
-        await stopManagedProcess(child);
+        await this.stopProcess(child);
         await proxyRelay?.close().catch(() => {});
         client?.disconnect(); this.clients.delete(kind);
         await rm(path.join(this.stateDir, `managed-${kind}.pid`), { force: true }).catch(() => {});
@@ -1156,7 +1295,13 @@ export class EnvironmentRuntime {
       } catch (error) {
         const result = restored.results.find(item => item.target === kind);
         if (result) Object.assign(result, { state: "failed", detail: error.message });
+        else restored.results.push({ target: kind, state: "failed", detail: error.message, pages: 0 });
       }
+    }
+    for (const failure of inFlightFailures) {
+      const existing = restored.results.find((item) => item.target === failure.target);
+      if (existing) Object.assign(existing, { state: "failed", detail: failure.detail });
+      else restored.results.push(failure);
     }
     return restored;
   }

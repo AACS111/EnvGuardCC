@@ -10,6 +10,7 @@ import { isHostingExit } from '../src/detection/exit-quality.mjs';
 import {
   confirmExitAnchor,
   ensureExitAnchorBound,
+  evaluateAndBindExitPolicy,
   evaluateExitPolicy,
   readExitPolicy,
   recordExitCircuitBreak,
@@ -52,7 +53,9 @@ export function targetFromExit(exit) {
   };
 }
 
-export function createProtectionService({ stateDir, runtime, browserCloak, currentZone, setZone, restoreTimezone, canTest, detectExit, localGuard, tun, claudeLocaleSettings, sessionMonitor, platform = process.platform, authToken = null, defaultOrigin = null, gatewayRequest, onTunDropped = null, readPolicy = readExitPolicy, recordCircuitBreak = recordExitCircuitBreak } = {}) {
+const DEFAULT_WAKE_GRACE_MS = 15_000;
+
+export function createProtectionService({ stateDir, runtime, browserCloak, currentZone, setZone, restoreTimezone, canTest, detectExit, localGuard, tun, claudeLocaleSettings, sessionMonitor, platform = process.platform, authToken = null, defaultOrigin = null, gatewayRequest, onTunDropped = null, readPolicy = readExitPolicy, recordCircuitBreak = recordExitCircuitBreak, now = Date.now, wakeGraceMs = DEFAULT_WAKE_GRACE_MS } = {}) {
   const resolveOrigin = (explicitOrigin) => {
     if (explicitOrigin) return explicitOrigin;
     if (typeof defaultOrigin === 'function') return defaultOrigin() || 'http://localhost:3000';
@@ -87,8 +90,17 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   let tunnelCheck;
   let tunnelRecoveryVersion;
   let sleepSuspended = false;
+  let displayOff = false;
+  let wakeGraceUntil = 0;
   let recoveryRunner = resume => resume();
   const tunReady = () => tun?.status().state === 'ready';
+  const isPowerTransition = (tunSnapshot = tun?.status?.()) => Boolean(
+    sleepSuspended
+    || displayOff
+    || now() < wakeGraceUntil
+    || tunSnapshot?.wakeTransition
+    || tunSnapshot?.missingReason === 'network_offline'
+  );
   const requireTun = async () => {
     const { state, error } = await tun.refresh();
     const networkLabel = platform === 'win32' ? ' Windows 网络状态' : '系统网络状态';
@@ -99,10 +111,20 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   let engagePreferCache = true;
   let engageIsConditional = false;
   const releaseGuard = async (options) => {
-    releaseEpoch++;
-    guardArmed = false;
-    try { await localGuard?.release(options); setGuardError(null); }
-    catch (error) { throw new Error('本地防误连放行失败：' + error.message, { cause: error }); }
+    const myReleaseEpoch = ++releaseEpoch;
+    try {
+      await localGuard?.release(options);
+      if (myReleaseEpoch === releaseEpoch) {
+        guardArmed = false;
+        sleepSuspended = false;
+        setGuardError(null);
+      }
+    } catch (error) {
+      if (myReleaseEpoch === releaseEpoch) {
+        setGuardError(error.message);
+      }
+      throw new Error('本地防误连放行失败：' + error.message, { cause: error });
+    }
   };
   const engageGuard = (options) => {
     const callerHasCondition = typeof options?.canEngage === 'function';
@@ -152,8 +174,11 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   const browserErrors = report => [...report.results.filter(result => result.state !== "verified").map(result => result.detail), ...(report.requestProbe?.state !== "verified" && !report.requestProbe?.skippedNoLocalTab ? [report.requestProbe?.detail || "浏览器实际请求尚未验证。"] : [])];
   const session = new ProtectionSession({
     stateDir, canTest,
-    tunStatus: tun && (() => ({ ...tun.status(), guardError, guardPending })),
+    tunStatus: tun && (() => ({ ...tun.status(), guardError, guardPending, guardArmed, sleepSuspended, displayOff, powerTransition: isPowerTransition() })),
     beforeActivate: async () => {
+      if (session.isCircuitBreakActive()) {
+        throw new Error('当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再放行。');
+      }
       if (tun) {
         if (platform === 'win32' && !guardArmed) await engageGuard();
         await requireTun();
@@ -161,17 +186,38 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       else await releaseGuard({ blockQuic: platform === 'win32' });
     },
     afterApply: async ({ signal } = {}) => {
+      if (session.isCircuitBreakActive()) {
+        throw new Error('当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再放行。');
+      }
       if (!tun) return;
       await requireTun();
       signal?.throwIfAborted();
       await releaseGuard({
-        canUnblock: () => tunReady() && !signal?.aborted,
+        canUnblock: () => tunReady() && !signal?.aborted && !session.isCircuitBreakActive(),
         blockQuic: platform === 'win32',
         tunOnly: platform === 'win32',
       });
     },
     beforeRestore: async ({ shutdown = false }) => {
       if (tun && !shutdown) await engageGuard();
+    },
+    beforeTest: async () => {
+      if (sleepSuspended || guardArmed) {
+        if (tun && !tunReady()) {
+          throw new Error('虚拟网卡尚未就绪，防误连门禁保持锁定。');
+        }
+        if (!stopped && session.desiredEnabled && !circuitBreakActive) {
+          tunnelRecoveryVersion = session.intentVersion;
+          setTimeout(() => {
+            if (stopped || !session.desiredEnabled) return;
+            void (tun
+              ? session.checkTun(recoveryRunner)
+              : recoveryRunner(() => session.resume(session.origin, { background: true }))
+            ).catch(() => {});
+          }, 0).unref?.();
+        }
+        throw new Error('唤醒后防误连门禁尚未放行，正在重新核验出口并恢复通道。');
+      }
     },
     onStarted: async (target) => {
       const exitContext = exitContextFromTarget(target);
@@ -208,12 +254,60 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       await sessionMonitor?.stopSession?.({ reason: shutdown ? 'shutdown' : 'manual' });
     },
     detect: async () => {
+      if (unpersistedCircuitBreak) {
+        circuitBreakActive = true;
+        await engageGuardSafely('出口硬熔断锁定');
+        throw new Error('当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再放行。');
+      }
       const exit = detectExit ? await detectExit() : (await collectNetworkDiagnostics(new URL(process.env.CHECKCC_UPSTREAM || 'https://api.anthropic.com'), { signalId: 'country', proxy: selectedProxy({ stateDir }) })).exit;
+      if (exit?.primary) {
+        let prePolicy;
+        try {
+          prePolicy = await readPolicy(stateDir);
+        } catch (error) {
+          await session.triggerExitCircuitBreak(
+            { violation: 'corrupt_policy', reason: error.message },
+            { closeBrowser: true, stopSession: false },
+          ).catch(() => {});
+          throw error;
+        }
+        if (prePolicy?.circuitBreak?.active) {
+          circuitBreakActive = true;
+          await engageGuardSafely('出口硬熔断锁定');
+          throw new Error(prePolicy.circuitBreak.reason || '当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再放行。');
+        }
+        const preCheck = evaluateExitPolicy({ mode: 'any', anchor: null }, exit.primary);
+        const unsupportedDrift = preCheck.violation === 'unsupported_region'
+          && Boolean(prePolicy?.anchor || session.state.enabled);
+        if (preCheck.violation === 'mainland_cn' || unsupportedDrift) {
+          if (prePolicy?.autoCircuitBreak !== false) {
+            await session.triggerExitCircuitBreak(preCheck, { closeBrowser: Boolean(prePolicy?.closeBrowserOnBreak), stopSession: false });
+          }
+          assertClaudeSupportedExit(exit.primary);
+        }
+      }
       const target = targetFromExit(exit);
-      assertClaudeSupportedExit(exit.primary);
-      let policy;
+      let evaluation;
       try {
-        policy = await readExitPolicy(stateDir);
+        if (readPolicy === readExitPolicy) {
+          evaluation = await evaluateAndBindExitPolicy(stateDir, { ...exit.primary, ...target });
+        } else {
+          const policy = await readPolicy(stateDir);
+          if (policy?.circuitBreak?.active) {
+            evaluation = {
+              allowed: false,
+              violation: 'circuit_break_active',
+              reason: policy.circuitBreak.reason || '当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再放行。',
+              policy,
+            };
+          } else {
+            const evalRes = evaluateExitPolicy(policy, { ...exit.primary, ...target });
+            if (evalRes.allowed && evalRes.needsAnchorBind) {
+              await ensureExitAnchorBound(stateDir, { ...exit.primary, ...target });
+            }
+            evaluation = { ...evalRes, policy };
+          }
+        }
       } catch (error) {
         await session.triggerExitCircuitBreak(
           { violation: 'corrupt_policy', reason: error.message },
@@ -221,16 +315,21 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
         ).catch(() => {});
         throw error;
       }
-      const evaluation = evaluateExitPolicy(policy, { ...exit.primary, ...target });
       if (!evaluation.allowed) {
-        if (policy.autoCircuitBreak !== false && (evaluation.violation === 'mainland_cn' || evaluation.violation?.endsWith('_drift'))) {
-          await session.triggerExitCircuitBreak(evaluation, { closeBrowser: policy.closeBrowserOnBreak, stopSession: false });
+        if (evaluation.violation === 'circuit_break_active') {
+          circuitBreakActive = true;
+          await engageGuardSafely('出口硬熔断锁定');
+          throw new Error(evaluation.reason || '当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再放行。');
         }
+        const unsupportedDrift = evaluation.violation === 'unsupported_region'
+          && Boolean(evaluation.anchor || session.state.enabled);
+        if (evaluation.policy?.autoCircuitBreak !== false && (evaluation.violation === 'mainland_cn' || evaluation.violation?.endsWith('_drift') || unsupportedDrift)) {
+          await session.triggerExitCircuitBreak(evaluation, { closeBrowser: evaluation.policy.closeBrowserOnBreak, stopSession: false });
+        }
+        assertClaudeSupportedExit(exit.primary);
         throw new Error(evaluation.reason || '当前出口不符合已配置的出口锚定策略。');
       }
-      if (evaluation.needsAnchorBind) {
-        await ensureExitAnchorBound(stateDir, { ...exit.primary, ...target }).catch(() => {});
-      }
+      assertClaudeSupportedExit(exit.primary);
       await recordExit(stateDir, target.ip, { countryCode: target.countryCode }).catch(() => {});
       return target;
     },
@@ -400,10 +499,16 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     if (!isProtectionActiveOrStarting()) return relayCut;
     const version = session.intentVersion;
     const sameIntent = () => !stopped && session.intentVersion === version;
+    const tunSnapshot = tun?.status?.();
+    const powerRelated = isPowerTransition(tunSnapshot);
+    const offlineOnly = tunSnapshot?.missingReason === 'network_offline';
     tunLoss = (async () => {
-      const engagedPromise = engageGuardSafely('虚拟网卡掉线', { canEngage: () => sameIntent() && !tunReady() });
+      const engagedPromise = engageGuardSafely(
+        powerRelated ? '息屏/休眠网络切换' : '虚拟网卡掉线',
+        { canEngage: () => sameIntent() && !tunReady() },
+      );
       const blocked = localGuard?.blockProxy?.();
-      const browserCut = session.state.enabled
+      const browserCut = session.state.enabled && !powerRelated
         ? Promise.resolve(browserCloak?.close?.()).catch(() => {}).then(() => runtime?.close?.()).catch(() => {})
         : Promise.resolve();
       const [engaged] = await Promise.all([
@@ -414,13 +519,26 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       ]);
       // 已执行阻断的会话需要完整恢复，即使 TUN 在等待期间已经重新就绪。
       if (!sameIntent() || !session.desiredEnabled || !session.state.enabled) return;
-      const notice = engaged.ok
-        ? '虚拟网卡路由中断，已停止放行，等待重新核验'
-        : engaged.skipped
-          ? '虚拟网卡路由状态已变化，已跳过本轮防误连合闸，等待重新核验'
-          : `虚拟网卡路由中断，但防误连合闸失败（${engaged.error}），请立即检查权限或安全软件 hosts 保护`;
-      session.event(notice);
-      void sessionMonitor?.notifyTunDropped?.(`${notice}。`)?.catch?.(() => {});
+      if (powerRelated) {
+        const baseNotice = offlineOnly && !sleepSuspended && !displayOff && now() >= wakeGraceUntil
+          ? '系统网络暂时中断，防误连门禁已锁定，网络与虚拟网卡恢复后将自动重连'
+          : '息屏/休眠期间虚拟网卡暂未就绪，防误连门禁已锁定，恢复后将自动重连';
+        const notice = engaged.ok
+          ? baseNotice
+          : engaged.skipped
+            ? '息屏/休眠期间虚拟网卡状态已变化，等待重新核验'
+            : `${baseNotice}（防误连合闸失败：${engaged.error}，请立即检查权限或安全软件 hosts 保护）`;
+        session.event(notice);
+        void sessionMonitor?.notifyTunPaused?.(`${notice}。`)?.catch?.(() => {});
+      } else {
+        const notice = engaged.ok
+          ? '虚拟网卡路由中断，已停止放行，等待重新核验'
+          : engaged.skipped
+            ? '虚拟网卡路由状态已变化，已跳过本轮防误连合闸，等待重新核验'
+            : `虚拟网卡路由中断，但防误连合闸失败（${engaged.error}），请立即检查权限或安全软件 hosts 保护`;
+        session.event(notice);
+        void sessionMonitor?.notifyTunDropped?.(`${notice}。`)?.catch?.(() => {});
+      }
       const suspended = session.stop({ preserveIntent: true });
       tunnelRecoveryVersion = session.intentVersion;
       await suspended;
@@ -490,9 +608,24 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     });
     return tunnelCheck;
   };
+  session.setDisplayPower = (on) => {
+    if (stopped) return session.report();
+    const isOn = Boolean(on);
+    if (!isOn) {
+      displayOff = true;
+      return session.report();
+    }
+    displayOff = false;
+    wakeGraceUntil = Math.max(wakeGraceUntil, now() + wakeGraceMs);
+    if (tun && (sleepSuspended || (tunnelRecoveryVersion === session.intentVersion && session.desiredEnabled))) {
+      void session.checkTun(recoveryRunner).catch(() => {});
+    }
+    return session.report();
+  };
   session.suspendForSleep = async () => {
     if (stopped || (!session.state.enabled && !session.desiredEnabled && session.state.phase !== 'starting')) return session.report();
     sleepSuspended = true;
+    wakeGraceUntil = Math.max(wakeGraceUntil, now() + wakeGraceMs);
     releaseEpoch++;
     session.cancelActiveWork?.();
     if (tun && session.desiredEnabled) {
@@ -509,10 +642,13 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     return session.report();
   };
   session.resumeFromWake = async (origin) => {
+    displayOff = false;
+    wakeGraceUntil = Math.max(wakeGraceUntil, now() + wakeGraceMs);
     if (stopped || (!session.state.enabled && !session.desiredEnabled)) {
       sleepSuspended = false;
       return session.report();
     }
+    sleepSuspended = true;
     // 唤醒先锁门禁：无论休眠前是否成功合闸，唤醒瞬间先强制锁定本地防误连与代理阻断，
     // 待 TUN 路由与出口锚定复检通过后再放行，避免唤醒瞬间长连接直连漏流。
     const [engaged] = await Promise.all([
@@ -526,7 +662,10 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       await tun.refresh();
       const { state } = tun.status();
       if (state === 'missing') {
-        await handleTunMissing();
+        // 唤醒瞬间虚拟网卡/Wi-Fi 可能仍在重连：门禁已锁定，保持 sleepSuspended 等待 TUN 就绪自动放行，
+        // 不按运行期「TUN 掉线」计为异常，也不强关正在等待恢复的会话。
+        if (session.desiredEnabled) tunnelRecoveryVersion = session.intentVersion;
+        void sessionMonitor?.notifyTunPaused?.('系统唤醒中，虚拟网卡尚未就绪，防误连门禁保持锁定，就绪后自动恢复。')?.catch?.(() => {});
         return session.report();
       }
       if (state !== 'ready') {
@@ -538,6 +677,8 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     if (resumed.enabled && resumed.testState !== 'failed') {
       sleepSuspended = false;
       tunnelRecoveryVersion = undefined;
+    } else if (session.desiredEnabled) {
+      tunnelRecoveryVersion = session.intentVersion;
     }
     return resumed;
   };
@@ -555,23 +696,41 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
         persistFailed = true;
         unpersistedCircuitBreak = true;
       });
+      const runtimeClosePromise = closeBrowser
+        ? Promise.resolve(runtime?.close?.()).catch((error) => ({
+            results: [{ target: 'web', state: 'failed', detail: error?.message || String(error) }],
+          }))
+        : Promise.resolve(null);
       const tasks = [
         engageGuardSafely('出口硬熔断'),
         localGuard?.blockProxy?.(),
         Promise.resolve().then(() => onTunDropped?.()).catch(() => {}),
         sessionMonitor?.recordCircuitBreak?.(evaluation || { violation: 'drift', reason })?.catch?.(() => {}),
+        runtimeClosePromise,
       ];
-      if (closeBrowser) {
-        tasks.push(runtime?.close?.().catch?.(() => {}));
-      }
-      const [engaged] = await Promise.all(tasks);
+      const [engaged, , , , runtimeCloseResult] = await Promise.all(tasks);
+      const breakerIssues = [];
       if (!engaged.ok && engaged.skipped) {
         const skippedIssue = '出口硬熔断时防误连合闸被跳过，请立即检查通道门禁状态。';
         session.event(skippedIssue);
-        session.updateIssues([...(session.state.issues ?? []), skippedIssue]);
+        breakerIssues.push(skippedIssue);
+      }
+      for (const item of runtimeCloseResult?.results || []) {
+        if (item?.state !== 'failed') continue;
+        const closeIssue = `出口硬熔断关闭受管实例（${item.target || 'unknown'}）失败：${item.detail || '未知错误'}`;
+        session.event(closeIssue);
+        breakerIssues.push(closeIssue);
       }
       if (stopSession && (session.state.enabled || session.state.phase === 'starting')) {
         await session.stop({ preserveIntent: false }).catch(() => {});
+      }
+      if (breakerIssues.length) {
+        const mergedIssues = [...new Set([...(session.state.issues ?? []), ...breakerIssues])];
+        if (session.state.enabled && ['active', 'partial'].includes(session.state.phase)) {
+          session.updateIssues(mergedIssues);
+        } else {
+          session.state.issues = mergedIssues;
+        }
       }
       let policy;
       try {
@@ -582,12 +741,19 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
         throw readErr;
       }
       if (persistFailed || !policy?.circuitBreak?.active) {
-        unpersistedCircuitBreak = true;
+        if (myTriggerEpoch === circuitBreakEpoch) {
+          unpersistedCircuitBreak = true;
+        }
       } else if (myTriggerEpoch === circuitBreakEpoch) {
         unpersistedCircuitBreak = false;
       }
-      if (circuitBreakInFlight === 1 && myTriggerEpoch === circuitBreakEpoch) {
-        circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
+      if (circuitBreakInFlight === 1) {
+        if (myTriggerEpoch === circuitBreakEpoch) {
+          circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
+        } else {
+          const latest = await readPolicy(stateDir).catch(() => null);
+          circuitBreakActive = unpersistedCircuitBreak || (latest ? Boolean(latest.circuitBreak?.active) : true);
+        }
       }
       circuitBreakEpoch++;
       return policy;
@@ -595,6 +761,11 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       if (circuitBreakInFlight === 1) circuitBreakEpoch++;
       circuitBreakInFlight--;
     }
+  };
+  const originalRecover = session.recover.bind(session);
+  session.recover = async (...args) => {
+    await session.getExitPolicy().catch(() => {});
+    return originalRecover(...args);
   };
   session.getExitPolicy = async () => {
     const epochBefore = circuitBreakEpoch;
@@ -610,34 +781,25 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
     }
   };
   session.updateExitPolicy = async (patch) => {
-    const epochBefore = circuitBreakEpoch;
     const policy = await updateExitPolicySettings(stateDir, patch);
-    if (epochBefore === circuitBreakEpoch) {
-      circuitBreakEpoch++;
-      if (!policy?.circuitBreak?.active && patch?.circuitBreak && typeof patch.circuitBreak === 'object') {
-        unpersistedCircuitBreak = false;
-      }
-      if (circuitBreakInFlight === 0) {
-        circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
-      }
+    circuitBreakEpoch++;
+    if (!policy?.circuitBreak?.active && (patch?.clearAnchor === true || patch?.circuitBreak?.active === false)) {
+      unpersistedCircuitBreak = false;
     }
+    circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
     return policy;
   };
   session.confirmExitAnchor = async (exit) => {
-    const epochBefore = circuitBreakEpoch;
     const policy = await confirmExitAnchor(stateDir, exit);
-    if (epochBefore === circuitBreakEpoch) {
-      circuitBreakEpoch++;
-      if (!policy?.circuitBreak?.active) {
-        unpersistedCircuitBreak = false;
-      }
-      if (circuitBreakInFlight === 0) {
-        circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
-      }
+    circuitBreakEpoch++;
+    if (!policy?.circuitBreak?.active) {
+      unpersistedCircuitBreak = false;
     }
+    circuitBreakActive = unpersistedCircuitBreak || Boolean(policy?.circuitBreak?.active);
     return policy;
   };
   session.isCircuitBreakActive = () => circuitBreakActive || circuitBreakInFlight > 0;
+  session.isGuardExpectedBlocked = () => Boolean(guardArmed || sleepSuspended);
   session.refreshBrowser = report => {
     const remaining = session.report().issues.filter(issue => !browserIssues.includes(issue));
     browserIssues = browserErrors(report);

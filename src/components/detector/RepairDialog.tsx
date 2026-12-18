@@ -203,8 +203,7 @@ export function RepairDialog({ signal, browser, claude, signals, locale, loading
         {isTimezone && session?.canRestore && <button type="button" className="repair-button" disabled={locked || connection !== "ready"} onClick={() => void applyTimezone(true)}>{zh ? "恢复原始系统时区" : "Restore original system timezone"}</button>}
         <button type="button" className="repair-button repair-button--primary" disabled={locked || (isTimezone && Boolean(protectionEnabled) && connection !== "ready")} onClick={() => {
           const nativeTriggerError = signal.id === "claudeTrigger" && (claude ?? signal).assessment === "error" && (claude ?? signal).sampleKind !== "simulation";
-          if (observationOnly || !protectionEnabled || !selected) { setBusy(true); report(""); void (nativeTriggerError && onRuntimeRecheck ? onRuntimeRecheck : onRecheck)().then(() => report(zh ? "已完成当前环境重测。" : "Environment retested.")).catch((error) => report(String(error), true)).finally(() => setBusy(false)); }
-          else if (isTimezone && selected.action === "timezone" && connection === "ready") void applyTimezone();
+          if (observationOnly || !protectionEnabled || !selected) { setBusy(true); report(""); void (nativeTriggerError && onRuntimeRecheck ? onRuntimeRecheck : onRecheck)().then(() => report(zh ? "已完成当前环境重测。" : "Environment retested.")).catch((error) => report(error instanceof Error ? error.message : String(error), true)).finally(() => setBusy(false)); }
           else if (isTimezone && selected.action === "timezone") void applyTimezone();
           else if (runtimeChoice) void applyScripts();
           else if (policy.treatment === "gateway" && selected.action !== "information") void applyGateway();
