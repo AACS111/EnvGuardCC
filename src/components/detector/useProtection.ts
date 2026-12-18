@@ -64,7 +64,7 @@ export function useProtection() {
       recovery.current.retryAt = Date.now() + recovery.current.delay;
       recovery.current.delay = Math.min(recovery.current.delay * 2, 30000);
       if (alive.current) {
-        if (!statusRead || failure instanceof TypeError || failure instanceof DOMException) { wasConnected.current = false; setConnected(false); }
+        if (!statusRead || failure instanceof TypeError || (failure instanceof DOMException && failure.name !== 'TimeoutError')) { wasConnected.current = false; setConnected(false); }
         stickyActionError.current = null;
         setError(failure instanceof Error ? failure.message : String(failure));
       }

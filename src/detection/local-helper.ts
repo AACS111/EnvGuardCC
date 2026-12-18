@@ -34,9 +34,17 @@ export async function helperRequest<T = HelperSession>(path: string, token?: str
     signal: AbortSignal.timeout(body ? (path === "/local-guard/service" ? 180000 : path.startsWith("/timezone") ? 120000 : 45000) : 8000),
     cache: "no-store",
   });
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
-  return result;
+  const result = await response.json().catch(() => null);
+  if (!response.ok) {
+    const errorMessage = result && typeof result === "object" && "error" in result && typeof result.error === "string"
+      ? result.error
+      : null;
+    throw new Error(errorMessage ?? `HTTP ${response.status}`);
+  }
+  if (result === null || typeof result !== "object") {
+    throw new Error("本机服务返回了无效的响应格式。");
+  }
+  return result as T;
 }
 
 export function browserSettingsAddress() {

@@ -12,7 +12,7 @@ import { mergePointSignals, mergePointCheckSignals, requestSignalSimulation } fr
 import { signalPolicy, signalTestKind } from "@/detection/signal-policy";
 import { activeRuntimePolicy, synchronizeBrowserCloak, watchBrowserCloak, type BrowserCloakExecution } from "@/detection/environment-runtime";
 import { installRuntimePolicy, restoreRuntimePolicy } from "@/detection/runtime-policy.mjs";
-import { protectionRequest, repairLocalGuardHosts } from "@/detection/protection";
+import { protectionRequest, repairLocalGuardHosts, repairLocalGuardService } from "@/detection/protection";
 import { fetchSessionMonitor, generateHealthReport, type SessionMonitorSnapshot } from "@/detection/session-monitor";
 import { isAppWindowHidden, subscribeAppVisibility } from "@/detection/page-visibility";
 import { proxyRequest } from "@/detection/external-proxy";
@@ -68,7 +68,7 @@ export function Detector({ locale = "zh" }: { locale?: LocaleCode }) {
   const powerVersion = useRef(0);
   const activationBaseline = useRef<Baseline | null>(null);
   const scanLock = useRef(false);
-  const scanTask = useRef<Promise<void> | null>(null);
+  const scanTask = useRef<(Promise<void> & { runId?: string }) | null>(null);
   const scanVersion = useRef(0);
   const cloakBusy = protection.busy;
   const gatewayConnecting = !protection.connected;
@@ -108,16 +108,18 @@ export function Detector({ locale = "zh" }: { locale?: LocaleCode }) {
 
   const onProxyChanged = () => {
     setExitGeo(null);
+    setPointResults({});
     void refreshExit().catch(() => {});
+    void fetchSessionMonitor().then((snap) => setSessionMonitor(snap)).catch(() => {});
   };
   // 内核状态只读轮询：失败保留真实错误，不静默回退为“未启用”。
   const runAll = useCallback((options: { background?: boolean; isCurrent?: () => boolean; runId?: string } = {}) => {
-    if (scanTask.current) return scanTask.current;
-    const version = scanVersion.current;
+    if (scanTask.current && (!options.runId || scanTask.current.runId === options.runId)) return scanTask.current;
+    const version = ++scanVersion.current;
     const current = () => version === scanVersion.current && (options.isCurrent?.() ?? true);
     scanLock.current = true; setRunning(true);
     if (!options.background) setCheckError("");
-    const task = (async () => { try {
+    const task: Promise<void> & { runId?: string } = (async () => { try {
       if (options.runId) {
         const report = await synchronizeBrowserCloak();
         if (!current()) return;
@@ -137,6 +139,7 @@ export function Detector({ locale = "zh" }: { locale?: LocaleCode }) {
     } catch (error) { if (current() && !options.background) setCheckError(error instanceof Error ? error.message : String(error)); throw error; }
     finally { if (version === scanVersion.current) { scanTask.current = null; scanLock.current = false; setRunning(false); } }
     })();
+    task.runId = options.runId;
     scanTask.current = task;
     return task;
   }, [locale, detectorText]);
@@ -311,7 +314,7 @@ export function Detector({ locale = "zh" }: { locale?: LocaleCode }) {
     const retrying = powerLock.current || protection.busy || protection.report?.phase === 'starting' || protection.report?.phase === 'stopping';
     const attempt = ++powerVersion.current;
     powerLock.current = true;
-    scanVersion.current++; scanTask.current = null; scanLock.current = false; setRunning(false);
+    scanVersion.current++; scanTask.current = null; scanLock.current = false; setRunning(false); setPointResults({}); setPointResults({});
     const restarting = !stop && (retrying || protection.report?.phase === "restart_required");
     const stopping = stop || (!restarting && (protection.report?.enabled || protection.report?.phase === "restore_failed"));
     setPowerAction(stopping ? "stop" : "start");
@@ -427,6 +430,8 @@ export function Detector({ locale = "zh" }: { locale?: LocaleCode }) {
       onGenerateHealthReport={handleGenerateHealthReport}
       onEnableTun={() => protection.act('enable-tun')}
       onRepairHosts={async () => { await repairLocalGuardHosts(); await protection.refresh(); }}
+      onRepairService={async () => { await repairLocalGuardService(); await protection.refresh(); }}
+      onProtectionRefresh={() => protection.refresh()}
       cards={<SignalTable signals={visibleSignals} browser={browserSignals} claude={claudeSignals} locale={locale} onSelect={setDetailSignalId} />} />
     {browserPickerOpen && <BrowserPickerDialog locale={locale} busy={transitioning} onClose={() => setBrowserPickerOpen(false)} onSaved={() => {}} onLink={async () => { await linkBrowser({ rethrow: true }); }} />}
     {detailSignal && <RepairDialog key={detailSignal.id} signal={detailSignal} browser={browserSignals.find((item) => item.id === detailSignal.id)} claude={claudeSignals.find((item) => item.id === detailSignal.id)} signals={allSignals} locale={locale} target={target} protectionEnabled={protection.report?.enabled} loading={loading || transitioning || cloakBusy || protection.report?.phase === "restart_required"} onClose={() => setDetailSignalId(null)} onRecheck={() => runSignal(detailSignal.id)} onRuntimeRecheck={runAll} onApplyGateway={(choice) => runSignal(detailSignal.id, choice)} />}

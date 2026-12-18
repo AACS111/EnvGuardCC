@@ -31,12 +31,11 @@ import { EnvironmentIcon } from './EnvironmentIcon';
 import { ScoreMeter } from './ScoreMeter';
 import { exitNetworkType } from '@/detection/network-type';
 import { proxyPort } from '@/detection/external-proxy';
-import { helperRequest } from '@/detection/local-helper';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { SignalView } from '@/detection/client-engine';
 import { windowsTimezoneFor, type ExitGeo, type ExitTarget } from '@/detection/exit-geo';
 import { copyText } from '@/detection/local-helper';
-import type { ProtectionReport } from '@/detection/protection';
+import { repairLocalGuardService, type ProtectionReport } from '@/detection/protection';
 import { formatMonitorDuration, generateHealthReport, resetSessionMonitorHistory, type HealthReportResponse, type SessionMonitorSnapshot } from '@/detection/session-monitor';
 import type { LocaleCode } from '@/i18n/messages';
 import type { ReactNode } from 'react';
@@ -51,6 +50,8 @@ type Props = {
   onToggle: () => void; onStop: () => void; onMonitor: (enabled: boolean, intervalMs: number) => void; onRefresh: () => void; onRepair?: () => void; onSelect: (id: string) => void;
   onEnableTun: () => Promise<unknown>;
   onRepairHosts?: () => Promise<unknown>;
+  onRepairService?: () => Promise<unknown>;
+  onProtectionRefresh?: () => Promise<unknown> | void;
   proxyAddress: string | null;
   onProxyAddress: (address: string | null) => void;
   onProxyChanged: () => void;
@@ -60,13 +61,14 @@ type Props = {
 };
 type WorkspaceNotice = { id: string; message: string; tone: 'info' | 'warning' | 'error'; action?: { label: string; onClick: () => void } };
 
-function TunAlert({ tun, hostsHealth, busy, text, onEnable, onRepairHosts, onReady }: {
+function TunAlert({ tun, hostsHealth, busy, text, onEnable, onRepairHosts, onRepairService, onReady }: {
   tun: NonNullable<ProtectionReport['tun']>;
   hostsHealth?: ProtectionReport['hostsHealth'];
   busy: boolean;
   text: (cn: string, en: string) => string;
   onEnable: () => Promise<unknown>;
   onRepairHosts?: () => Promise<unknown>;
+  onRepairService?: () => Promise<unknown>;
   onReady: () => void;
 }) {
   const [enabling, setEnabling] = useState(false);
@@ -116,7 +118,7 @@ function TunAlert({ tun, hostsHealth, busy, text, onEnable, onRepairHosts, onRea
     setFailure('');
     setRepairing(true);
     try {
-      await helperRequest('/local-guard/service', undefined, {});
+      await (onRepairService ? onRepairService() : repairLocalGuardService());
       onReady();
     } catch (error) {
       setFailure(error instanceof Error ? error.message : String(error));
@@ -326,6 +328,7 @@ export function ProtectionWorkspace(props: Props) {
       const updated = await confirmExitAnchorRequest();
       setExitPolicy(updated);
       props.onProxyChanged();
+      await props.onProtectionRefresh?.();
     } catch (failure) {
       setAnchorError(failure instanceof Error ? failure.message : String(failure));
     } finally {
@@ -487,6 +490,7 @@ export function ProtectionWorkspace(props: Props) {
   const noticeTone = noticeItems.some((item) => item.tone === 'error') ? 'error' : noticeItems.some((item) => item.tone === 'warning') ? 'warning' : 'info';
 
   const circuitBreakActive = Boolean(connected && exitPolicy?.circuitBreak?.active);
+  const guardUnverified = Boolean(tun?.guardPending || tun?.guardError || tun?.state === 'checking');
   const protectionHealthy = Boolean(
     connected
     && protectionEnabled
@@ -505,13 +509,23 @@ export function ProtectionWorkspace(props: Props) {
       ? text('正在启动环境防护…', 'Starting environment protection…')
       : stopping
         ? text('正在关闭并恢复配置…', 'Stopping and restoring settings…')
-        : protectionEnabled && !tunUnavailable
-          ? (timezoneMismatch ? text('防护已开启 · 时区待对齐', 'Protection on · timezone mismatch') : text('环境防护已开启', 'Environment protection active'))
-          : tun ? text('尚未满足站点放行条件', 'Site access requirements not met') : text('环境防护未开启 · 防误连拦截中', 'Protection off · local guard active');
-  const flowStatusSubtitle = protectionEnabled && !tunUnavailable
-    ? text('已同步目标环境与当前网络出口，可随时查看检测结果', 'Target environment and current network exit are synced')
-    : tun ? text('虚拟网卡和环境防护均就绪后，才会放行 Claude 等受保护站点。', 'Protected sites such as Claude require both an active TUN and environment protection.')
-      : text('未开启防护时阻止 Claude 误连，开启后自动放行并适配环境', 'Blocks unguarded Claude access while off; enables and adapts when on');
+        : circuitBreakActive
+          ? (guardUnverified
+              ? text('出口硬熔断已触发 · 本地拦截状态待确认', 'Exit circuit breaker tripped · local guard unverified')
+              : text('出口硬熔断已触发 · 防误连已合闸', 'Exit circuit breaker tripped · local guard engaged'))
+          : protectionEnabled && !tunUnavailable
+            ? (timezoneMismatch ? text('防护已开启 · 时区待对齐', 'Protection on · timezone mismatch') : text('环境防护已开启', 'Environment protection active'))
+            : tun ? text('尚未满足站点放行条件', 'Site access requirements not met') : text('环境防护未开启 · 防误连拦截中', 'Protection off · local guard active');
+  const flowStatusSubtitle = circuitBreakActive
+    ? (guardUnverified
+        ? (tun?.guardError
+            ? text('当前出口已触发硬熔断，但本地防误连合闸未完整生效，请先处理上方拦截异常并切换合规节点。', 'Exit circuit breaker tripped, but local blocking is incomplete. Resolve the local guard issue above and switch to a compliant node.')
+            : text('当前出口已触发硬熔断，正在核验本地防误连状态；请切回合规节点并确认新锚点后再恢复。', 'Exit circuit breaker tripped and local guard verification is pending. Switch to a compliant node and confirm the anchor to recover.'))
+        : text('当前出口偏离锚点或位于不支持地区，已拦截直连；请切回合规节点并确认新锚点后再恢复。', 'Exit drifted or hit an unsupported region and direct traffic is blocked. Switch to a compliant node and confirm the anchor to recover.'))
+    : protectionEnabled && !tunUnavailable
+      ? text('已同步目标环境与当前网络出口，可随时查看检测结果', 'Target environment and current network exit are synced')
+      : tun ? text('虚拟网卡和环境防护均就绪后，才会放行 Claude 等受保护站点。', 'Protected sites such as Claude require both an active TUN and environment protection.')
+        : text('未开启防护时阻止 Claude 误连，开启后自动放行并适配环境', 'Blocks unguarded Claude access while off; enables and adapts when on');
   const exitLabel = report?.target?.countryName ?? geo?.countryName ?? null;
   const localAccounts = monitor?.identities?.accounts ?? [];
   const primaryLocalAccount = localAccounts[0] ?? null;
@@ -642,10 +656,14 @@ export function ProtectionWorkspace(props: Props) {
     </aside>
     <div ref={mainScrollRef} className="workspace-main">
       <div ref={contentScrollRef} className="workspace-content">
-        {(tunUnavailable || tun?.guardError || (!tun?.guardPending && (report?.hostsHealth?.hasResidualBlock || report?.hostsHealth?.hasDuplicateBlock || report?.hostsHealth?.readError))) && <TunAlert tun={tun ?? { state: 'ready', guardError: null }} hostsHealth={report?.hostsHealth ?? null} busy={busy} text={text} onEnable={props.onEnableTun} onRepairHosts={props.onRepairHosts} onReady={() => requestAnimationFrame(() => powerButton.current?.focus())} />}
+        {(tunUnavailable || tun?.guardError || (!tun?.guardPending && (report?.hostsHealth?.hasResidualBlock || report?.hostsHealth?.hasDuplicateBlock || report?.hostsHealth?.readError))) && <TunAlert tun={tun ?? { state: 'ready', guardError: null }} hostsHealth={report?.hostsHealth ?? null} busy={busy} text={text} onEnable={props.onEnableTun} onRepairHosts={props.onRepairHosts} onRepairService={props.onRepairService} onReady={() => requestAnimationFrame(() => powerButton.current?.focus())} />}
         {connected && exitPolicy?.circuitBreak?.active && (
           <div className="workspace-alert" data-tone="error" role="alert" style={{ marginBottom: 12 }}>
-            <strong>{text('出口硬熔断已触发（防误连已自动合闸）', 'Exit Circuit Breaker Tripped (Local Guard Engaged)')}</strong>
+            <strong>
+              {guardUnverified
+                ? text('出口硬熔断已触发（本地防误连状态待确认）', 'Exit Circuit Breaker Tripped (Local Guard Unverified)')
+                : text('出口硬熔断已触发（防误连已自动合闸）', 'Exit Circuit Breaker Tripped (Local Guard Engaged)')}
+            </strong>
             <p style={{ margin: '4px 0 8px' }}>{exitPolicy.circuitBreak.reason}</p>
             <div className="workspace-proxy-actions">
               <button type="button" className="repair-button repair-button--primary" disabled={confirmingAnchor || busy} onClick={() => void handleConfirmAnchorFromBanner()}>
@@ -667,12 +685,13 @@ export function ProtectionWorkspace(props: Props) {
           <ProtectionFlow
             locale={locale}
             connected={connected}
-            protectionEnabled={protectionEnabled && !tunUnavailable}
-            guardUnverified={Boolean(tun?.guardPending || tun?.guardError || tun?.state === 'checking')}
+            protectionEnabled={protectionEnabled && !tunUnavailable && !circuitBreakActive}
+            circuitBreakActive={circuitBreakActive}
+            guardUnverified={guardUnverified}
             starting={starting}
             stopping={stopping}
             timezoneMismatch={timezoneMismatch}
-            hasError={Boolean(error || report?.phase === 'restore_failed' || report?.phase === 'restart_required')}
+            hasError={Boolean(error || tunUnavailable || tun?.guardError || circuitBreakActive || report?.phase === 'restore_failed' || report?.phase === 'restart_required')}
             exitLabel={exitLabel}
             exitCity={report?.target?.city ?? geo?.city ?? null}
             exitCountryCode={report?.target?.countryCode ?? geo?.countryCode ?? null}
@@ -747,7 +766,9 @@ export function ProtectionWorkspace(props: Props) {
                     : report?.phase === 'restore_failed'
                       ? text('配置恢复未完成，请重试关闭', 'Restoration incomplete; retry stop')
                       : circuitBreakActive
-                        ? text('出口硬熔断已触发，已合闸拦截', 'Exit circuit breaker tripped')
+                        ? (guardUnverified
+                            ? text('出口硬熔断已触发，本地防误连状态待确认', 'Exit circuit breaker tripped · local guard unverified')
+                            : text('出口硬熔断已触发，已合闸拦截', 'Exit circuit breaker tripped'))
                         : protectionEnabled
                           ? (protectionHealthy
                               ? (noticeItems.length ? text(`防护已开启，有 ${noticeItems.length} 项运行提醒`, `Protection is on, with ${noticeItems.length} notices`) : text('防护已开启，查看检测结果确认状态', 'Protection is on; review results to verify'))
@@ -1087,9 +1108,22 @@ export function ProtectionWorkspace(props: Props) {
         initialState={profilesState}
         identities={monitor?.identities}
         accountCheck={currentAccountCheck}
-        onProfilesChanged={(next) => setProfilesState(next)}
+        onProfilesChanged={(next) => {
+          const prevActive = profilesState?.profiles.find((p) => p.id === profilesState.activeId) ?? profilesState?.profiles[0];
+          const nextActive = next.profiles.find((p) => p.id === next.activeId) ?? next.profiles[0];
+          if (
+            profilesState?.activeId !== next.activeId
+            || prevActive?.boundExitIp !== nextActive?.boundExitIp
+            || prevActive?.proxyUrl !== nextActive?.proxyUrl
+          ) {
+            setMonitorOverride(null);
+            setHealthData(null);
+          }
+          setProfilesState(next);
+        }}
         onProfileSwitched={(next) => {
           setProfilesState(next);
+          setMonitorOverride(null);
           setHealthData(null);
           props.onProxyChanged();
         }}
