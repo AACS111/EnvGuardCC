@@ -3,7 +3,7 @@
 import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
-import { chmod, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -165,6 +165,7 @@ export function createGuardWorkerServer({
   let keepLockedOnParentExit = lockOnExit === true;
   let lastAction = null;
   let lastKnownPrograms = [];
+  let pendingEngagePrograms = [];
   let lastKnownDomains = [];
   let lastBlockStunDnsUdp = true;
   let lastBlockIpv6 = true;
@@ -175,7 +176,7 @@ export function createGuardWorkerServer({
     return next;
   };
 
-  async function applyOperation({ action, hostsContent = null, hostsDomains = null, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true, lockOnExit: nextLockOnExit, forceHostsWrite = false }) {
+  async function applyOperation({ action, hostsContent = null, hostsDomains = null, programs = [], quicPrograms = [], tunPrograms = null, blockStunDnsUdp = true, blockIpv6 = true, lockOnExit: nextLockOnExit, forceHostsWrite = false, onMutated = null }) {
     if (action !== 'engage' && action !== 'release') {
       throw new Error('不支持的防误连操作。');
     }
@@ -191,26 +192,49 @@ export function createGuardWorkerServer({
     if (tunPrograms !== null && (action !== 'release' || !Array.isArray(tunPrograms) || safeTunPrograms.length !== tunPrograms.length)) {
       throw new Error('TUN 防误连程序列表无效。');
     }
+    const engageDomains = action === 'engage'
+      ? (Array.isArray(hostsDomains) && hostsDomains.length > 0
+          ? [...new Set(hostsDomains.map((d) => d.toLowerCase()))]
+          : extractValidatedGuardDomains(hostsContent))
+      : null;
+    if (action === 'engage' && (!engageDomains || engageDomains.length === 0)) {
+      throw new Error('hosts 内容缺少合法的 EnvGuardCC 受管区块。');
+    }
+    onMutated?.();
+    const pendingTargets = action === 'engage' ? safePrograms : (safeTunPrograms ?? []);
+    if (pendingTargets.length > 0) {
+      pendingEngagePrograms = [...new Set([...pendingEngagePrograms, ...pendingTargets])];
+    }
     if (typeof nextLockOnExit === 'boolean') {
       keepLockedOnParentExit = nextLockOnExit;
     }
-    const trackedPrograms = action === 'engage'
-      ? safePrograms
-      : (Array.isArray(safeTunPrograms) && safeTunPrograms.length > 0 ? safeTunPrograms : safeQuicPrograms);
-    if (trackedPrograms.length > 0) {
-      lastKnownPrograms = trackedPrograms;
-    }
-    lastBlockStunDnsUdp = blockStunDnsUdp !== false;
-    lastBlockIpv6 = blockIpv6 !== false;
+    // 在修改任何系统规则之前先清除旧的“已完成合闸”标记，避免部分 release 失败后逃过崩溃兜底。
+    lastAction = null;
 
-    const applyFirewall = () => runFirewall({
-      action,
-      programs: action === 'engage' ? safePrograms : [],
-      quicPrograms: action === 'release' ? safeQuicPrograms : [],
-      ...(safeTunPrograms === null ? {} : { tunPrograms: safeTunPrograms }),
-      blockStunDnsUdp: blockStunDnsUdp !== false,
-      blockIpv6: blockIpv6 !== false,
-    });
+    const applyFirewall = async () => {
+      await runFirewall({
+        action,
+        programs: action === 'engage' ? safePrograms : [],
+        quicPrograms: action === 'release' ? safeQuicPrograms : [],
+        ...(safeTunPrograms === null ? {} : { tunPrograms: safeTunPrograms }),
+        blockStunDnsUdp: blockStunDnsUdp !== false,
+        blockIpv6: blockIpv6 !== false,
+      });
+      if (action === 'engage') {
+        if (safePrograms.length > 0) {
+          lastKnownPrograms = safePrograms;
+        }
+        pendingEngagePrograms = [];
+      } else {
+        if (safeTunPrograms !== null) {
+          // 只追踪明确的 Claude 放行程序列表，绝不把浏览器 QUIC 列表当成退出全阻断目标。
+          lastKnownPrograms = safeTunPrograms;
+        }
+        pendingEngagePrograms = [];
+      }
+      lastBlockStunDnsUdp = blockStunDnsUdp !== false;
+      lastBlockIpv6 = blockIpv6 !== false;
+    };
     // Keep the hosts block if the route cannot be verified or WFP rejects the policy.
     if (safeTunPrograms !== null) await applyFirewall();
 
@@ -225,14 +249,8 @@ export function createGuardWorkerServer({
 
     if (!hostsError) {
       if (action === 'engage') {
-        const domains = Array.isArray(hostsDomains) && hostsDomains.length > 0
-          ? [...new Set(hostsDomains.map((d) => d.toLowerCase()))]
-          : extractValidatedGuardDomains(hostsContent);
-        if (!domains || domains.length === 0) {
-          throw new Error('hosts 内容缺少合法的 EnvGuardCC 受管区块。');
-        }
-        lastKnownDomains = domains;
-        nextHostsContent = applyHostsBlock(existingHosts, domains);
+        lastKnownDomains = engageDomains;
+        nextHostsContent = applyHostsBlock(existingHosts, engageDomains);
       } else {
         nextHostsContent = stripHostsBlock(existingHosts);
       }
@@ -253,7 +271,7 @@ export function createGuardWorkerServer({
 
     // 即使 hosts 被安全软件（如火绒）锁定，也必须继续下发 Windows 防火墙规则，不能连带跳过网络层阻断。
     if (safeTunPrograms === null) await applyFirewall();
-    lastAction = action;
+    lastAction = hostsError ? null : action;
 
     if (hostsError) {
       const errMsg = String(hostsError?.message || hostsError || '');
@@ -288,7 +306,7 @@ export function createGuardWorkerServer({
     try {
       await runFirewall({
         action: 'engage',
-        programs: lastKnownPrograms,
+        programs: [...new Set([...lastKnownPrograms, ...pendingEngagePrograms])],
         quicPrograms: [],
         blockStunDnsUdp: lastBlockStunDnsUdp,
         blockIpv6: lastBlockIpv6,
@@ -437,7 +455,7 @@ export function createGuardWorkerServer({
 
   return {
     server,
-    apply: body => serialize(() => applyOperation(body)),
+    apply: (body, options) => serialize(() => applyOperation({ ...body, ...options })),
     setExitLock,
     readFirewallDrops,
     onClientExit: () => serialize(() => keepLockedOnParentExit ? engageOnParentCrash() : releaseAllSafe()),
@@ -479,13 +497,20 @@ export async function runGuardServiceSession({ input, send, guard }) {
           let result = null;
           switch (method) {
             case 'health': result = { version: 1 }; break;
-            case 'apply':
+            case 'apply': {
               validateServicePrograms(params.programs);
               validateServicePrograms(params.quicPrograms);
               if (params.tunPrograms !== null) validateServicePrograms(params.tunPrograms);
-              touched = true;
-              await guard.apply(params);
+              let notifiedMutation = false;
+              await guard.apply(params, {
+                onMutated: () => {
+                  touched = true;
+                  notifiedMutation = true;
+                },
+              });
+              if (!notifiedMutation) touched = true;
               break;
+            }
             case 'exit-lock': await guard.setExitLock(params.lockOnExit); break;
             case 'firewall-drops': {
               const sinceMs = Number.isSafeInteger(params?.sinceMs) ? Math.max(0, params.sinceMs) : 0;
