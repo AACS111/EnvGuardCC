@@ -23,17 +23,25 @@ export function gatewayHeaders(extra?: Record<string, string>): Record<string, s
 
 export async function helperRequest<T = HelperSession>(path: string, token?: string, body?: object): Promise<T> {
   const effectiveToken = token ?? getRuntimeToken();
-  const response = await fetch(`${helperUrl}${path}`, {
-    method: body ? "POST" : "GET",
-    headers: {
-      "X-CheckCC-Client": "repair-ui",
-      ...(effectiveToken ? { "X-CheckCC-Token": effectiveToken } : {}),
-      ...(body ? { "Content-Type": "application/json", "X-CheckCC-Token": effectiveToken ?? "" } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(body ? (path === "/local-guard/service" ? 180000 : path.startsWith("/timezone") ? 120000 : 45000) : 8000),
-    cache: "no-store",
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${helperUrl}${path}`, {
+      method: body ? "POST" : "GET",
+      headers: {
+        "X-CheckCC-Client": "repair-ui",
+        ...(effectiveToken ? { "X-CheckCC-Token": effectiveToken } : {}),
+        ...(body ? { "Content-Type": "application/json", "X-CheckCC-Token": effectiveToken ?? "" } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(body ? (path === "/local-guard/service" ? 180000 : path.startsWith("/timezone") ? 120000 : 45000) : 8000),
+      cache: "no-store",
+    });
+  } catch (error) {
+    if (error instanceof DOMException && (error.name === "TimeoutError" || /signal timed out/i.test(error.message))) {
+      throw new Error("请求本机服务超时，请稍后重试。");
+    }
+    throw error;
+  }
   const result = await response.json().catch(() => null);
   if (!response.ok) {
     const errorMessage = result && typeof result === "object" && "error" in result && typeof result.error === "string"

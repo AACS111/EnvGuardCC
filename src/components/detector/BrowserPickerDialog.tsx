@@ -61,8 +61,7 @@ export function BrowserPickerDialog({ locale, busy, onClose, onSaved, onLink }: 
   const link = async (id: string) => {
     setLinking(id); setError(""); setNotice("");
     try {
-      await saveBrowsers({ excluded, preferred: id });
-      const value = await readBrowsers();
+      const value = await saveBrowsers({ excluded, preferred: id });
       setCatalog(value); setExcluded(value.excluded);
       await onLink(id);
       setNotice(text("已按所选浏览器接入。", "Linked with the selected browser."));

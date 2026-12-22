@@ -867,3 +867,102 @@ test('POST /local-guard/service preempts in-flight idle recovery lock instead of
   assert.equal(result.afterGuardError, null);
   assert.equal(result.afterGuardErrorCode, null);
 });
+
+test('EnvironmentRuntime.launch distinguishes early browser exit from cold-start debugging port timeout', async (t) => {
+  const { EnvironmentRuntime } = await import('./environment-runtime.mjs');
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-browser-launch-errors-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // Case 1: process exits early (e.g. delegated to an existing browser sharing the same profile)
+  const earlyExitRt = new EnvironmentRuntime({
+    stateDir: dir,
+    headless: false,
+    networkProxy: null,
+    browserPathProvider: async () => 'C:\\fake\\chrome.exe',
+    spawnProcess: () => ({ pid: 44441, exitCode: 0, unref() {}, on() {}, once() {} }),
+    stopProcess: async () => {},
+  });
+  const t0 = Date.now();
+  await assert.rejects(
+    () => earlyExitRt.launch('web', 'http://127.0.0.1:3000'),
+    /受管浏览器未开放脚本接入：浏览器进程已提前退出（退出码 0）/,
+  );
+  assert.ok(Date.now() - t0 < 2000, 'early process exit must fail fast without waiting for full timeout');
+
+  // Case 2: process stays alive (large profile migration) but never opens DevTools port within timeout
+  const prevTimeout = process.env.CHECKCC_BROWSER_READY_TIMEOUT;
+  process.env.CHECKCC_BROWSER_READY_TIMEOUT = '250';
+  let stopped = false;
+  try {
+    const slowRt = new EnvironmentRuntime({
+      stateDir: dir,
+      headless: false,
+      networkProxy: null,
+      browserPathProvider: async () => 'C:\\fake\\chrome.exe',
+      spawnProcess: () => ({ pid: 44442, exitCode: null, unref() {}, on() {}, once() {} }),
+      stopProcess: async () => { stopped = true; },
+    });
+    await assert.rejects(
+      () => slowRt.launch('web', 'http://127.0.0.1:3000'),
+      /受管浏览器未开放脚本接入：等待调试端口超时/,
+    );
+    assert.equal(stopped, true);
+  } finally {
+    if (prevTimeout === undefined) delete process.env.CHECKCC_BROWSER_READY_TIMEOUT;
+    else process.env.CHECKCC_BROWSER_READY_TIMEOUT = prevTimeout;
+  }
+});
+
+test('GET /browsers stays strictly read-only and never blocks on slow syncQuicGuard', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-browsers-readonly-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const script = `
+    import { startRepairHelper } from ${JSON.stringify(new URL('./local-repair.mjs', import.meta.url).href)};
+    let syncCalls = 0;
+    const helper = await startRepairHelper(0, {
+      readTimezone: async () => 'UTC',
+      createTun: () => ({
+        status: () => ({ state: 'ready' }),
+        refresh: async () => ({ state: 'ready' }),
+        subscribe: () => () => {},
+      }),
+      createGuard: () => ({
+        engage: async () => {},
+        release: async () => {},
+        syncQuicGuard: async () => {
+          syncCalls += 1;
+          await new Promise(resolve => setTimeout(resolve, 10000));
+        },
+        inspect: async () => ({ enabled: true, active: false }),
+        inspectHostsHealth: async () => ({ path: 'hosts', exists: true, hasGuardBlock: false, hasResidualBlock: false, readOnly: false }),
+        shutdown: async () => {},
+        isEnabled: () => true,
+        getLockOnExit: () => true,
+      }),
+    });
+    const origin = 'http://localhost:3000';
+    const session = await (await fetch(helper.url + '/session', { headers: { Origin: origin, 'X-CheckCC-Client': 'repair-ui' } })).json();
+    const headers = { Origin: origin, 'X-CheckCC-Client': 'repair-ui', 'X-CheckCC-Token': session.token };
+    const t0 = Date.now();
+    const res = await fetch(helper.url + '/browsers', { headers });
+    const elapsed = Date.now() - t0;
+    const body = await res.json();
+    console.log(JSON.stringify({ status: res.status, elapsed, syncCalls, hasBrowsers: Array.isArray(body.browsers) }));
+    helper.server.closeAllConnections?.();
+    await new Promise(resolve => helper.server.close(resolve));
+    process.exit(0);
+  `;
+
+  const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: root,
+    env: { ...process.env, CHECKCC_STATE_DIR: dir },
+    windowsHide: true,
+    timeout: 15000,
+  });
+  const result = JSON.parse(stdout.trim().split(/\r?\n/).at(-1));
+  assert.equal(result.status, 200);
+  assert.equal(result.hasBrowsers, true);
+  assert.equal(result.syncCalls, 0);
+  assert.ok(result.elapsed < 3000, `GET /browsers took too long (${result.elapsed}ms)`);
+});
