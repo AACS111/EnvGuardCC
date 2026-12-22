@@ -520,16 +520,13 @@ async function handleRequest(req, res) {
     if (strictTokenMode && !authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效。" });
     return send(200, { token: secret });
   }
-  // 本地浏览器清单与接入偏好：只做存在性探测，不启动任何浏览器。
+  // 本地浏览器清单与接入偏好：纯只读存在性探测，不启动任何浏览器，也不阻塞重写防火墙规则。
   if (req.method === "GET" && req.url === "/browsers") {
     if (!authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效，请重新打开详情。" });
     try {
       const preference = await loadBrowserPreference(stateDir);
       const browsers = await detectInstalledBrowsers();
       const active = pickBrowser(browsers, preference);
-      if (canReleaseLocalGuard()) {
-        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: () => canReleaseLocalGuard() }).catch(() => {});
-      }
       return send(200, { browsers, ...preference, active: active ? { id: active.id, name: active.name, path: active.path } : null });
     } catch (error) { return send(500, { error: error.message }); }
   }
@@ -538,12 +535,15 @@ async function handleRequest(req, res) {
     if (!req.headers["content-type"]?.startsWith("application/json")) return send(415, { error: "必须使用 JSON。" });
     try {
       const body = await parseBody(req);
+      const previousPreference = await loadBrowserPreference(stateDir);
+      const browsers = await detectInstalledBrowsers();
+      const previousActivePath = pickBrowser(browsers, previousPreference)?.path ?? null;
       const preference = await saveBrowserPreference(stateDir, body);
       browserCloak.invalidate();
-      const browsers = await detectInstalledBrowsers();
       const active = pickBrowser(browsers, preference);
-      if (canReleaseLocalGuard()) {
-        await localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: () => canReleaseLocalGuard() }).catch(() => {});
+      if (active?.path !== previousActivePath && canReleaseLocalGuard()) {
+        // 仅在生效浏览器路径实际变化时异步刷新 QUIC 防火墙规则，避免阻塞弹窗保存响应。
+        void localGuard?.syncQuicGuard?.({ tunOnly: Boolean(tun), canUnblock: () => canReleaseLocalGuard() }).catch(() => {});
       }
       return send(200, { browsers, ...preference, active: active ? { id: active.id, name: active.name, path: active.path } : null });
     } catch (error) { return send(400, { error: error.message }); }

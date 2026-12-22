@@ -525,14 +525,32 @@ export class EnvironmentRuntime {
       assertNotAborted();
       try {
         let endpoint;
-        for (let attempt = 0; attempt < 30; attempt++) {
+        const rawReadyTimeout = Number(process.env.CHECKCC_BROWSER_READY_TIMEOUT);
+        const readyTimeoutMs = Number.isFinite(rawReadyTimeout) && rawReadyTimeout > 0
+          ? rawReadyTimeout
+          : (kind === "web" ? 20000 : 12000);
+        const readyDeadline = Date.now() + readyTimeoutMs;
+        while (Date.now() < readyDeadline) {
           if (launchEntry.aborted || child.exitCode !== null || spawnError) break;
           try { const info = await (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.any([AbortSignal.timeout(300), launchEntry.controller.signal]) })).json(); const url = new URL(info.webSocketDebuggerUrl); if (url.hostname === "127.0.0.1" || url.hostname === "localhost") { if (Number(url.port) === port && url.pathname.startsWith("/devtools/browser/")) { endpoint = url.href; break; } } } catch { /* Wait for this explicitly launched instance. */ }
           if (launchEntry.aborted || child.exitCode !== null || spawnError) break;
-          await new Promise((resolve) => setTimeout(resolve, 200));
+          const remaining = readyDeadline - Date.now();
+          if (remaining <= 0) break;
+          await new Promise((resolve) => setTimeout(resolve, Math.min(200, remaining)));
         }
         assertNotAborted();
-        if (!endpoint) throw new Error(kind === "web" ? "受管浏览器未开放脚本接入：请先关闭使用同一配置目录的浏览器后重试。" : "桌面端未开放脚本接入。若客户端已运行，请先正常退出后重试；当前版本也可能禁用了调试接入。未修改桌面端或系统字体。");
+        if (!endpoint) {
+          if (kind === "web") {
+            if (spawnError) {
+              throw new Error(`受管浏览器未开放脚本接入：无法启动浏览器进程（${spawnError.message}）。`);
+            }
+            if (child.exitCode !== null) {
+              throw new Error(`受管浏览器未开放脚本接入：浏览器进程已提前退出（退出码 ${child.exitCode}），请先关闭使用同一配置目录的浏览器后重试。`);
+            }
+            throw new Error("受管浏览器未开放脚本接入：等待调试端口超时（配置目录较大或正在升级迁移），请稍后重试。");
+          }
+          throw new Error("桌面端未开放脚本接入。若客户端已运行，请先正常退出后重试；当前版本也可能禁用了调试接入。未修改桌面端或系统字体。");
+        }
         const socket = new WebSocket(endpoint);
         launchEntry.socket = socket;
         await new Promise((resolve, reject) => {
