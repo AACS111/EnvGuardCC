@@ -3,21 +3,14 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { projectRoot, run } from './tauri-tools.mjs';
 
-// The system service can load only the verified runtime and this fixed import graph.
+// The system service can load only the verified runtime and this fixed minimal import graph.
 const files = [
   'runtime/node.exe',
-  'scripts/browser-catalog.mjs',
-  'scripts/guard-sites.mjs',
+  'scripts/local-guard-core.mjs',
   'scripts/local-guard-worker.mjs',
-  'scripts/local-guard.mjs',
-  'scripts/session-monitor.mjs',
-  'scripts/timezone-service.mjs',
-  'scripts/windows-claude-targets.mjs',
-  'scripts/windows-guard-service.mjs',
+  'scripts/windows-firewall-drops.mjs',
   'scripts/windows-timezone.mjs',
   'scripts/windows-tun-firewall.cs',
-  'scripts/windows-tun.mjs',
-  'src/detection/clash-override.mjs',
 ];
 
 const stage = path.resolve(process.argv[2]);

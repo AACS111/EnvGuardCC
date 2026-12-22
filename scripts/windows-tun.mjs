@@ -4,10 +4,10 @@ import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { windowsSystemExecutable } from './windows-timezone.mjs';
+import { PROBE_TARGETS, TUN_PATTERN } from './local-guard-core.mjs';
 
 const runCommand = promisify(execFile);
-export const PROBE_TARGETS = Object.freeze(['1.1.1.1', '208.67.222.222']);
-export const TUN_PATTERN = /\b(?:wintun|u?tun\d*|mihomo|flclash|clash|sing-box|meta\s+tunnel)\b/i;
+export { PROBE_TARGETS, TUN_PATTERN };
 const UNREACHABLE_CODES = new Set(['ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL', 'WSAENETUNREACH', 'WSAEHOSTUNREACH']);
 const COMMAND_TIMEOUT_MS = 8000;
 const ADAPTER_CACHE_TTL_MS = 60_000;

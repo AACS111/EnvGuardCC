@@ -101,6 +101,8 @@ const clipboardScrubber = createClipboardAutoScrubber({ stateDir });
 const desktopLauncher = new DesktopLauncher({ stateDir, resolveProxy: selectProxy, allowDirect: () => !tun || isTunReady(), reuseExistingProfile: true });
 let changing = false;
 let protectionChanging = 0;
+let repairingGuardService = false;
+let repairGuardServiceRunner = repairWindowsGuardService;
 let desktopChanging = false;
 let accountSwitchGeneration = 0;
 let stopDesktop = stopClaudeDesktopProcesses;
@@ -1115,18 +1117,42 @@ async function handleRequest(req, res) {
     if (process.platform !== 'win32') return send(404, { error: 'Windows 防误连服务仅支持 Windows。' });
     if (req.method !== 'POST') return send(405, { error: '仅支持 POST。' });
     if (!authenticated(req.headers['x-checkcc-token'])) return send(403, { error: '会话已失效。' });
-    if (changing || protectionChanging || protection.report().enabled) {
-      return send(409, { error: '请先停止环境防护，并等待当前操作完成。' });
+    if (repairingGuardService) {
+      return send(409, { error: '防误连系统服务正在更新或修复中，请确认 Windows 管理员授权弹窗并等待完成。' });
     }
-    protectionChanging++;
+    if (protection.report().enabled) {
+      return send(409, { error: '请先关闭环境防护，再更新或修复防误连服务。' });
+    }
+    repairingGuardService = true;
+    let lockAcquired = false;
     try {
-      await repairWindowsGuardService();
+      if (changing || protectionChanging) {
+        // 防误连服务未就绪时，后台可能仍有在途的自动重连或探测占着锁；
+        // 先中止无效的在途恢复任务并短暂等待排空，避免与用户手动更新服务互相撞锁。
+        protection.cancelActiveWork?.();
+        const deadline = Date.now() + 8000;
+        while ((changing || protectionChanging) && !closing && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      }
+      if (closing) return send(503, { error: '应用正在恢复配置并退出，请稍候。' });
+      if (protection.report().enabled) {
+        return send(409, { error: '请先关闭环境防护，再更新或修复防误连服务。' });
+      }
+      if (changing || protectionChanging) {
+        return send(409, { error: '后台正在执行其他配置操作，请等待几秒后重试。' });
+      }
+      protectionChanging++;
+      lockAcquired = true;
+      await localGuard?.resetWindowsSession?.().catch(() => {});
+      await repairGuardServiceRunner();
       await protection.armGuard();
       return send(200, { ready: true });
     } catch (error) {
       return send(400, { error: error.message });
     } finally {
-      protectionChanging--;
+      if (lockAcquired) protectionChanging--;
+      repairingGuardService = false;
     }
   }
   if (req.url === '/proxy') {
@@ -1300,8 +1326,9 @@ const server = http.createServer((req, res) => {
 server.requestTimeout = 120000;
 server.headersTimeout = 10000;
 server.on("error", (error) => { if (error.code !== "EADDRINUSE") console.error(`[repair] ${error.code}: ${error.message}`); });
-export async function startRepairHelper(listenPort = port, { readTimezone = readSystemTimezone, createGuard = createLocalGuard, createTun = createPlatformTun, stopDesktopProcesses = stopClaudeDesktopProcesses, authToken = null, allowedOrigin = null, requireAuthToken = false, onTunDropped } = {}) {
+export async function startRepairHelper(listenPort = port, { readTimezone = readSystemTimezone, createGuard = createLocalGuard, createTun = createPlatformTun, stopDesktopProcesses = stopClaudeDesktopProcesses, repairGuardService = repairWindowsGuardService, authToken = null, allowedOrigin = null, requireAuthToken = false, onTunDropped } = {}) {
   stopDesktop = stopDesktopProcesses;
+  repairGuardServiceRunner = repairGuardService;
   if (typeof authToken === "string" && /^[a-f0-9]{64}$/.test(authToken)) {
     secret = authToken;
   }

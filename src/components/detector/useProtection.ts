@@ -44,6 +44,18 @@ export function useProtection() {
         if (!stickyActionError.current) setError('');
         return;
       }
+      const guardServiceBlocked = Boolean(
+        next.tun?.guardError
+        && (next.tun.guardError.includes('Windows 防误连系统服务') || Boolean(next.tun.guardErrorCode)),
+      );
+      if (!next.enabled && guardServiceBlocked) {
+        // Windows 防误连系统服务尚未就绪或版本已过期时，暂停后台自动 resume，
+        // 避免每 2.5 秒与用户手动「更新/修复防误连服务」抢占后端配置锁；
+        // 服务更新完成后 guardError 清空，下一次刷新将自动接续恢复防护。
+        recovery.current = { needed: true, retryAt: 0, delay: 3000 };
+        if (!stickyActionError.current) setError('');
+        return;
+      }
       if (next.phase === 'idle') recovery.current.needed = true;
       if (!recovery.current.needed || Date.now() < recovery.current.retryAt || (next.testing && !wakePending.current) || ['starting', 'stopping', 'restore_failed'].includes(next.phase)) return;
       mutating.current = true; setBusy(true);
