@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { readWindowsFirewallDrops } from './session-monitor.mjs';
+import { readWindowsFirewallDrops } from './windows-firewall-drops.mjs';
 
 const serviceTool = fileURLToPath(new URL('../runtime/EnvGuardCCGuardService.exe', import.meta.url));
 const serviceUnavailable = 'Windows 防误连系统服务未就绪';
@@ -33,10 +33,40 @@ function connectionFailure(stderr, exitCode, phase = 'request') {
   );
 }
 
+const SERVICE_MAINTENANCE_CODES = new Set([
+  'EGCC_CLIENT_LOW_INTEGRITY',
+  'EGCC_CLIENT_TOKEN',
+  'EGCC_OPEN_SCM',
+  'EGCC_OPEN_SERVICE:1060',
+  'EGCC_OPEN_SERVICE:5',
+  'EGCC_QUERY_SERVICE',
+  'EGCC_SERVICE_STOPPED',
+  'EGCC_SERVICE_OUTDATED',
+  'EGCC_SERVICE_CORRUPT',
+  'EGCC_PIPE_ACCESS',
+  'EGCC_PIPE_IDENTITY',
+]);
+
 export function isWindowsGuardServiceAbsentOrStopped(error) {
   const target = error?.serviceCode || error?.servicePhase ? error : error?.cause;
   return target?.servicePhase === 'handshake'
     && (target?.serviceCode === 'EGCC_OPEN_SERVICE:1060' || target?.serviceCode === 'EGCC_SERVICE_STOPPED');
+}
+
+export function isWindowsGuardServiceMaintenanceError(errorOrMessage, serviceCode = null) {
+  const target = errorOrMessage && typeof errorOrMessage === 'object'
+    ? (errorOrMessage.serviceCode || errorOrMessage.servicePhase ? errorOrMessage : errorOrMessage.cause)
+    : null;
+  const code = serviceCode || target?.serviceCode || null;
+  if (code) {
+    if (SERVICE_MAINTENANCE_CODES.has(code) || SERVICE_MAINTENANCE_CODES.has(String(code).split(':')[0])) {
+      return true;
+    }
+  }
+  const message = typeof errorOrMessage === 'string'
+    ? errorOrMessage
+    : String(errorOrMessage?.message || target?.message || '');
+  return message.includes(serviceUnavailable);
 }
 
 export async function repairWindowsGuardService() {
@@ -174,6 +204,18 @@ export function createWindowsGuardServiceClient({ launch = spawn } = {}) {
         } catch { /* Event logs can still be readable by the desktop user. */ }
       }
       return readWindowsFirewallDrops({ platform: 'win32', sinceMs }).catch(() => []);
+    },
+    async resetSession() {
+      const current = session;
+      if (!current) return;
+      try {
+        await current.ready;
+        await current.request('detach', null, 1500);
+      } catch {
+        /* Old or broken session may already be closed; force close locally. */
+      } finally {
+        current.close();
+      }
     },
     hasSession: () => Boolean(session),
   };

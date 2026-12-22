@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -18,7 +18,8 @@ import {
   runPowerShellScriptViaStdin,
 } from './local-guard.mjs';
 import { createGuardWorkerServer, runGuardServiceSession } from './local-guard-worker.mjs';
-import { createWindowsGuardServiceClient } from './windows-guard-service.mjs';
+import { createWindowsGuardServiceClient, isWindowsGuardServiceMaintenanceError } from './windows-guard-service.mjs';
+import { createProtectionService } from './protection-service.mjs';
 
 const execFileAsync = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -253,6 +254,9 @@ test('GuardService.cs compiles cleanly with .NET Framework csc.exe without synta
     'IsServiceRunning',
     'installedVerified',
     'if (stopping) return;',
+    'ShellExecuteEx',
+    'GetForegroundWindow',
+    'AllowSetForegroundWindow',
   ]) {
     assert.ok(source.includes(symbol), `GuardService.cs missing ${symbol}`);
   }
@@ -649,4 +653,217 @@ test('PowerShell firewall log restore retains backup when saved JSON is empty ar
     });
     assert.equal(existsSync(backupFile), true);
   }
+});
+
+test('build-windows-guard-service minimal payload boots local-guard-worker --service-session without unrelated business scripts', async (t) => {
+  const buildScript = await readFile(path.join(root, 'scripts/build-windows-guard-service.mjs'), 'utf8');
+  const match = buildScript.match(/const files = \[([\s\S]*?)\];/);
+  assert.ok(match, 'files list not found in build-windows-guard-service.mjs');
+  const files = [...match[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+  assert.ok(files.length <= 7, `expected minimal service payload (<=7 files), got ${files.length}: ${files.join(', ')}`);
+  for (const forbidden of [
+    'scripts/session-monitor.mjs',
+    'scripts/local-guard.mjs',
+    'scripts/windows-tun.mjs',
+    'scripts/browser-catalog.mjs',
+    'scripts/guard-sites.mjs',
+    'scripts/timezone-service.mjs',
+    'src/detection/clash-override.mjs',
+  ]) {
+    assert.equal(files.includes(forbidden), false, `guard service payload must not include unrelated module ${forbidden}`);
+  }
+
+  const stage = await mkdtemp(path.join(tmpdir(), 'checkcc-guard-minimal-stage-'));
+  t.after(() => rm(stage, { recursive: true, force: true }));
+  await writeFile(path.join(stage, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
+  for (const rel of files) {
+    if (rel === 'runtime/node.exe') continue;
+    const dst = path.join(stage, rel);
+    await mkdir(path.dirname(dst), { recursive: true });
+    await cp(path.join(root, rel), dst);
+  }
+
+  const reply = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['scripts/local-guard-worker.mjs', '--service-session'], {
+      cwd: stage,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`minimal worker health handshake timed out (stderr=${stderr})`));
+    }, 8000);
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+      const nl = stdout.indexOf('\n');
+      if (nl !== -1) {
+        clearTimeout(timer);
+        const line = stdout.slice(0, nl);
+        child.stdin.end();
+        child.once('close', (code) => {
+          if (code !== 0) reject(new Error(`minimal worker exited with ${code}: ${stderr}`));
+          else resolve(JSON.parse(line));
+        });
+      }
+    });
+    child.once('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.stdin.write(JSON.stringify({ id: 1, method: 'health', params: null }) + '\n');
+  });
+
+  assert.deepEqual(reply, { id: 1, result: { version: 1 } });
+});
+
+test('protection-service exposes guardErrorCode and suppresses automatic checkTun resume while guard service is outdated', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-guard-outdated-backoff-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const outdatedError = Object.assign(
+    new Error('Windows 防误连系统服务未就绪。 已安装的防误连服务版本已过期，请点击「安装或修复防误连服务」更新。'),
+    { serviceCode: 'EGCC_SERVICE_OUTDATED', servicePhase: 'handshake' },
+  );
+  assert.equal(isWindowsGuardServiceMaintenanceError(outdatedError), true);
+
+  let failGuard = true;
+  let tunState = 'ready';
+  const tun = {
+    status: () => ({ state: tunState }),
+    refresh: async () => ({ state: tunState }),
+    subscribe: () => () => {},
+  };
+  const runtime = {
+    load: async () => {},
+    policy: {},
+    enabled: false,
+    clients: new Map(),
+    close: async () => ({ results: [] }),
+    restore: async () => ({ results: [] }),
+  };
+  const browserCloak = {
+    sync: async () => ({ results: [], requestProbe: { state: 'verified' } }),
+    close: async () => {},
+  };
+  const protection = createProtectionService({
+    stateDir: dir,
+    runtime,
+    browserCloak,
+    currentZone: async () => 'UTC',
+    setZone: async () => 'UTC',
+    detectExit: async () => ({ primary: { ip: '1.2.3.4', countryCode: 'US', timezone: 'America/New_York' }, consistentCountry: true }),
+    localGuard: {
+      engage: async () => { if (failGuard) throw outdatedError; },
+      release: async () => {},
+      isEnabled: () => true,
+      getLockOnExit: () => true,
+    },
+    tun,
+    platform: 'win32',
+    gatewayRequest: async () => ({ cloak: { enabled: false }, runId: 'run-1', running: false, state: 'passed' }),
+  });
+
+  await assert.rejects(() => protection.armGuard(), /版本已过期/);
+  const report = protection.report();
+  assert.equal(report.tun.guardErrorCode, 'EGCC_SERVICE_OUTDATED');
+  assert.match(report.tun.guardError, /版本已过期/);
+
+  // Simulate persisted desiredEnabled=true with TUN ready after update
+  await protection.savePreference(true);
+  let recoveryCalls = 0;
+  await protection.checkTun(async (resume) => {
+    recoveryCalls += 1;
+    return resume();
+  });
+  assert.equal(recoveryCalls, 0, 'checkTun must not auto-resume while Windows guard service is outdated');
+
+  // After service repair succeeds, guardError & guardErrorCode clear cleanly
+  failGuard = false;
+  await protection.armGuard();
+  assert.equal(protection.report().tun.guardError, null);
+  assert.equal(protection.report().tun.guardErrorCode, null);
+});
+
+test('POST /local-guard/service preempts in-flight idle recovery lock instead of returning 409, and rejects duplicate/active requests clearly', { skip: process.platform !== 'win32', timeout: 30000 }, async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'checkcc-repair-service-preempt-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(path.join(dir, 'protection-preference.json'), JSON.stringify({ enabled: true, monitoring: true, intervalMs: 60000 }), 'utf8');
+
+  const script = `
+    import { startRepairHelper } from ${JSON.stringify(new URL('./local-repair.mjs', import.meta.url).href)};
+    const outdatedError = Object.assign(
+      new Error('Windows 防误连系统服务未就绪。 已安装的防误连服务版本已过期，请点击「安装或修复防误连服务」更新。'),
+      { serviceCode: 'EGCC_SERVICE_OUTDATED', servicePhase: 'handshake' },
+    );
+    let repaired = false;
+    let resetCalls = 0;
+    let repairCalls = 0;
+    let releaseRepair = null;
+    const repairStarted = new Promise(resolve => { globalThis.__onRepairStart = resolve; });
+    const helper = await startRepairHelper(0, {
+      readTimezone: async () => 'UTC',
+      createTun: () => ({
+        status: () => ({ state: 'ready' }),
+        refresh: async () => ({ state: 'ready' }),
+        subscribe: () => () => {},
+      }),
+      createGuard: () => ({
+        engage: async () => { if (!repaired) throw outdatedError; },
+        release: async () => {},
+        inspect: async () => ({ enabled: true, active: repaired }),
+        inspectHostsHealth: async () => ({ path: 'hosts', exists: true, hasGuardBlock: repaired, hasResidualBlock: false, readOnly: false }),
+        resetWindowsSession: async () => { resetCalls += 1; },
+        shutdown: async () => {},
+        isEnabled: () => true,
+        getLockOnExit: () => true,
+      }),
+      repairGuardService: async () => {
+        repairCalls += 1;
+        globalThis.__onRepairStart();
+        await new Promise(resolve => { releaseRepair = resolve; });
+        repaired = true;
+      },
+    });
+    const origin = 'http://localhost:3000';
+    const sessionRes = await fetch(helper.url + '/session', { headers: { Origin: origin, 'X-CheckCC-Client': 'repair-ui' } });
+    const session = await sessionRes.json();
+    const headers = { Origin: origin, 'X-CheckCC-Client': 'repair-ui', 'X-CheckCC-Token': session.token, 'Content-Type': 'application/json' };
+
+    // Fire an in-flight resume (which holds protectionChanging) and simultaneously invoke /local-guard/service
+    const resumeReq = fetch(helper.url + '/protection', { method: 'POST', headers, body: JSON.stringify({ action: 'resume', background: true }) }).then(async r => ({ status: r.status, body: await r.json() }));
+    const repairReq = fetch(helper.url + '/local-guard/service', { method: 'POST', headers, body: '{}' }).then(async r => ({ status: r.status, body: await r.json() }));
+    await repairStarted;
+    // Duplicate click while repair is running returns specific 409 message
+    const dupRes = await fetch(helper.url + '/local-guard/service', { method: 'POST', headers, body: '{}' });
+    const dup = { status: dupRes.status, body: await dupRes.json() };
+    releaseRepair();
+    const [resumeResult, repairResult] = await Promise.all([resumeReq, repairReq]);
+    const afterRes = await fetch(helper.url + '/protection', { headers: { Origin: origin, 'X-CheckCC-Client': 'repair-ui' } });
+    const after = await afterRes.json();
+    console.log(JSON.stringify({ resetCalls, repairCalls, resumeResult, repairResult, dup, afterGuardError: after.tun?.guardError ?? null, afterGuardErrorCode: after.tun?.guardErrorCode ?? null }));
+    helper.server.closeAllConnections?.();
+    await new Promise(resolve => helper.server.close(resolve));
+    process.exit(0);
+  `;
+
+  const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: root,
+    env: { ...process.env, CHECKCC_STATE_DIR: dir },
+    windowsHide: true,
+    timeout: 25000,
+  });
+  const result = JSON.parse(stdout.trim().split(/\r?\n/).at(-1));
+  assert.equal(result.repairResult.status, 200, `expected 200 repair result, got ${JSON.stringify(result.repairResult)}`);
+  assert.equal(result.repairResult.body.ready, true);
+  assert.equal(result.resetCalls, 1);
+  assert.equal(result.repairCalls, 1);
+  assert.equal(result.dup.status, 409);
+  assert.match(result.dup.body.error, /正在更新或修复中/);
+  assert.equal(result.afterGuardError, null);
+  assert.equal(result.afterGuardErrorCode, null);
 });

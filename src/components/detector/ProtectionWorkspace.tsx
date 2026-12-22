@@ -76,12 +76,15 @@ function TunAlert({ tun, hostsHealth, busy, text, onEnable, onRepairHosts, onRep
   const [copiedPath, setCopiedPath] = useState(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [failure, setFailure] = useState('');
-  const needsGuardService = tun.guardError?.includes('Windows 防误连系统服务');
+  const needsGuardService = Boolean(tun.guardError?.includes('Windows 防误连系统服务') || tun.guardErrorCode);
   useEffect(() => () => {
     if (copyTimer.current) clearTimeout(copyTimer.current);
   }, []);
   const checking = tun.state === 'checking';
   const guardMsg = tun.guardError || '';
+  const isGuardServiceOutdated = Boolean(
+    needsGuardService && (tun.guardErrorCode === 'EGCC_SERVICE_OUTDATED' || guardMsg.includes('版本已过期')),
+  );
   const isSecuritySoftware = hostsHealth?.lockReason === 'security_software'
     || hostsHealth?.errorCode === 'HOSTS_LOCKED_BY_SECURITY_SOFTWARE'
     || (/\bhosts\b|写入\s*hosts/i.test(guardMsg) && /HOSTS_LOCKED_BY_SECURITY_SOFTWARE|写入\s*hosts\s*失败.*(?:被安全软件锁定|拒绝访问|Access(?: is)? Denied)|EACCES|EPERM/i.test(guardMsg));
@@ -90,15 +93,20 @@ function TunAlert({ tun, hostsHealth, busy, text, onEnable, onRepairHosts, onRep
   const canRepairHosts = Boolean(onRepairHosts && (hasResidualHosts || hasReadError || isSecuritySoftware || /\bhosts\b|写入\s*hosts/i.test(guardMsg)));
   const hostsPath = hostsHealth?.path || 'C:\\Windows\\System32\\drivers\\etc\\hosts';
   const title = enabling ? text('正在开启虚拟网卡并复检', 'Enabling TUN and checking routes')
-    : repairing ? text('正在修复 hosts 与防火墙状态', 'Repairing hosts and firewall state')
-      : checking ? text('正在检查虚拟网卡路由', 'Checking TUN routing')
-        : isSecuritySoftware ? text('hosts 写入被安全软件或系统权限阻止', 'hosts write blocked by security software or permissions')
-          : tun.guardError ? text('本地防误连拦截未完整生效', 'Local blocking is incomplete')
-            : hasResidualHosts ? text('检测到 hosts 存在残留或重复拦截规则', 'Leftover or duplicate EnvGuardCC rules detected in hosts')
-              : hasReadError ? text('无法读取 hosts 文件状态', 'Unable to inspect hosts file')
-                : tun.state === 'missing' ? text('虚拟网卡未开启或尚未接管路由', 'TUN is off or does not have an active route')
-                : tun.state === 'error' ? text('无法确认虚拟网卡路由', 'Could not verify TUN routing')
-                  : text('本地防误连拦截未完整生效', 'Local blocking is incomplete');
+    : repairing && needsGuardService
+      ? (isGuardServiceOutdated
+          ? text('正在更新防误连系统服务', 'Updating Windows guard service')
+          : text('正在安装或修复防误连系统服务', 'Installing or repairing Windows guard service'))
+      : repairing ? text('正在修复 hosts 与防火墙状态', 'Repairing hosts and firewall state')
+        : checking ? text('正在检查虚拟网卡路由', 'Checking TUN routing')
+          : isSecuritySoftware ? text('hosts 写入被安全软件或系统权限阻止', 'hosts write blocked by security software or permissions')
+            : isGuardServiceOutdated ? text('检测到新版本，需同步更新防误连服务', 'New version detected — update guard service')
+              : tun.guardError ? text('本地防误连拦截未完整生效', 'Local blocking is incomplete')
+                : hasResidualHosts ? text('检测到 hosts 存在残留或重复拦截规则', 'Leftover or duplicate EnvGuardCC rules detected in hosts')
+                  : hasReadError ? text('无法读取 hosts 文件状态', 'Unable to inspect hosts file')
+                    : tun.state === 'missing' ? text('虚拟网卡未开启或尚未接管路由', 'TUN is off or does not have an active route')
+                    : tun.state === 'error' ? text('无法确认虚拟网卡路由', 'Could not verify TUN routing')
+                      : text('本地防误连拦截未完整生效', 'Local blocking is incomplete');
   const enable = async () => {
     setFailure('');
     setEnabling(true);
@@ -134,35 +142,47 @@ function TunAlert({ tun, hostsHealth, busy, text, onEnable, onRepairHosts, onRep
     }
   };
   const showTunEnable = !checking && tun.state !== 'ready';
-  const tone = checking || enabling || repairing ? 'info' : 'error';
+  const tone = checking || enabling || repairing ? 'info' : (isGuardServiceOutdated && !failure) ? 'warning' : 'error';
   return <div className="workspace-notices" data-tone={tone}>
     <div className="workspace-alert workspace-tun-alert" data-tone={tone}>
       <p role={tone === 'info' ? 'status' : 'alert'}>
         <strong>{title}</strong><br />
-        {isSecuritySoftware
+        {repairing && needsGuardService
           ? text(
-              `${guardMsg || '写入 hosts 被安全软件（如火绒/360）拦截。'} 请在安全软件中放行修改或在可信区添加路径后点击重试（${hostsPath}）。`,
-              `${guardMsg || 'Modifying hosts was blocked by security software.'} Allow the change in your security software and retry (${hostsPath}).`,
+              '请留意并确认弹出的 Windows 管理员授权（UAC）窗口；如果弹窗未出现在最前，请点击任务栏闪烁的盾牌图标。',
+              'Confirm the Windows Administrator (UAC) prompt. If it is behind other windows, check the flashing shield icon on your taskbar.',
             )
-          : tun.guardError
-            ? text(`本机拦截设置失败：${tun.guardError}`, `Local blocking could not be configured: ${tun.guardError}`)
-            : hasResidualHosts
+          : isSecuritySoftware
+            ? text(
+                `${guardMsg || '写入 hosts 被安全软件（如火绒/360）拦截。'} 请在安全软件中放行修改或在可信区添加路径后点击重试（${hostsPath}）。`,
+                `${guardMsg || 'Modifying hosts was blocked by security software.'} Allow the change in your security software and retry (${hostsPath}).`,
+              )
+            : isGuardServiceOutdated
               ? text(
-                  `检测到 ${hostsPath} 仍残留或重复存在 EnvGuardCC 拦截条目${hostsHealth?.readOnly ? '且文件为只读属性' : ''}，可能影响正常访问或配置同步。`,
-                  `Leftover or duplicate EnvGuardCC entries remain in ${hostsPath}${hostsHealth?.readOnly ? ' (read-only)' : ''}.`,
+                  '当前已安装的 Windows 防误连系统服务仍为旧版本。点击右侧按钮并确认一次管理员授权即可完成同步，更新后将自动恢复防护状态。',
+                  'The installed Windows guard service is from an older version. Click the button on the right and approve one administrator prompt to sync it; protection will resume automatically afterward.',
                 )
-              : hasReadError
-                ? text(
-                    `无法读取 ${hostsPath}（${hostsHealth?.readError}），请检查安全软件拦截或权限后重试修复。`,
-                    `Failed to read ${hostsPath} (${hostsHealth?.readError}). Check permissions or security software and retry repair.`,
-                  )
-              : text('Claude 等受保护站点需要虚拟网卡和环境防护同时开启。', 'Protected sites such as Claude require both TUN and environment protection.')}
+              : tun.guardError
+                ? text(`本机拦截设置失败：${tun.guardError}`, `Local blocking could not be configured: ${tun.guardError}`)
+                : hasResidualHosts
+                  ? text(
+                      `检测到 ${hostsPath} 仍残留或重复存在 EnvGuardCC 拦截条目${hostsHealth?.readOnly ? '且文件为只读属性' : ''}，可能影响正常访问或配置同步。`,
+                      `Leftover or duplicate EnvGuardCC entries remain in ${hostsPath}${hostsHealth?.readOnly ? ' (read-only)' : ''}.`,
+                    )
+                  : hasReadError
+                    ? text(
+                        `无法读取 ${hostsPath}（${hostsHealth?.readError}），请检查安全软件拦截或权限后重试修复。`,
+                        `Failed to read ${hostsPath} (${hostsHealth?.readError}). Check permissions or security software and retry repair.`,
+                      )
+                  : text('Claude 等受保护站点需要虚拟网卡和环境防护同时开启。', 'Protected sites such as Claude require both TUN and environment protection.')}
         {!tun.guardError && !hasResidualHosts && !hasReadError && tun.state === 'error' && tun.error && <><br />{text(`诊断详情：${tun.error}`, `Details: ${tun.error}`)}</>}
         {failure && failure !== tun.guardError && <><br />{failure}</>}
       </p>
       {(needsGuardService || canRepairHosts || showTunEnable) && <div className="workspace-proxy-actions" style={{ margin: 0 }}>
         {needsGuardService && <button type="button" className="workspace-alert__action" disabled={busy || repairing} aria-busy={repairing} onClick={() => void repairService()}>
-          {repairing ? text('等待授权并检查服务…', 'Waiting for approval and checking the service…') : text('安装或修复防误连服务', 'Install or repair guard service')}
+          {repairing
+            ? (isGuardServiceOutdated ? text('等待管理员授权并更新服务…', 'Waiting for approval and updating…') : text('等待授权并检查服务…', 'Waiting for approval and checking the service…'))
+            : (isGuardServiceOutdated ? text('更新防误连服务', 'Update guard service') : text('安装或修复防误连服务', 'Install or repair guard service'))}
         </button>}
         {!needsGuardService && canRepairHosts && <button type="button" className="workspace-alert__action" disabled={busy || repairing} aria-busy={repairing} onClick={() => void repairHosts()}>
           {repairing ? text('正在修复 hosts…', 'Repairing hosts…') : isSecuritySoftware ? text('放行后重试修复', 'Retry Hosts Repair') : text('一键修复 hosts', 'Repair hosts')}

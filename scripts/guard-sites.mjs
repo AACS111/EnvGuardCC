@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { DEFAULT_CLAUDE_GUARD_HOSTS_DOMAINS } from './local-guard-core.mjs';
 
 export const MAX_CUSTOM_DOMAINS = 200;
 
@@ -28,26 +29,7 @@ export const GUARD_SITE_PRESETS = Object.freeze([
       'claudeusercontent.com',
       'claudemcpcontent.com',
     ]),
-    hostsDomains: Object.freeze([
-      'claude.ai',
-      'www.claude.ai',
-      'assets.claude.ai',
-      'downloads.claude.ai',
-      'claude.com',
-      'www.claude.com',
-      'a.claude.com',
-      'anthropic.com',
-      'www.anthropic.com',
-      'api.anthropic.com',
-      'console.anthropic.com',
-      'auth.anthropic.com',
-      'statsig.anthropic.com',
-      's-cdn.anthropic.com',
-      'assets-proxy.anthropic.com',
-      'bridge.claudeusercontent.com',
-      'www.claudeusercontent.com',
-      'o1158394.ingest.us.sentry.io',
-    ]),
+    hostsDomains: DEFAULT_CLAUDE_GUARD_HOSTS_DOMAINS,
   }),
   Object.freeze({
     id: 'openai',

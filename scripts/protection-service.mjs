@@ -17,6 +17,7 @@ import {
   updateExitPolicySettings,
 } from './exit-policy-store.mjs';
 import { setTimeout as pause } from 'node:timers/promises';
+import { isWindowsGuardServiceMaintenanceError } from './windows-guard-service.mjs';
 const regions = JSON.parse(await readFile(new URL('../src/detection/region-data.json', import.meta.url), 'utf8'));
 const { COUNTRY_LANGUAGES, COUNTRY_TIMEZONES, FALLBACK_COUNTRY_NAMES, WINDOWS_ZONES } = regions;
 
@@ -75,11 +76,16 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   const policyFile = path.join(stateDir, 'environment-policy.json');
   let browserIssues = [];
   let guardError = null;
+  let guardErrorCode = null;
   let guardErrorVersion = 0;
-  const setGuardError = (nextError) => {
+  const setGuardError = (nextError, nextCode = null) => {
     guardError = nextError;
+    guardErrorCode = nextError ? (nextCode || null) : null;
     guardErrorVersion++;
   };
+  const isGuardServiceUnavailable = () => Boolean(
+    guardError && isWindowsGuardServiceMaintenanceError(guardError, guardErrorCode),
+  );
   let guardPending = true;
   let guardArmed = false;
   let circuitBreakActive = false;
@@ -121,7 +127,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       }
     } catch (error) {
       if (myReleaseEpoch === releaseEpoch) {
-        setGuardError(error.message);
+        setGuardError(error.message, error?.serviceCode ?? error?.cause?.serviceCode ?? null);
       }
       throw new Error('本地防误连放行失败：' + error.message, { cause: error });
     }
@@ -158,7 +164,9 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
         if (myReleaseEpoch === releaseEpoch) setGuardError(null);
         return { skipped: !applied };
       } catch (error) {
-        if (myReleaseEpoch === releaseEpoch) setGuardError(error.message);
+        if (myReleaseEpoch === releaseEpoch) {
+          setGuardError(error.message, error?.serviceCode ?? error?.cause?.serviceCode ?? null);
+        }
         throw error;
       } finally {
         if (engagePromise === current) {
@@ -174,7 +182,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   const browserErrors = report => [...report.results.filter(result => result.state !== "verified").map(result => result.detail), ...(report.requestProbe?.state !== "verified" && !report.requestProbe?.skippedNoLocalTab ? [report.requestProbe?.detail || "浏览器实际请求尚未验证。"] : [])];
   const session = new ProtectionSession({
     stateDir, canTest,
-    tunStatus: tun && (() => ({ ...tun.status(), guardError, guardPending, guardArmed, sleepSuspended, displayOff, powerTransition: isPowerTransition() })),
+    tunStatus: tun && (() => ({ ...tun.status(), guardError, guardErrorCode, guardPending, guardArmed, sleepSuspended, displayOff, powerTransition: isPowerTransition() })),
     beforeActivate: async () => {
       if (session.isCircuitBreakActive()) {
         throw new Error('当前处于出口硬熔断锁定状态，请先切回合规节点并确认出口锚点后再放行。');
@@ -591,6 +599,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
       }
       if (stopped || tun.status().state !== 'ready') return;
       if (tunnelRecoveryVersion !== session.intentVersion || !session.desiredEnabled ||
+          isGuardServiceUnavailable() ||
           (session.state.phase !== 'idle' && !sleepSuspended) || session.operationCount || !session.canTest()) return;
       const resumed = await recoveryRunner(() => session.resume(session.origin, { background: true }));
       if (resumed.enabled && resumed.testState !== 'failed') {
@@ -809,6 +818,7 @@ export function createProtectionService({ stateDir, runtime, browserCloak, curre
   session.clearGuardError = (expectedVersion = null) => {
     if (expectedVersion === null || expectedVersion === guardErrorVersion) {
       guardError = null;
+      guardErrorCode = null;
       guardErrorVersion++;
     }
   };

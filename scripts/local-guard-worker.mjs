@@ -7,8 +7,8 @@ import { chmod, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { applyHostsBlock, buildWindowsFirewallRules, GUARD_END_MARKER, GUARD_START_MARKER, stripHostsBlock, hasHostsBlock, runPowerShellScriptViaStdin } from './local-guard.mjs';
-import { readWindowsFirewallDrops } from './session-monitor.mjs';
+import { applyHostsBlock, buildWindowsFirewallRules, GUARD_END_MARKER, GUARD_START_MARKER, stripHostsBlock, hasHostsBlock, runPowerShellScriptViaStdin } from './local-guard-core.mjs';
+import { readWindowsFirewallDrops } from './windows-firewall-drops.mjs';
 import { windowsSystemExecutable } from './windows-timezone.mjs';
 
 const execFileAsync = promisify(execFile);

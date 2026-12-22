@@ -56,6 +56,44 @@ internal sealed class GuardService : ServiceBase
         public bool bInheritHandle;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ShellExecuteInfo
+    {
+        public int cbSize;
+        public uint fMask;
+        public IntPtr hwnd;
+        public string lpVerb;
+        public string lpFile;
+        public string lpParameters;
+        public string lpDirectory;
+        public int nShow;
+        public IntPtr hInstApp;
+        public IntPtr lpIDList;
+        public string lpClass;
+        public IntPtr hkeyClass;
+        public uint dwHotKey;
+        public IntPtr hIconOrMonitor;
+        public IntPtr hProcess;
+    }
+
+    private const uint SeeMaskNoCloseProcess = 0x00000040u;
+    private const uint InfiniteTimeout = 0xFFFFFFFFu;
+    private const uint AsfwAny = 0xFFFFFFFFu;
+    private const int SwHide = 0;
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(uint processId);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool ShellExecuteEx(ref ShellExecuteInfo info);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(IntPtr handle, out uint exitCode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafePipeHandle CreateNamedPipe(
         string lpName,
@@ -145,15 +183,32 @@ internal sealed class GuardService : ServiceBase
     {
         if (new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(AdminSid))
             return Main(args.Split(' '));
-        using (Process process = Process.Start(new ProcessStartInfo(Image, args)
+        try { AllowSetForegroundWindow(AsfwAny); } catch (Exception) { }
+        ShellExecuteInfo info = new ShellExecuteInfo
         {
-            WorkingDirectory = SystemDirectory,
-            UseShellExecute = true,
-            Verb = "runas",
-        }))
+            cbSize = Marshal.SizeOf(typeof(ShellExecuteInfo)),
+            fMask = SeeMaskNoCloseProcess,
+            hwnd = GetForegroundWindow(),
+            lpVerb = "runas",
+            lpFile = Image,
+            lpParameters = args,
+            lpDirectory = SystemDirectory,
+            nShow = SwHide,
+        };
+        if (!ShellExecuteEx(ref info))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (info.hProcess == IntPtr.Zero) return 0;
+        try
         {
-            process.WaitForExit();
-            return process.ExitCode;
+            WaitForSingleObject(info.hProcess, InfiniteTimeout);
+            uint exitCode;
+            if (!GetExitCodeProcess(info.hProcess, out exitCode))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            return unchecked((int)exitCode);
+        }
+        finally
+        {
+            CloseHandle(info.hProcess);
         }
     }
 
