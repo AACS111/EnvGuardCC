@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -410,9 +411,16 @@ export function scrubAnthropicMessagesPayload(rawBody, { keepIcc = true } = {}) 
   return stats;
 }
 
+function macPasteboardExpr(pasteboardName) {
+  return pasteboardName
+    ? `$.NSPasteboard.pasteboardWithName(${JSON.stringify(pasteboardName)})`
+    : "$.NSPasteboard.generalPasteboard";
+}
+
 export async function writeClipboardPng(pngBuffer, {
   platform = process.platform,
   run = execFileAsync,
+  pasteboardName = null,
 } = {}) {
   const id = randomUUID();
   const outFile = path.join(tmpdir(), `envguard-clip-out-${id}.png`);
@@ -439,12 +447,15 @@ export async function writeClipboardPng(pngBuffer, {
     }
     if (platform === "darwin") {
       const writeJxa = [
-        "ObjC.import('AppKit');",
-        "const pb = $.NSPasteboard.generalPasteboard;",
-        `const data = $.NSData.dataWithContentsOfFile(${JSON.stringify(outFile)});`,
-        "pb.clearContents;",
-        "pb.setDataForType(data, $.NSPasteboardTypePNG);",
-        "console.log('WRITTEN');",
+        "(() => {",
+        "  ObjC.import('AppKit');",
+        `  const pb = ${macPasteboardExpr(pasteboardName)};`,
+        `  const data = $.NSData.dataWithContentsOfFile(${JSON.stringify(outFile)});`,
+        "  if (!data || data.isNil()) { throw new Error('READ_FAILED'); }",
+        "  pb.clearContents;",
+        "  if (!pb.setDataForType(data, $.NSPasteboardTypePNG)) { throw new Error('WRITE_FAILED'); }",
+        "  return 'WRITTEN';",
+        "})();",
       ].join("\n");
       await run("/usr/bin/osascript", ["-l", "JavaScript", "-e", writeJxa], { timeout: 10000 });
       return true;
@@ -458,6 +469,7 @@ export async function writeClipboardPng(pngBuffer, {
 export async function scrubClipboardImage({
   platform = process.platform,
   run = execFileAsync,
+  pasteboardName = null,
 } = {}) {
   const id = randomUUID();
   const inFile = path.join(tmpdir(), `envguard-clip-in-${id}.png`);
@@ -514,13 +526,13 @@ export async function scrubClipboardImage({
 
     if (platform === "darwin") {
       const readJxa = [
-        "ObjC.import('AppKit');",
-        "const pb = $.NSPasteboard.generalPasteboard;",
-        "const png = pb.dataForType($.NSPasteboardTypePNG);",
-        "if (!png || png.isNil()) { console.log('NO_IMAGE'); } else {",
-        `  png.writeToFileAtomically(${JSON.stringify(inFile)}, true);`,
-        "  console.log('SAVED');",
-        "}",
+        "(() => {",
+        "  ObjC.import('AppKit');",
+        `  const pb = ${macPasteboardExpr(pasteboardName)};`,
+        "  const png = pb.dataForType($.NSPasteboardTypePNG);",
+        "  if (!png || png.isNil()) { return 'NO_IMAGE'; }",
+        `  return png.writeToFileAtomically(${JSON.stringify(inFile)}, true) ? 'SAVED' : 'WRITE_FAILED';`,
+        "})();",
       ].join("\n");
       const { stdout } = await run("/usr/bin/osascript", ["-l", "JavaScript", "-e", readJxa], { timeout: 10000 });
       if (!String(stdout || "").includes("SAVED")) {
@@ -528,7 +540,7 @@ export async function scrubClipboardImage({
       }
       const rawBuffer = await readFile(inFile);
       const result = scrubPng(rawBuffer);
-      await writeClipboardPng(result.cleanBuffer, { platform, run });
+      await writeClipboardPng(result.cleanBuffer, { platform, run, pasteboardName });
       return {
         ok: true,
         hasImage: true,
@@ -595,7 +607,7 @@ function sha256(buffer) {
 /**
  * 后台系统剪贴板静默自动清洗器：
  * - Windows：单常驻 PowerShell 进程通过 GetClipboardSequenceNumber() 零开销检测变化，仅当剪贴板为纯图片且存在元数据块时清洗并写回。
- * - macOS：通过 NSPasteboard changeCount 检测变化，仅当为纯 PNG 图片且存在元数据块时清洗并写回。
+ * - macOS：单常驻 osascript (JXA) 进程通过 NSPasteboard changeCount 检测变化，仅当为纯 PNG 图片且存在元数据块时清洗并写回，避免每秒冷启动子进程引发 WindowServer 端口泄漏。
  * - 绝不触碰纯文本、HTML 或文件复制列表；使用内容哈希防死循环。
  */
 export function createClipboardAutoScrubber({
@@ -603,7 +615,9 @@ export function createClipboardAutoScrubber({
   platform = process.platform,
   intervalMs = 1000,
   run = execFileAsync,
-  writeClean = (buffer) => writeClipboardPng(buffer, { platform, run }),
+  spawnProcess = spawn,
+  pasteboardName = null,
+  writeClean = (buffer) => writeClipboardPng(buffer, { platform, run, pasteboardName }),
   customWatcher = null,
 } = {}) {
   const supported = platform === "win32" || platform === "darwin" || typeof customWatcher === "function";
@@ -712,7 +726,7 @@ export function createClipboardAutoScrubber({
       "}",
     ].join("\n");
 
-    const child = spawn(psExe, ["-NoProfile", "-NonInteractive", "-STA", "-Command", script], {
+    const child = spawnProcess(psExe, ["-NoProfile", "-NonInteractive", "-STA", "-Command", script], {
       windowsHide: true,
       stdio: ["ignore", "pipe", "ignore"],
     });
@@ -753,54 +767,108 @@ export function createClipboardAutoScrubber({
   }
 
   function startMacWatcher(generation) {
-    let lastCount = null;
-    let busy = false;
-    const pollMs = Math.max(800, Number(intervalMs) || 3000);
-    const timer = setInterval(() => {
-      if (busy || !active || generation !== watcherGeneration) return;
-      busy = true;
-      void (async () => {
-        const tmpFile = path.join(tmpdir(), `envguard-mac-clip-${randomUUID()}.png`);
-        try {
-          const jxa = [
-            "ObjC.import('AppKit');",
-            "const pb = $.NSPasteboard.generalPasteboard;",
-            "const count = pb.changeCount;",
-            `const prev = ${lastCount === null ? -1 : lastCount};`,
-            "if (count === prev) { console.log('SAME:' + count); } else {",
-            "  const hasText = pb.stringForType($.NSPasteboardTypeString);",
-            "  const hasFile = pb.stringForType($.NSPasteboardTypeFileURL);",
-            "  const png = pb.dataForType($.NSPasteboardTypePNG);",
-            "  if ((hasText && !hasText.isNil()) || (hasFile && !hasFile.isNil()) || !png || png.isNil()) {",
-            "    console.log('SKIP:' + count);",
-            "  } else {",
-            `    png.writeToFileAtomically(${JSON.stringify(tmpFile)}, true);`,
-            "    console.log('SAVED:' + count);",
-            "  }",
-            "}",
-          ].join("\n");
-          const { stdout } = await run("/usr/bin/osascript", ["-l", "JavaScript", "-e", jxa], { timeout: 6000 });
-          const out = String(stdout || "").trim();
-          const sep = out.indexOf(":");
-          if (sep > 0) {
-            const tag = out.slice(0, sep);
-            const nextCount = Number(out.slice(sep + 1));
-            if (Number.isFinite(nextCount)) lastCount = nextCount;
-            if (tag === "SAVED" && generation === watcherGeneration) {
-              const raw = await readFile(tmpFile);
-              await enqueuePng(raw, generation);
-            }
+    const pollMs = Math.max(400, Number(intervalMs) || 1000);
+    const pollSec = (pollMs / 1000).toFixed(3);
+    const watchDir = path.join(tmpdir(), `envguard-mac-clipwatch-${randomUUID()}`);
+    mkdirSync(watchDir, { recursive: true, mode: 0o700 });
+    const script = [
+      "ObjC.import('AppKit');",
+      "ObjC.import('Foundation');",
+      "ObjC.import('unistd');",
+      "ObjC.import('signal');",
+      "const stdout = $.NSFileHandle.fileHandleWithStandardOutput;",
+      "function writeLine(str) {",
+      "  try {",
+      "    const data = $(String(str) + '\\n').dataUsingEncoding($.NSUTF8StringEncoding);",
+      "    if (!data || data.isNil()) return false;",
+      "    stdout.writeData(data);",
+      "    return true;",
+      "  } catch (e) {",
+      "    return false;",
+      "  }",
+      "}",
+      `const pb = ${macPasteboardExpr(pasteboardName)};`,
+      `const watchDir = ${JSON.stringify(watchDir)};`,
+      `const parentPid = ${process.pid};`,
+      "let ticks = 0;",
+      "let seq = 0;",
+      "let lastCount = String(pb.changeCount);",
+      "while (true) {",
+      `  $.NSThread.sleepForTimeInterval(${pollSec});`,
+      "  ticks++;",
+      "  if ((ticks % 5) === 0) {",
+      "    if (Number($.getppid()) !== parentPid || Number($.kill(parentPid, 0)) !== 0) break;",
+      "  }",
+      "  try {",
+      "    const count = String(pb.changeCount);",
+      "    if (count === lastCount) continue;",
+      "    lastCount = count;",
+      "    const types = pb.types;",
+      "    if (!types || types.isNil()) continue;",
+      "    if (types.containsObject($.NSPasteboardTypeString) || types.containsObject($.NSPasteboardTypeFileURL)) continue;",
+      "    if (!types.containsObject($.NSPasteboardTypePNG)) continue;",
+      "    const png = pb.dataForType($.NSPasteboardTypePNG);",
+      "    if (!png || png.isNil()) continue;",
+      "    seq++;",
+      "    const outPath = watchDir + '/clip-' + seq + '.png';",
+      "    if (png.writeToFileAtomically(outPath, true)) {",
+      "      if (!writeLine(outPath)) break;",
+      "    }",
+      "  } catch (e) {}",
+      "}",
+    ].join("\n");
+
+    let child;
+    try {
+      child = spawnProcess("/usr/bin/osascript", ["-l", "JavaScript", "-e", script], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      void rm(watchDir, { recursive: true, force: true }).catch(() => {});
+      throw error;
+    }
+    let buffer = "";
+    let stderrTail = "";
+    child.stderr?.on("data", (chunk) => {
+      stderrTail = `${stderrTail}${chunk.toString("utf8")}`.slice(-2048);
+    });
+    child.stdout?.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const filePath = line.trim();
+        if (!filePath || path.dirname(filePath) !== watchDir) continue;
+        void (async () => {
+          try {
+            if (generation !== watcherGeneration) return;
+            const raw = await readFile(filePath);
+            await enqueuePng(raw, generation);
+          } catch {
+            // ignore transient file errors
+          } finally {
+            await rm(filePath, { force: true }).catch(() => {});
           }
-        } catch (error) {
-          lastError = error instanceof Error ? error.message : String(error);
-        } finally {
-          await rm(tmpFile, { force: true }).catch(() => {});
-          busy = false;
-        }
-      })();
-    }, pollMs);
-    timer.unref();
-    return () => clearInterval(timer);
+        })();
+      }
+    });
+    child.on("error", (error) => {
+      if (generation !== watcherGeneration) return;
+      lastError = error.message;
+      active = false;
+    });
+    child.on("exit", (code) => {
+      void rm(watchDir, { recursive: true, force: true }).catch(() => {});
+      if (generation !== watcherGeneration) return;
+      if (code && code !== 0 && !lastError) {
+        lastError = stderrTail.trim() || `macOS 剪贴板监听进程异常退出 (code ${code})。`;
+      }
+      active = false;
+    });
+    return () => {
+      try { child.kill(); } catch { /* ignore */ }
+      void rm(watchDir, { recursive: true, force: true }).catch(() => {});
+    };
   }
 
   function start() {
@@ -808,12 +876,17 @@ export function createClipboardAutoScrubber({
     const generation = ++watcherGeneration;
     active = true;
     lastError = null;
-    if (typeof customWatcher === "function") {
-      stopHandle = customWatcher((rawBuffer) => enqueuePng(rawBuffer, generation));
-    } else if (platform === "win32") {
-      stopHandle = startWindowsWatcher(generation);
-    } else if (platform === "darwin") {
-      stopHandle = startMacWatcher(generation);
+    try {
+      if (typeof customWatcher === "function") {
+        stopHandle = customWatcher((rawBuffer) => enqueuePng(rawBuffer, generation));
+      } else if (platform === "win32") {
+        stopHandle = startWindowsWatcher(generation);
+      } else if (platform === "darwin") {
+        stopHandle = startMacWatcher(generation);
+      }
+    } catch (error) {
+      active = false;
+      lastError = error instanceof Error ? error.message : String(error);
     }
   }
 
