@@ -8,6 +8,7 @@ export type ClashTargetGroupValidation =
 
 export type ClashOverrideRulesResult = {
   targetGroup: string;
+  hardenDns: boolean;
   domains: string[];
   quicRules: string[];
   routeRules: string[];
@@ -25,4 +26,5 @@ export function normalizeClashTargetGroup(value: unknown): string;
 
 export function buildClashOverrideRules(options?: {
   targetGroup?: unknown;
+  hardenDns?: boolean;
 }): ClashOverrideRulesResult;

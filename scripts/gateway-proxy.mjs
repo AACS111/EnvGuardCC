@@ -1,7 +1,7 @@
 import http from "node:http";
 import https from "node:https";
 import tls from "node:tls";
-import { isIP } from "node:net";
+import net, { isIP } from "node:net";
 import { execFileSync } from "node:child_process";
 import { maskProxySettings, proxyAddress, readProxySettings } from './proxy-settings.mjs';
 import { connectSocksProxy } from './socks-proxy.mjs';
@@ -139,6 +139,129 @@ export function selectedProxy({ env = process.env, providedSystemProxy, stateDir
   const liveSystem = providedSystemProxy === undefined ? systemProxy() : providedSystemProxy;
   const unwrapped = unwrapGatekeeperProxy(liveSystem, resolvedStateDir);
   return resolveProxy(env, unwrapped);
+}
+
+function defaultProbeLoopbackPort(host, port, timeoutMs = 300) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (alive) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(alive);
+    };
+    const socket = net.connect({ host, port });
+    socket.setTimeout(timeoutMs, () => finish(false));
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+  });
+}
+
+function proxyPort(url) {
+  if (url.port) return Number(url.port);
+  if (url.protocol === 'https:') return 443;
+  if (url.protocol === 'socks5:') return 1080;
+  return 80;
+}
+
+const CLASH_TUN_PROXY_CACHE_TTL_MS = 3000;
+let clashTunProxyCache = { checkedAt: 0, value: null };
+
+async function defaultDiscoverClashTunProxy({ env } = {}) {
+  const { discoverClashTunProxy } = await import('./clash-controller.mjs');
+  return await discoverClashTunProxy({ env, includeAuthMetadata: true });
+}
+
+async function cachedDiscoverClashTunProxy(discoverFn, { env, bypassCache = false } = {}) {
+  const useCache = discoverFn === defaultDiscoverClashTunProxy && env === process.env;
+  if (useCache && !bypassCache && Date.now() - clashTunProxyCache.checkedAt < CLASH_TUN_PROXY_CACHE_TTL_MS) {
+    return { value: clashTunProxyCache.value, fromCache: true };
+  }
+  const found = await discoverFn({ env }).catch(() => null);
+  if (useCache) {
+    clashTunProxyCache = { checkedAt: Date.now(), value: found };
+  }
+  return { value: found, fromCache: false };
+}
+
+function invalidateClashTunProxyCache() {
+  clashTunProxyCache = { checkedAt: 0, value: null };
+}
+
+async function probeLoopbackCandidate(candidate, probePort) {
+  if (!candidate?.url || !loopback(candidate.url.hostname)) return false;
+  const host = candidate.url.hostname.replace(/^\[|\]$/g, '');
+  const connectHost = host.toLowerCase() === 'localhost' ? '127.0.0.1' : host;
+  return Boolean(await probePort(connectHost, proxyPort(candidate.url)));
+}
+
+/**
+ * Resolve the proxy for the managed browser.
+ *
+ * When TUN is active, using `--no-proxy-server` forces Chromium to perform local
+ * DNS / auto-DoH queries that frequently leak via Clash concurrent nameservers,
+ * router LAN DNS, or domestic DoH upgrade. Preferring a verified live loopback
+ * proxy (the active TUN Clash instance's verified unauthenticated port, or a
+ * verified live loopback system proxy) lets Chromium delegate DNS strictly
+ * through the proxy together with `--host-resolver-rules=MAP * ~NOTFOUND`,
+ * while TUN + local guard still protect the transport layer.
+ */
+export async function selectBrowserProxy({
+  env = process.env,
+  providedSystemProxy,
+  stateDir,
+  tunReady = false,
+  probePort = defaultProbeLoopbackPort,
+  discoverTunProxy = defaultDiscoverClashTunProxy,
+} = {}) {
+  if (env.CHECKCC_PROXY) return resolveProxy(env, providedSystemProxy);
+  if (!tunReady) {
+    return selectedProxy({ env, providedSystemProxy, stateDir, tunReady: false });
+  }
+  const resolvedStateDir = stateDir ?? env.CHECKCC_STATE_DIR;
+
+  // 1. Prefer the active TUN Clash instance's verified unauthenticated local port
+  //    so the managed browser stays on the exact same exit as TUN and never hits 407.
+  const excludedAuthPorts = new Set();
+  let clashResult = await cachedDiscoverClashTunProxy(discoverTunProxy, { env });
+  if (clashResult.value?.url) {
+    if (await probeLoopbackCandidate(clashResult.value, probePort)) {
+      return clashResult.value;
+    }
+    // Cached port died or switched within TTL: invalidate and re-discover once.
+    if (clashResult.fromCache) {
+      invalidateClashTunProxyCache();
+      clashResult = await cachedDiscoverClashTunProxy(discoverTunProxy, { env, bypassCache: true });
+      if (clashResult.value?.url && await probeLoopbackCandidate(clashResult.value, probePort)) {
+        return clashResult.value;
+      }
+    }
+  }
+  if (clashResult.value?.authRequired && Array.isArray(clashResult.value.authPorts)) {
+    for (const p of clashResult.value.authPorts) excludedAuthPorts.add(Number(p));
+  }
+
+  // 2. Fallback to the active loopback system proxy (same path as the user's regular browser),
+  //    skipping ports known to require authentication on the active TUN Clash instance.
+  try {
+    const liveSystem = providedSystemProxy === undefined ? systemProxy() : providedSystemProxy;
+    const unwrapped = unwrapGatekeeperProxy(liveSystem, resolvedStateDir);
+    if (unwrapped) {
+      const candidate = resolveProxy({}, unwrapped);
+      if (candidate && loopback(candidate.url.hostname)) {
+        const port = proxyPort(candidate.url);
+        const hasInlineAuth = Boolean(candidate.url.username || candidate.url.password);
+        if ((hasInlineAuth || !excludedAuthPorts.has(port)) && await probeLoopbackCandidate(candidate, probePort)) {
+          return candidate;
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable/unsupported system proxy in TUN mode; safely stay on TUN routing.
+  }
+
+  // 3. No verified loopback proxy port available: safely stay on TUN system routing.
+  return null;
 }
 
 export function proxyStatus({ env = process.env, stateDir, tunReady = false } = {}) {

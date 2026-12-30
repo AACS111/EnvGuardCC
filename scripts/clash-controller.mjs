@@ -1,7 +1,38 @@
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import YAML from 'yaml';
+
+let yamlParserPromise = null;
+async function parseYamlObject(content) {
+  if (!yamlParserPromise) {
+    yamlParserPromise = import('yaml')
+      .then((mod) => mod?.default?.parse ?? mod?.parse ?? null)
+      .catch(() => null);
+  }
+  const parse = await yamlParserPromise;
+  if (typeof parse === 'function') {
+    return parse(content);
+  }
+  // Minimal fallback for top-level scalar keys when `yaml` package is unavailable.
+  const result = {};
+  for (const rawLine of String(content || '').split(/\r?\n/)) {
+    const match = /^(external-controller|clash_external_controller|secret|clash_secret)\s*:\s*(.*)$/.exec(rawLine);
+    if (!match) continue;
+    const rawValue = match[2].trim();
+    let value;
+    if (rawValue.startsWith('"')) {
+      const quoted = /^"((?:[^"\\]|\\.)*)"(?:\s*(?:#.*)?)?$/.exec(rawValue);
+      value = quoted ? quoted[1].replace(/\\(.)/g, '$1') : rawValue;
+    } else if (rawValue.startsWith("'")) {
+      const quoted = /^'((?:[^']|'')*)'(?:\s*(?:#.*)?)?$/.exec(rawValue);
+      value = quoted ? quoted[1].replace(/''/g, "'") : rawValue;
+    } else {
+      value = rawValue.replace(/\s+#.*$/, '').trim();
+    }
+    result[match[1]] = value;
+  }
+  return result;
+}
 
 const FALLBACK_CONTROLLER_PORTS = [9090, 9097, 9091];
 const CONTROL_TIMEOUT_MS = 1800;
@@ -87,7 +118,7 @@ async function discoverCandidates({ env = process.env, platform = process.platfo
   for (const filePath of candidateConfigPaths(env, platform, homeDir)) {
     try {
       const content = await readFile(filePath, 'utf8');
-      const parsed = YAML.parse(content);
+      const parsed = await parseYamlObject(content);
       if (parsed && typeof parsed === 'object') {
         const rawCtrl = parsed['external-controller'] ?? parsed.clash_external_controller;
         const normalizeSecret = (v) => (typeof v === 'string'
@@ -208,4 +239,87 @@ export async function selectClashProxyNode(
   throw new Error(
     `切换 Clash 代理节点「${group} → ${node}」失败：${lastError instanceof Error ? lastError.message : '未连接到本机控制接口'}`,
   );
+}
+
+function validPort(value) {
+  if (typeof value === 'string') {
+    if (!/^\d+$/.test(value.trim())) return null;
+  } else if (typeof value !== 'number') {
+    return null;
+  }
+  const port = Number(value);
+  return Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
+}
+
+/**
+ * Discover the local proxy port of the Clash / Mihomo instance that is actively
+ * managing TUN mode (`tun.enable === true`). Only returns an unauthenticated
+ * loopback proxy URL so the managed browser never connects to a different proxy
+ * client or hits an auth prompt.
+ */
+export async function discoverClashTunProxy({
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+  request = fetch,
+  includeAuthMetadata = false,
+} = {}) {
+  const candidates = await discoverCandidates({ env, platform, homeDir });
+  for (const candidate of candidates) {
+    try {
+      const headers = candidate.secret ? { Authorization: `Bearer ${candidate.secret}` } : {};
+      const response = await request(new URL('/configs', candidate.origin), {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
+        redirect: 'error',
+      });
+      if (!response.ok) continue;
+      const config = await response.json();
+      if (!config || typeof config !== 'object') continue;
+      if (config.tun?.enable !== true) continue;
+
+      const mixedPort = validPort(config['mixed-port']);
+      const httpPort = validPort(config.port);
+      const socksPort = validPort(config['socks-port']);
+      if (Array.isArray(config.authentication) && config.authentication.length > 0) {
+        if (includeAuthMetadata) {
+          const authPorts = [mixedPort, httpPort, socksPort].filter(Boolean);
+          return {
+            url: null,
+            source: 'clash-tun',
+            controller: candidate.origin,
+            authRequired: true,
+            authPorts,
+          };
+        }
+        continue;
+      }
+
+      if (mixedPort) {
+        return {
+          url: new URL(`http://127.0.0.1:${mixedPort}`),
+          source: 'clash-tun',
+          controller: candidate.origin,
+        };
+      }
+      if (httpPort) {
+        return {
+          url: new URL(`http://127.0.0.1:${httpPort}`),
+          source: 'clash-tun',
+          controller: candidate.origin,
+        };
+      }
+      if (socksPort) {
+        return {
+          url: new URL(`socks5://127.0.0.1:${socksPort}`),
+          source: 'clash-tun',
+          controller: candidate.origin,
+        };
+      }
+    } catch {
+      // Try next candidate controller.
+    }
+  }
+  return null;
 }

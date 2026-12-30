@@ -82,9 +82,10 @@ export function normalizeClashTargetGroup(value) {
 
 /**
  * Build QUIC-blocking and domain-pinning override rules in both YAML and Clash/FlClash JS formats.
- * @param {{ targetGroup?: unknown }} [options]
+ * Optionally includes TUN DNS leak hardening (`fake-ip` + `respect-rules` + `dns-hijack`) when `hardenDns` is true.
+ * @param {{ targetGroup?: unknown, hardenDns?: boolean }} [options]
  */
-export function buildClashOverrideRules({ targetGroup } = {}) {
+export function buildClashOverrideRules({ targetGroup, hardenDns = false } = {}) {
   const normalizedGroup = normalizeClashTargetGroup(targetGroup);
   const quicRules = CLASH_OVERRIDE_DOMAINS.map(
     (domain) => `AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,${domain})),REJECT`,
@@ -94,17 +95,78 @@ export function buildClashOverrideRules({ targetGroup } = {}) {
   );
   const rules = [...quicRules, ...routeRules];
 
+  const dnsYamlBlock = [
+    '# EnvGuardCC: Prevent Clash TUN DNS leaks (fake-ip + respect-rules + direct-nameserver + UDP/TCP 53 hijack).',
+    'dns:',
+    '  enable: true',
+    '  enhanced-mode: fake-ip',
+    '  respect-rules: true',
+    '  direct-nameserver-follow-policy: false',
+    '  proxy-server-nameserver:',
+    '    - https://223.5.5.5/dns-query',
+    '    - https://119.29.29.29/dns-query',
+    '  direct-nameserver:',
+    '    - https://223.5.5.5/dns-query',
+    '    - https://119.29.29.29/dns-query',
+    '  nameserver:',
+    '    - https://1.1.1.1/dns-query',
+    '    - https://8.8.8.8/dns-query',
+    '  fallback: []',
+    '  fake-ip-filter:',
+    '    - "*.lan"',
+    '    - "*.local"',
+    '    - "+.msftconnecttest.com"',
+    '    - "+.msftncsi.com"',
+    '    - "time.*.com"',
+    '    - "ntp.*.com"',
+    'tun:',
+    '  enable: true',
+    '  dns-hijack:',
+    '    - any:53',
+    '    - tcp://any:53',
+    '',
+  ];
+
   const yaml = [
+    ...(hardenDns ? dnsYamlBlock : []),
     '# EnvGuardCC: Block UDP/443 (QUIC) before pinning Claude domains to prevent IP/exit splits.',
     'rules:',
     ...rules.map((rule) => `  - ${JSON.stringify(rule)}`),
   ].join('\n');
+
+  const dnsScriptBlock = [
+    '  const prevDns = nextConfig.dns && typeof nextConfig.dns === "object" ? { ...nextConfig.dns } : {};',
+    '  delete prevDns["nameserver-policy"];',
+    '  delete prevDns["fallback-filter"];',
+    '  const existingFakeIpFilter = Array.isArray(prevDns["fake-ip-filter"]) && prevDns["fake-ip-filter"].length > 0',
+    '    ? prevDns["fake-ip-filter"]',
+    '    : ["*.lan", "*.local", "+.msftconnecttest.com", "+.msftncsi.com", "time.*.com", "ntp.*.com"];',
+    '  nextConfig.dns = {',
+    '    ...prevDns,',
+    '    enable: true,',
+    '    "enhanced-mode": "fake-ip",',
+    '    "respect-rules": true,',
+    '    "direct-nameserver-follow-policy": false,',
+    '    "proxy-server-nameserver": ["https://223.5.5.5/dns-query", "https://119.29.29.29/dns-query"],',
+    '    "direct-nameserver": ["https://223.5.5.5/dns-query", "https://119.29.29.29/dns-query"],',
+    '    nameserver: ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],',
+    '    fallback: [],',
+    '    "fake-ip-filter": existingFakeIpFilter,',
+    '  };',
+    '  const prevTun = nextConfig.tun && typeof nextConfig.tun === "object" ? nextConfig.tun : {};',
+    '  nextConfig.tun = {',
+    '    ...prevTun,',
+    '    enable: true,',
+    '    "dns-hijack": ["any:53", "tcp://any:53"],',
+    '  };',
+  ];
 
   const serializedRules = rules.map((rule) => `    ${JSON.stringify(rule)},`).join('\n');
   const script = [
     '// EnvGuardCC: FlClash / Clash Verge / Mihomo JS override script',
     'function main(config) {',
     '  const nextConfig = config && typeof config === "object" ? config : {};',
+    ...(hardenDns ? dnsScriptBlock : []),
     '  const overrideRules = [',
     serializedRules,
     '  ];',
@@ -120,6 +182,7 @@ export function buildClashOverrideRules({ targetGroup } = {}) {
 
   return {
     targetGroup: normalizedGroup,
+    hardenDns: hardenDns === true,
     domains: [...CLASH_OVERRIDE_DOMAINS],
     quicRules,
     routeRules,

@@ -6,7 +6,7 @@ import dgram from "node:dgram";
 import path from "node:path";
 import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { EnvironmentRuntime, validatePolicy, browserNetworkArgs, findBrowser } from "./environment-runtime.mjs";
+import { EnvironmentRuntime, validatePolicy, browserNetworkArgs, findBrowser, hardenManagedBrowserLocalState } from "./environment-runtime.mjs";
 import { runtimePolicyScript, restoreRuntimePolicy, verifyRuntimePolicy, migrateRuntimePolicy } from "../src/detection/runtime-policy.mjs";
 import { BrowserCloakController } from "./browser-cloak.mjs";
 import { createGateway, cloakState, setCloak } from "./claude-gateway.mjs";
@@ -37,7 +37,105 @@ test("隔离浏览器复用真实代理、阻止本地 DNS 回退且不泄露认
   assert.ok(args.includes("--proxy-server=http://127.0.0.1:7890"));
   assert.ok(args.includes("--disable-quic"));
   assert.ok(args.some(arg => arg.includes("MAP * ~NOTFOUND")));
+  const v6Args = browserNetworkArgs({ url: new URL("http://[::1]:7890") });
+  const v6Resolver = v6Args.find((arg) => arg.startsWith("--host-resolver-rules="));
+  assert.equal(v6Resolver.match(/EXCLUDE \[::1\]/g)?.length, 1);
   assert.throws(() => browserNetworkArgs({url:new URL("http://user:secret@localhost:7890")}), /带认证/);
+});
+
+test("BrowserCloakController 启动期间代理变化不投毒 fingerprint 缓存，下次 sync 自动重建对齐", async (t) => {
+  let currentProxy = null;
+  let applyCount = 0;
+  let inspectCount = 0;
+  const clients = new Map();
+  const mockRuntime = {
+    clients,
+    enabled: true,
+    policy: {},
+    async load() {},
+    async resolveNetworkProxy() { return currentProxy; },
+    async apply(_policy, _origin, kinds) {
+      applyCount++;
+      const boundKey = currentProxy?.url?.href ?? null;
+      if (kinds.includes("web")) {
+        clients.set("web", { kind: "web", networkKey: boundKey });
+      }
+      // 模拟浏览器首次启动期间 Clash 代理端口刚就绪
+      if (applyCount === 1) {
+        currentProxy = { url: new URL("http://127.0.0.1:7897"), source: "clash-tun" };
+      }
+      return { policy: {}, results: [{ target: "web", state: "verified", detail: "ok", pages: 1 }], appliedAt: new Date().toISOString() };
+    },
+    async inspectCurrent() {
+      inspectCount++;
+      return { policy: {}, results: [{ target: "web", state: "verified", detail: "ok", pages: 1 }], appliedAt: new Date().toISOString() };
+    },
+    async probeBrowserHeaders() { return { state: "verified", receivedLanguage: "en-US", detail: "ok" }; },
+    async suspend() { return { policy: {}, results: [], appliedAt: new Date().toISOString() }; },
+  };
+  const gw = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      version: 1,
+      cloak: { enabled: true, updatedAt: "t1" },
+      profile: { updatedAt: "p1", language: "en-US", locale: "en-US" },
+      proxy: { mode: "direct", source: "tun", address: null },
+    }));
+  });
+  await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => gw.close(resolve)));
+  const controller = new BrowserCloakController(mockRuntime, { gatewayUrl: `http://127.0.0.1:${gw.address().port}`, intervalMs: 600000 });
+  t.after(() => controller.close());
+
+  await controller.sync("http://127.0.0.1:3000", { launch: true });
+  assert.equal(applyCount, 1);
+  assert.equal(clients.get("web").networkKey, null);
+  assert.equal(controller.fingerprint, null, "启动期间代理漂移不得写入陈旧缓存");
+
+  await controller.sync("http://127.0.0.1:3000");
+  assert.equal(applyCount, 2, "下一次 sync 必须重新 apply 绑定到新代理端口");
+  assert.equal(inspectCount, 0);
+  assert.equal(clients.get("web").networkKey, "http://127.0.0.1:7897/");
+});
+
+test("hardenManagedBrowserLocalState 禁用自动 DoH 升级且保留既有 Local State 字段，异步 resolveProxy 正确绑定 --proxy-server", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "checkcc-doh-harden-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. 新目录创建 Local State 并写入 dns_over_https.mode = "off"
+  assert.equal(await hardenManagedBrowserLocalState(dir), true);
+  const created = JSON.parse(await readFile(path.join(dir, "Local State"), "utf8"));
+  assert.equal(created.dns_over_https.mode, "off");
+  assert.equal(created.dns_over_https.templates, "");
+  // 幂等：已是 off 时不再重写
+  assert.equal(await hardenManagedBrowserLocalState(dir), false);
+
+  // 2. 已有字段被保留
+  await writeFile(path.join(dir, "Local State"), JSON.stringify({ profile: { info_cache: { Default: {} } }, dns_over_https: { mode: "automatic" } }));
+  assert.equal(await hardenManagedBrowserLocalState(dir), true);
+  const merged = JSON.parse(await readFile(path.join(dir, "Local State"), "utf8"));
+  assert.deepEqual(merged.profile, { info_cache: { Default: {} } });
+  assert.equal(merged.dns_over_https.mode, "off");
+
+  // 3. 异步 resolveProxy 返回本机代理时，launch 使用 --proxy-server + MAP * ~NOTFOUND 而非 --no-proxy-server
+  let capturedArgs = null;
+  const runtime = new EnvironmentRuntime({
+    stateDir: dir,
+    headless: false,
+    resolveProxy: async () => ({ url: new URL("http://127.0.0.1:7897"), source: "system" }),
+    browserPathProvider: async () => ({ id: "chrome", path: "C:\\fake\\chrome.exe" }),
+    spawnProcess: (_exe, args) => {
+      capturedArgs = args;
+      return { pid: 99998, exitCode: 1, unref() {}, on() {}, once() {} };
+    },
+  });
+  await assert.rejects(() => runtime.launch("web", "http://127.0.0.1:3000"), /受管浏览器未开放脚本接入/);
+  assert.ok(Array.isArray(capturedArgs));
+  assert.ok(capturedArgs.includes("--proxy-server=http://127.0.0.1:7897"));
+  assert.ok(capturedArgs.some((arg) => arg.includes("MAP * ~NOTFOUND")));
+  assert.ok(!capturedArgs.includes("--no-proxy-server"));
+  const hardenedState = JSON.parse(await readFile(path.join(dir, "protected-web", "Local State"), "utf8"));
+  assert.equal(hardenedState.dns_over_https.mode, "off");
 });
 
 test("实际 Chromium 将未知目标域名交给代理，不依赖本地 DNS", { timeout: 180000 }, async () => {

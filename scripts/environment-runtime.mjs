@@ -175,11 +175,51 @@ export function buildManagedLaunchArgs({
 export function browserNetworkArgs(proxy = selectedProxy(), { protectedWeb = false } = {}) {
   if (!proxy) return [];
   if (proxy.url.username || proxy.url.password) throw new Error("隔离浏览器暂不支持带认证的上游代理，请使用无认证的本机代理端口。");
+  const excludedHosts = [...new Set([proxy.url.hostname, "localhost", "127.0.0.1", "[::1]"].filter(Boolean))];
   return [
     `--proxy-server=${proxyAddress(proxy.url)}`, "--disable-quic",
     ...(protectedWeb ? ['--proxy-bypass-list=<-loopback>;localhost;127.0.0.1;[::1]', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'] : []),
-    `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE ${proxy.url.hostname}, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE [::1]`,
+    `--host-resolver-rules=MAP * ~NOTFOUND, ${excludedHosts.map((host) => `EXCLUDE ${host}`).join(", ")}`,
   ];
+}
+
+/**
+ * Disable Chromium's automatic DNS-over-HTTPS (DoH) upgrade in the isolated
+ * managed browser profile (`Local State`).
+ *
+ * A fresh Chromium profile defaults to `dns_over_https.mode = "automatic"`,
+ * which silently upgrades system DNS like 223.5.5.5 / 119.29.29.29 to HTTPS
+ * TCP/443 DoH (`dns.alidns.com` / `doh.pub`), bypassing UDP/53 firewall rules
+ * and Clash TUN `any:53` hijacking while matching Clash `DIRECT` rules.
+ */
+export async function hardenManagedBrowserLocalState(profileDir) {
+  if (!profileDir || typeof profileDir !== "string") return false;
+  const localStatePath = path.join(profileDir, "Local State");
+  let state = {};
+  try {
+    const raw = await readFile(localStatePath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    state = parsed;
+  } catch (error) {
+    if (error?.code !== "ENOENT") return false;
+  }
+  const existing = state.dns_over_https && typeof state.dns_over_https === "object" && !Array.isArray(state.dns_over_https)
+    ? state.dns_over_https
+    : {};
+  if (existing.mode === "off" && (existing.templates === "" || existing.templates === undefined)) {
+    return false;
+  }
+  state.dns_over_https = { ...existing, mode: "off", templates: "" };
+  await mkdir(profileDir, { recursive: true });
+  const tmp = `${localStatePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify(state), { mode: 0o600 });
+    await rename(tmp, localStatePath);
+  } finally {
+    await rm(tmp, { force: true }).catch(() => {});
+  }
+  return true;
 }
 
 const execFileAsync = promisify(execFile);
@@ -291,6 +331,9 @@ export class EnvironmentRuntime {
     if (this.networkProxy !== undefined) return this.networkProxy;
     return this.resolveProxy ? this.resolveProxy() : selectedProxy({ stateDir: this.stateDir });
   }
+  async resolveNetworkProxy(overrideProxy) {
+    return await this.proxyFor(overrideProxy);
+  }
   // macOS 的浏览器清单给的是 .app bundle；直接 spawn bundle 会 EACCES。接入时解析到真正的可执行文件。
   // 受管浏览器由偏好决定：provider 优先，其次显式路径，最后才回退到默认候选。
   async managedBrowser() {
@@ -316,7 +359,7 @@ export class EnvironmentRuntime {
     return `(() => { const u = new URL(location.href); const h = u.hostname.toLowerCase(); const s = ${JSON.stringify(suffixes)}; const matchHost = d => s.some(x => d === x || d.endsWith('.' + x)); if (matchHost(h) || u.origin === ${JSON.stringify(origin)} || u.protocol === 'file:' || (u.protocol === 'about:' && Array.from(location.ancestorOrigins || []).some(a => { try { const ah = new URL(a).hostname.toLowerCase(); return matchHost(ah) || a === ${JSON.stringify(origin)}; } catch { return false; } }))) return ${install}; return null; })()`;
   }
   async launch(kind, origin, options = {}) {
-    const networkProxy = this.proxyFor(options.networkProxy);
+    const networkProxy = await this.resolveNetworkProxy(options.networkProxy);
     const needsProxyRelay = Boolean(networkProxy && (networkProxy.url.username || networkProxy.url.password));
     const expectedNetworkKey = networkProxy?.url.href || null;
     const startPage = options.startPage || (this.headless ? "about:blank" : "https://www.google.com/");
@@ -440,7 +483,10 @@ export class EnvironmentRuntime {
     const chosen = kind === "web" ? await this.managedBrowser() : null;
     assertNotAborted();
     // 受管实例默认是干净配置：只补一份书签，登录态/扩展/Cookie 一律不复制。
-    if (chosen) { try { await seedManagedProfile({ browserId: chosen.id, profileDir: profile }); } catch { /* 书签是附加项，失败不影响接入 */ } }
+    if (chosen) {
+      try { await seedManagedProfile({ browserId: chosen.id, profileDir: profile }); } catch { /* 书签是附加项，失败不影响接入 */ }
+      try { await hardenManagedBrowserLocalState(profile); } catch { /* DoH 硬化失败不阻断接入 */ }
+    }
     assertNotAborted();
     if (kind !== "web" && !allowDesktopDebug) {
       if (process.platform === "darwin") throw new Error("当前 macOS Claude 未提供可验证的独立调试接入，请使用受控浏览器；未修改个人客户端资料。");
@@ -703,7 +749,7 @@ export class EnvironmentRuntime {
           this.clients.delete(kind);
           existing = undefined;
         }
-        const proxy = this.proxyFor();
+        const proxy = await this.resolveNetworkProxy();
         if (!isOAuthKind(kind) && existing && existing.networkKey !== (proxy?.url.href || null)) {
           await existing.client?.send("Browser.close").catch(() => {});
           await this.stopProcess(existing.child);
@@ -848,7 +894,7 @@ export class EnvironmentRuntime {
    *   automatically unless user login or Cloudflare verification is required.
    */
   async inspectClaudeAccount(options = {}) {
-    const activeProxy = this.proxyFor(options.networkProxy);
+    const activeProxy = await this.resolveNetworkProxy(options.networkProxy);
     const hasActiveProxy = Boolean(activeProxy?.url?.href);
     const tunReady = options.tunReady === true;
     if (!hasActiveProxy && !tunReady) {

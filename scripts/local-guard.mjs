@@ -364,9 +364,12 @@ export function createLocalGuard({
     ? (windowsWorker ?? createWindowsGuardServiceClient())
     : null;
 
-  async function resolveClaudePrograms({ preferCache = false, requireCurrent = false } = {}) {
-    if (preferCache && Array.isArray(cachedClaudePrograms) && (Date.now() - cachedClaudeProgramsAt) < CLAUDE_TARGETS_CACHE_TTL_MS) {
-      return cachedClaudePrograms;
+  async function resolveClaudePrograms({ preferCache = false, allowStaleCache = false, requireCurrent = false } = {}) {
+    if (preferCache && Array.isArray(cachedClaudePrograms)) {
+      const withinTtl = (Date.now() - cachedClaudeProgramsAt) < CLAUDE_TARGETS_CACHE_TTL_MS;
+      if (withinTtl || (allowStaleCache && cachedClaudePrograms.length > 0)) {
+        return cachedClaudePrograms;
+      }
     }
     try {
       const found = await findTargets();
@@ -504,7 +507,7 @@ export function createLocalGuard({
 
   function engage(options) { return serializeGuard(() => engageGuard(options)); }
 
-  async function engageGuard({ preferCachedTargets = true, canEngage = () => true, forceHostsWrite = false, skipGatekeeper = false } = {}) {
+  async function engageGuard({ preferCachedTargets = true, allowStaleCache = false, canEngage = () => true, forceHostsWrite = false, skipGatekeeper = false } = {}) {
     if (!canEngage()) return await inspect();
     if (gatekeeper && !skipGatekeeper) {
       await gatekeeper.setBlocked(true);
@@ -523,7 +526,7 @@ export function createLocalGuard({
       }
       const nextHosts = applyHostsBlock(existing, resolveDomains());
       if (platform === 'win32') {
-        const programs = await resolveClaudePrograms({ preferCache: preferCachedTargets });
+        const programs = await resolveClaudePrograms({ preferCache: preferCachedTargets, allowStaleCache });
         if (!canEngage()) return await inspect();
         const useWorkerPath = Boolean(workerClient && !runWindowsScript);
         const hostsDomains = resolveDomains();
@@ -757,7 +760,9 @@ export function createLocalGuard({
         const hasSystemSession = hadRuntimeSession || hostsBlocked || Boolean(hostsReadError);
         if (hasSystemSession) {
           try {
-            await engage();
+            // On app exit, reuse cached targets (even if TTL expired) to skip cold PowerShell Appx enumeration;
+            // the firewall engage script still discovers any live claude.exe processes directly.
+            await engage({ preferCachedTargets: true, allowStaleCache: true });
             finalStateApplied = true;
           } catch (error) {
             if (!(platform === 'win32' && !hadRuntimeSession && !hostsReadError && hostsBlocked

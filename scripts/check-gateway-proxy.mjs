@@ -5,7 +5,8 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
-import { proxyRequest, resolveProxy, selectedProxy, systemProxyStatus, requestTransport } from "./gateway-proxy.mjs";
+import { proxyRequest, resolveProxy, selectBrowserProxy, selectedProxy, systemProxyStatus, requestTransport } from "./gateway-proxy.mjs";
+import { discoverClashTunProxy } from "./clash-controller.mjs";
 
 const listen = (server) => new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
 const close = (server, sockets = []) => new Promise((resolve) => {
@@ -208,4 +209,139 @@ test('虚拟网卡（TUN）就绪时优先走系统路由，高于系统代理�
   await writeFile(path.join(stateDir, 'external-proxy.json'), JSON.stringify({ mode: 'custom', address: 'http://127.0.0.1:7890' }));
   assert.equal(selectedProxy({ stateDir, env: {}, providedSystemProxy: 'http://127.0.0.1:27890', tunReady: true }), null);
   assert.equal(selectedProxy({ stateDir, env: {}, providedSystemProxy: 'http://127.0.0.1:27890', tunReady: false }).url.origin, 'http://127.0.0.1:7890');
+});
+
+test('selectBrowserProxy 在 TUN 就绪时优先复用同一 TUN Clash 端口与存活系统回环代理，避开需认证端口且支持缓存自愈', async (t) => {
+  const stateDir = await mkdtemp(path.join(tmpdir(), 'checkcc-browser-proxy-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+
+  // 1. TUN 就绪 + 存活的 TUN Clash 端口 + 其他系统代理 -> 优先选用 TUN Clash 端口（防止误连 Fiddler/其他代理导致出口分裂）
+  const clashFirst = await selectBrowserProxy({
+    stateDir,
+    env: {},
+    providedSystemProxy: 'http://127.0.0.1:8888',
+    tunReady: true,
+    probePort: async (host, port) => host === '127.0.0.1' && (port === 7890 || port === 8888),
+    discoverTunProxy: async () => ({ url: new URL('http://127.0.0.1:7890'), source: 'clash-tun' }),
+  });
+  assert.equal(clashFirst?.url.origin, 'http://127.0.0.1:7890');
+  assert.equal(clashFirst?.source, 'clash-tun');
+
+  // 2. TUN 就绪 + 无 Clash 控制器 + 存活的本机系统代理 -> 回退复用系统代理
+  const aliveSystem = await selectBrowserProxy({
+    stateDir,
+    env: {},
+    providedSystemProxy: 'http://127.0.0.1:7897',
+    tunReady: true,
+    probePort: async (host, port) => host === '127.0.0.1' && port === 7897,
+    discoverTunProxy: async () => null,
+  });
+  assert.equal(aliveSystem?.url.origin, 'http://127.0.0.1:7897');
+  assert.equal(aliveSystem?.source, 'system');
+
+  // 3. TUN 就绪 + Clash 声明该端口开启认证 + 系统代理指向同一无凭据端口 -> 跳过避免 407 认证弹窗，安全退回 null
+  const skipAuthSystem = await selectBrowserProxy({
+    stateDir,
+    env: {},
+    providedSystemProxy: 'http://127.0.0.1:7897',
+    tunReady: true,
+    probePort: async () => true,
+    discoverTunProxy: async () => ({ url: null, source: 'clash-tun', authRequired: true, authPorts: [7897] }),
+  });
+  assert.equal(skipAuthSystem, null);
+
+  // 4. TUN 就绪 + 无存活代理端口 -> 安全退回 null（纯 TUN）
+  const pureTun = await selectBrowserProxy({
+    stateDir,
+    env: {},
+    providedSystemProxy: null,
+    tunReady: true,
+    probePort: async () => false,
+    discoverTunProxy: async () => null,
+  });
+  assert.equal(pureTun, null);
+
+  // 5. CHECKCC_PROXY=direct 强制尊重
+  const forcedDirect = await selectBrowserProxy({
+    stateDir,
+    env: { CHECKCC_PROXY: 'direct' },
+    providedSystemProxy: 'http://127.0.0.1:7897',
+    tunReady: true,
+    probePort: async () => true,
+  });
+  assert.equal(forcedDirect, null);
+
+  // 6. 非 TUN 模式沿用 selectedProxy（自定义代理优先且不静默回退）
+  await writeFile(path.join(stateDir, 'external-proxy.json'), JSON.stringify({ mode: 'custom', address: 'http://127.0.0.1:7891' }));
+  const nonTun = await selectBrowserProxy({
+    stateDir,
+    env: {},
+    providedSystemProxy: 'http://127.0.0.1:7897',
+    tunReady: false,
+    probePort: async () => false,
+  });
+  assert.equal(nonTun?.url.origin, 'http://127.0.0.1:7891');
+  assert.equal(nonTun?.source, 'custom');
+});
+
+test('discoverClashTunProxy 仅采信 tun.enable=true 且无认证的本机 Clash 端口，正确处理布尔端口与含 # 的引号 secret', async (t) => {
+  const mkResp = (body) => ({ ok: true, status: 200, json: async () => body });
+
+  // tun.enable=true + mixed-port
+  const foundMixed = await discoverClashTunProxy({
+    env: { CHECKCC_MIHOMO_CONTROLLER: 'http://127.0.0.1:19090' },
+    request: async () => mkResp({ tun: { enable: true }, 'mixed-port': 7897, port: 7890 }),
+  });
+  assert.equal(foundMixed?.url.origin, 'http://127.0.0.1:7897');
+  assert.equal(foundMixed?.source, 'clash-tun');
+
+  // tun.enable=false -> 忽略，防止误连其他非 TUN 代理客户端
+  const ignoredNonTun = await discoverClashTunProxy({
+    env: { CHECKCC_MIHOMO_CONTROLLER: 'http://127.0.0.1:19090' },
+    request: async () => mkResp({ tun: { enable: false }, 'mixed-port': 7897 }),
+  });
+  assert.equal(ignoredNonTun, null);
+
+  // authentication 非空 -> 默认忽略；includeAuthMetadata=true 时返回受保护端口清单供避让
+  const ignoredAuth = await discoverClashTunProxy({
+    env: { CHECKCC_MIHOMO_CONTROLLER: 'http://127.0.0.1:19090' },
+    request: async () => mkResp({ tun: { enable: true }, 'mixed-port': 7897, authentication: ['user:pass'] }),
+  });
+  assert.equal(ignoredAuth, null);
+  const authMeta = await discoverClashTunProxy({
+    env: { CHECKCC_MIHOMO_CONTROLLER: 'http://127.0.0.1:19090' },
+    includeAuthMetadata: true,
+    request: async () => mkResp({ tun: { enable: true }, 'mixed-port': 7897, authentication: ['user:pass'] }),
+  });
+  assert.equal(authMeta?.authRequired, true);
+  assert.deepEqual(authMeta?.authPorts, [7897]);
+
+  // 布尔端口 true 不得误转为端口 1
+  const ignoredBoolPort = await discoverClashTunProxy({
+    env: { CHECKCC_MIHOMO_CONTROLLER: 'http://127.0.0.1:19090' },
+    request: async () => mkResp({ tun: { enable: true }, 'mixed-port': true, port: false, 'socks-port': 7891 }),
+  });
+  assert.equal(ignoredBoolPort?.url.href, 'socks5://127.0.0.1:7891');
+
+  // 配置文件里引号包裹的 secret 含 # 注释字符时不被截断
+  const fakeHome = await mkdtemp(path.join(tmpdir(), 'checkcc-clash-cfg-'));
+  t.after(() => rm(fakeHome, { recursive: true, force: true }));
+  const cfgDir = path.join(fakeHome, '.config', 'mihomo');
+  await (await import('node:fs/promises')).mkdir(cfgDir, { recursive: true });
+  await writeFile(path.join(cfgDir, 'config.yaml'), 'external-controller: "127.0.0.1:19095"\nsecret: "my #secret" # trailing comment\n');
+  let capturedAuth = null;
+  const fromCfg = await discoverClashTunProxy({
+    env: {},
+    platform: 'linux',
+    homeDir: fakeHome,
+    request: async (url, init) => {
+      if (String(url).startsWith('http://127.0.0.1:19095/')) {
+        capturedAuth = init?.headers?.Authorization ?? null;
+        return mkResp({ tun: { enable: true }, 'mixed-port': 7899 });
+      }
+      throw new Error('unreachable');
+    },
+  });
+  assert.equal(capturedAuth, 'Bearer my #secret');
+  assert.equal(fromCfg?.url.origin, 'http://127.0.0.1:7899');
 });

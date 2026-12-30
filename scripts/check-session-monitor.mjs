@@ -120,6 +120,25 @@ test('detects exit drift, TUN drop/recovery, unmanaged desktop, high concurrency
     assert.ok(snap.riskCount >= 4);
     assert.ok(snap.warningCount >= 2);
 
+    // 1b. Transient PowerShell/CIM probe failure must not flip unmanagedDesktopActive or double-count
+    clock += 15_000;
+    sampleData = {
+      ...sampleData,
+      unmanagedDesktop: { detected: false, hasZhCnLang: false, probeFailed: true },
+    };
+    snap = await monitor.sampleNow();
+    assert.equal(snap.unmanagedDesktopActive, true);
+    assert.equal(snap.unmanagedDesktopCount, 1);
+
+    clock += 15_000;
+    sampleData = {
+      ...sampleData,
+      unmanagedDesktop: { detected: true, hasZhCnLang: true, probeFailed: false, message: '检测到 --lang=zh-CN 非受管 Claude Desktop' },
+    };
+    snap = await monitor.sampleNow();
+    assert.equal(snap.unmanagedDesktopActive, true);
+    assert.equal(snap.unmanagedDesktopCount, 1, '探测超时恢复后不应重复累加非受管桌面端告警');
+
     // 2. TUN recovery & process count drops
     clock += 15_000;
     sampleData = {

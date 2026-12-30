@@ -101,3 +101,42 @@ test('validateClashTargetGroup & normalizeClashTargetGroup reject newlines, comm
 
   assert.equal(validateClashTargetGroup(' 🇺🇸 美国-IPLC / Claude ').targetGroup, '🇺🇸 美国-IPLC / Claude');
 });
+
+test('buildClashOverrideRules with hardenDns=true includes direct-nameserver, fake-ip-filter, and strips conflicting nameserver-policy/fallback-filter', () => {
+  const result = buildClashOverrideRules({ targetGroup: 'US-PIN', hardenDns: true });
+  assert.equal(result.hardenDns, true);
+  assert.match(result.yaml, /enhanced-mode:\s*fake-ip/);
+  assert.match(result.yaml, /respect-rules:\s*true/);
+  assert.match(result.yaml, /direct-nameserver:/);
+  assert.match(result.yaml, /direct-nameserver-follow-policy:\s*false/);
+  assert.match(result.yaml, /fake-ip-filter:/);
+  assert.match(result.yaml, /any:53/);
+  assert.match(result.yaml, /tcp:\/\/any:53/);
+  assert.match(result.yaml, /fallback:\s*\[\]/);
+
+  // Preserves custom fake-ip-filter and strips conflicting nameserver-policy / fallback-filter
+  const context = vm.createContext({ config: null });
+  vm.runInContext(
+    `${result.script}\nconfig = main({ dns: { 'fake-ip-filter': ['*.lan'], fallback: ['223.5.5.5'], 'nameserver-policy': { '+': '223.5.5.5' }, 'fallback-filter': { geoip: true } }, tun: { stack: 'system' }, rules: ['MATCH,DIRECT'] });`,
+    context,
+  );
+  assert.equal(context.config.dns.enable, true);
+  assert.equal(context.config.dns['enhanced-mode'], 'fake-ip');
+  assert.equal(context.config.dns['respect-rules'], true);
+  assert.equal(context.config.dns['direct-nameserver-follow-policy'], false);
+  assert.deepEqual(Array.from(context.config.dns['direct-nameserver']), ['https://223.5.5.5/dns-query', 'https://119.29.29.29/dns-query']);
+  assert.equal(context.config.dns['nameserver-policy'], undefined);
+  assert.equal(context.config.dns['fallback-filter'], undefined);
+  assert.deepEqual(Array.from(context.config.dns['fake-ip-filter']), ['*.lan']);
+  assert.deepEqual(Array.from(context.config.dns.fallback), []);
+  assert.equal(context.config.tun.enable, true);
+  assert.equal(context.config.tun.stack, 'system');
+  assert.deepEqual(Array.from(context.config.tun['dns-hijack']), ['any:53', 'tcp://any:53']);
+  assert.equal(context.config.rules.length, result.rules.length + 1);
+
+  // Provides safe default fake-ip-filter when original config had none
+  const defaultFilterCtx = vm.createContext({ config: null });
+  vm.runInContext(`${result.script}\nconfig = main({ rules: ['MATCH,DIRECT'] });`, defaultFilterCtx);
+  assert.ok(Array.from(defaultFilterCtx.config.dns['fake-ip-filter']).includes('*.lan'));
+  assert.ok(Array.from(defaultFilterCtx.config.dns['fake-ip-filter']).includes('+.msftncsi.com'));
+});

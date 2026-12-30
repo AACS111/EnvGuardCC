@@ -1,4 +1,4 @@
-use crate::{login, power};
+use crate::{login, power, updater};
 
 use serde_json::{json, Value};
 use std::{
@@ -112,6 +112,8 @@ struct Backend {
     has_tray: AtomicBool,
     log: Mutex<Option<File>>,
     log_path: Mutex<Option<PathBuf>>,
+    user_data: Mutex<Option<PathBuf>>,
+    selection: Mutex<Option<updater::BackendSelection>>,
 }
 
 impl Backend {
@@ -219,7 +221,14 @@ async fn desktop_call(
     }
     if !matches!(
         operation.as_str(),
-        "getSettings" | "updateSettings" | "previewResetClaude" | "resetClaude"
+        "getSettings"
+            | "updateSettings"
+            | "previewResetClaude"
+            | "resetClaude"
+            | "getUpdateStatus"
+            | "startAppUpdate"
+            | "cancelAppUpdate"
+            | "dismissUpdateOutcome"
     ) {
         return Err("不支持的桌面操作。".into());
     }
@@ -258,8 +267,10 @@ fn quit(app: &tauri::AppHandle, backend: Arc<Backend>) {
     backend.quitting.store(true, Ordering::SeqCst);
     // Let the operating system close the pipes. The backend handles EOF by
     // continuing the same restoration, including after a forced host exit.
+    // Windows firewall/hosts shutdown restoration can take >10s under heavy load;
+    // allow 25s before force-terminating the host so normal exits finish cleanly.
     std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(10));
+        std::thread::sleep(Duration::from_secs(25));
         #[cfg(windows)]
         unsafe {
             use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
@@ -305,6 +316,7 @@ fn quit(app: &tauri::AppHandle, backend: Arc<Backend>) {
 
 fn native(
     app: &tauri::AppHandle,
+    backend: &Arc<Backend>,
     method: &str,
     params: &Value,
     development: bool,
@@ -341,6 +353,46 @@ fn native(
             trash::delete(path).map_err(|e| e.to_string())?;
             Ok(Value::Null)
         }
+        "apply_update" => {
+            if development {
+                return Err("开发模式不支持应用内覆盖更新。".into());
+            }
+            let user_data = backend
+                .user_data
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or("缺少用户数据目录。")?;
+            let selection = backend
+                .selection
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or("缺少当前运行版本信息。")?;
+            let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            updater::schedule_apply_update(&user_data, &current_exe, &selection, params)?;
+            backend.note("已启动原生更新接力程序，准备退出旧宿主进程。");
+            let app_exit = app.clone();
+            let backend_exit = backend.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                backend_exit.stopping.store(true, Ordering::SeqCst);
+                backend_exit.quitting.store(true, Ordering::SeqCst);
+                backend_exit.input.lock().unwrap().take();
+                let child = backend_exit.child.lock().unwrap().take();
+                if let Some(mut child) = child {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(8),
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let _ = child.wait();
+                        }),
+                    )
+                    .await;
+                }
+                app_exit.exit(0);
+            });
+            Ok(json!({ "scheduled": true }))
+        }
         _ => Err("不支持的原生操作。".into()),
     }
 }
@@ -365,7 +417,11 @@ fn bridge(ports: &Value, token: Option<&str>) -> String {
           getSettings: () => call('getSettings'),
           updateSettings: patch => call('updateSettings', patch),
           previewResetClaude: () => call('previewResetClaude'),
-          resetClaude: options => call('resetClaude', options)
+          resetClaude: options => call('resetClaude', options),
+          getUpdateStatus: () => call('getUpdateStatus'),
+          startAppUpdate: options => call('startAppUpdate', options),
+          cancelAppUpdate: () => call('cancelAppUpdate'),
+          dismissUpdateOutcome: () => call('dismissUpdateOutcome')
         }}), writable: false, configurable: false }});
         window.dispatchEvent(new Event('envguardcc:desktop-ready'));
       }}
@@ -378,7 +434,7 @@ fn start(app: &tauri::AppHandle, backend: Arc<Backend>) -> Result<(), Box<dyn st
     // Capture the launch AppleEvent before asynchronous backend startup completes.
     let login_launch =
         std::env::args().any(|arg| arg == "--envguardcc-login") || login::was_opened_at_login();
-    let root = if development {
+    let bundled_root = if development {
         PathBuf::from(
             std::env::var_os("CHECKCC_DESKTOP_RESOURCE_ROOT")
                 .ok_or("请使用 pnpm dev:tauri 启动开发版。")?,
@@ -387,13 +443,7 @@ fn start(app: &tauri::AppHandle, backend: Arc<Backend>) -> Result<(), Box<dyn st
         app.path().resource_dir()?.join("backend")
     };
     // Tauri may return \\?\ paths; Node's module resolver requires ordinary Win32 paths.
-    let root = dunce::simplified(&root).to_path_buf();
-    let node = if development {
-        PathBuf::from(std::env::var_os("CHECKCC_NODE_EXECUTABLE").ok_or("缺少开发 Node 路径。")?)
-    } else {
-        root.join("runtime")
-            .join(if cfg!(windows) { "node.exe" } else { "node" })
-    };
+    let bundled_root = dunce::simplified(&bundled_root).to_path_buf();
     let user_data = std::env::var_os("CHECKCC_DESKTOP_USER_DATA")
         .map(PathBuf::from)
         .unwrap_or(
@@ -403,6 +453,31 @@ fn start(app: &tauri::AppHandle, backend: Arc<Backend>) -> Result<(), Box<dyn st
         );
     let user_data = dunce::simplified(&user_data).to_path_buf();
     std::fs::create_dir_all(&user_data)?;
+    let selection = if development {
+        updater::BackendSelection {
+            backend_root: bundled_root.clone(),
+            bundled_backend: bundled_root.clone(),
+            runtime_dir: bundled_root.join("runtime"),
+            active_version: env!("CARGO_PKG_VERSION").to_string(),
+            bundled_version: env!("CARGO_PKG_VERSION").to_string(),
+            native_fingerprint: None,
+            using_core_slot: false,
+            pending_verification: false,
+        }
+    } else {
+        updater::resolve_backend_root(&user_data, &bundled_root)
+    };
+    let root = dunce::simplified(&selection.backend_root).to_path_buf();
+    let node = if development {
+        PathBuf::from(std::env::var_os("CHECKCC_NODE_EXECUTABLE").ok_or("缺少开发 Node 路径。")?)
+    } else {
+        dunce::simplified(&selection.runtime_dir)
+            .join(if cfg!(windows) { "node.exe" } else { "node" })
+    };
+    let current_exe = std::env::current_exe().unwrap_or_default();
+    let install_mode = updater::detect_install_mode(&current_exe, development);
+    *backend.user_data.lock().unwrap() = Some(user_data.clone());
+    *backend.selection.lock().unwrap() = Some(selection.clone());
     // 打包版没有控制台，stderr 无处可去；落盘后崩溃与配置残留才有据可查。
     let log_file = open_backend_log(&user_data);
     let log_path = user_data.join("logs").join("backend.log");
@@ -412,12 +487,18 @@ fn start(app: &tauri::AppHandle, backend: Arc<Backend>) -> Result<(), Box<dyn st
         .arg("desktop/backend.mjs")
         .current_dir(&root)
         .env("CHECKCC_DESKTOP_USER_DATA", &user_data)
+        .env("CHECKCC_RUNTIME_DIR", dunce::simplified(&selection.runtime_dir))
+        .env("CHECKCC_BUNDLED_BACKEND_DIR", dunce::simplified(&selection.bundled_backend))
+        .env("CHECKCC_INSTALL_MODE", install_mode)
         .env(
             "CHECKCC_DESKTOP_SITE_PORT",
             origin().rsplit(':').next().unwrap(),
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
+    if let Some(fp) = selection.native_fingerprint.as_deref() {
+        command.env("CHECKCC_NATIVE_FINGERPRINT", fp);
+    }
     if development {
         // 开发版保留终端实时输出；后台仍会把结构化日志写进同一个文件。
         command.stderr(Stdio::inherit());
@@ -473,6 +554,7 @@ fn start(app: &tauri::AppHandle, backend: Arc<Backend>) -> Result<(), Box<dyn st
                     std::thread::spawn(move || {
                         let result = native(
                             &app,
+                            &backend,
                             message["method"].as_str().unwrap_or(""),
                             &message["params"],
                             development,
@@ -490,6 +572,12 @@ fn start(app: &tauri::AppHandle, backend: Arc<Backend>) -> Result<(), Box<dyn st
                 }
                 Some("ready") => {
                     started = true;
+                    if let (Some(ud), Some(sel)) = (
+                        reader_backend.user_data.lock().unwrap().clone(),
+                        reader_backend.selection.lock().unwrap().clone(),
+                    ) {
+                        updater::mark_slot_healthy(&ud, &sel);
+                    }
                     if let Some(tx) = ready.take() {
                         let _ = tx.send(Ok(message));
                     }
@@ -684,6 +772,16 @@ fn startup_error(app: &tauri::AppHandle, backend: Arc<Backend>, error: String) {
         let _ = backend.request("shutdown", Value::Null).await;
         backend.quitting.store(true, Ordering::SeqCst);
         backend.input.lock().unwrap().take();
+        if let (Some(ud), Some(sel)) = (
+            backend.user_data.lock().unwrap().clone(),
+            backend.selection.lock().unwrap().clone(),
+        ) {
+            if updater::rollback_pending_slot_and_relaunch(&ud, &sel, &error) {
+                backend.note("新核心版本启动异常，已自动回滚至上一稳定版本并重启。");
+                app.exit(1);
+                return;
+            }
+        }
         if std::env::var("CHECKCC_DESKTOP_SMOKE").as_deref() == Ok("1") {
             if let Some(file) = std::env::var_os("CHECKCC_SMOKE_REPORT") {
                 let _ = std::fs::write(file, json!({"passed": false, "error": error}).to_string());
@@ -705,6 +803,9 @@ fn startup_error(app: &tauri::AppHandle, backend: Arc<Backend>, error: String) {
 }
 
 pub fn run() {
+    if let Some(code) = updater::handle_startup_args() {
+        std::process::exit(code);
+    }
     let backend = Arc::new(Backend::default());
     let setup_backend = backend.clone();
     let autostart = tauri_plugin_autostart::Builder::new()

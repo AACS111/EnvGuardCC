@@ -614,7 +614,7 @@ export function ProtectionWorkspace(props: Props) {
       <div className="workspace-side-footer">
         <button type="button" className="workspace-text-link" aria-haspopup="dialog" onClick={() => setSubscriptionOpen(true)}><WorkspaceIcon name="subscription" />{text('Claude 订阅', 'Claude plans')}</button>
         <button type="button" className="workspace-text-link" aria-haspopup="dialog" onClick={() => setVpsOpen(true)}><WorkspaceIcon name="server" />{text('自建节点推荐', 'Self-host a node')}</button>
-        <AppUpdateNotice locale={locale} connected={connected} />
+        <AppUpdateNotice locale={locale} connected={connected} protectionEnabled={protectionEnabled} />
         <button type="button" className="workspace-text-link" aria-haspopup="dialog" onClick={() => setSettingsOpen(true)}><WorkspaceIcon name="settings" />{text('设置', 'Settings')}</button>
         <div ref={accountMenuRef} className="workspace-side-account-wrap">
           {accountMenuOpen && (

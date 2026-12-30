@@ -2782,6 +2782,260 @@ export function buildHealthReport(snapshot, events = []) {
     }
   }
 
+  // 12. Desktop Client Exposure Surface & Anti-Tamper Baseline Audit (Strictly Read-Only)
+  const rawDesktopExposure = safeSnapshot.desktopExposure;
+  const desktopExposure = rawDesktopExposure
+    && typeof rawDesktopExposure === 'object'
+    && !Array.isArray(rawDesktopExposure)
+    && (typeof rawDesktopExposure.scannedAt === 'string' || typeof rawDesktopExposure.platform === 'string')
+    ? rawDesktopExposure
+    : null;
+  if (desktopExposure) {
+    let exposureHasRisk = false;
+    const mitmMatches = Array.isArray(desktopExposure.mitmCerts?.matches) ? desktopExposure.mitmCerts.matches : [];
+    const suspiciousHosts = Array.isArray(desktopExposure.customHosts?.suspiciousEntries) ? desktopExposure.customHosts.suspiciousEntries : [];
+    const apiOverrides = Array.isArray(desktopExposure.apiBase?.overrides) ? desktopExposure.apiBase.overrides : [];
+    const osLocale = desktopExposure.osLocale && typeof desktopExposure.osLocale === 'object' ? desktopExposure.osLocale : {};
+    const posture = desktopExposure.posture && typeof desktopExposure.posture === 'object' ? desktopExposure.posture : {};
+    const proxyExposure = desktopExposure.proxyExposure && typeof desktopExposure.proxyExposure === 'object' ? desktopExposure.proxyExposure : {};
+    const ntpHosts = Array.isArray(osLocale.ntpHosts) ? osLocale.ntpHosts : [];
+    const cnNtpHosts = Array.isArray(osLocale.cnNtpHosts) ? osLocale.cnNtpHosts : [];
+    const exposedProxyPorts = Array.isArray(proxyExposure.ports) ? proxyExposure.ports : [];
+    const exposedProxyAddresses = Array.isArray(proxyExposure.addresses) ? proxyExposure.addresses : [];
+    const isWinExposure = desktopExposure.platform === 'win32';
+    const checkedFlags = desktopExposure.checked && typeof desktopExposure.checked === 'object'
+      ? desktopExposure.checked
+      : {
+          hosts: Boolean(desktopExposure.customHosts),
+          apiBase: Boolean(desktopExposure.apiBase),
+          osLocale: Boolean(desktopExposure.osLocale),
+          ntp: Boolean(desktopExposure.osLocale),
+          proxyPorts: Boolean(desktopExposure.proxyExposure),
+          mitmCerts: isWinExposure && Boolean(desktopExposure.mitmCerts),
+          posture: isWinExposure && Boolean(desktopExposure.posture),
+        };
+
+    if (mitmMatches.length > 0) {
+      exposureHasRisk = true;
+      const tools = [...new Set(mitmMatches.map((m) => m.tool))];
+      localFindings.push({
+        id: 'desktop_mitm_root_cert',
+        severity: 'high',
+        ...categoryFields('firewall'),
+        title: `系统根证书库检测到 ${mitmMatches.length} 项本地抓包/MITM 代理证书`,
+        titleEn: `Detected ${mitmMatches.length} local MITM/proxy debugging root CA certificate(s)`,
+        evidence: `在系统受信任根证书中匹配到抓包/代理调试 CA（${tools.join('、')}），桌面端 TLS 证书环境检查会将其识别为中间人拦截特征。`,
+        evidenceEn: `Found trusted root CA(s) associated with proxy/MITM tools (${tools.join(', ')}), which desktop TLS posture checks flag as interception risk.`,
+        suggestion: '如不再调试抓包，请从系统受信任根证书存储中移除该抓包 CA；或改用受管浏览器并在干净的系统证书环境下使用 Claude。',
+        suggestionEn: 'Remove unused proxy debugging root CAs from the system trust store, or access Claude in a clean certificate environment.',
+        evidenceList: mitmMatches.slice(0, 15).map((m) => `${m.tool} · ${m.subject}（${m.store}）`),
+      });
+    }
+
+    if (suspiciousHosts.length > 0 || apiOverrides.length > 0) {
+      exposureHasRisk = true;
+      const parts = [];
+      if (suspiciousHosts.length > 0) parts.push(`非 EnvGuardCC 受管 hosts 中存在 ${suspiciousHosts.length} 条指向 Claude/风控域的自定义映射`);
+      if (apiOverrides.length > 0) parts.push(`检测到 ${apiOverrides.length} 处非官方 ANTHROPIC_BASE_URL 端点覆盖`);
+      const evidenceLines = [
+        ...suspiciousHosts.slice(0, 15).map((e) => `hosts 第 ${e.line} 行：${e.ip} ${e.host}`),
+        ...apiOverrides.slice(0, 10).map((o) => `${o.source} · ${o.key}=${o.maskedValue}`),
+      ];
+      localFindings.push({
+        id: 'desktop_custom_hosts_or_api_base',
+        severity: 'high',
+        ...categoryFields('network'),
+        title: '检测到非受管自定义 hosts 或非官方 API 端点覆盖',
+        titleEn: 'Detected unmanaged custom hosts entries or non-official API base override',
+        evidence: `${parts.join('；')}。桌面端与 CLI 风控模块会检查 hosts 修改痕迹及非官方中转端点（ANTHROPIC_BASE_URL）。`,
+        evidenceEn: `${suspiciousHosts.length} unmanaged Claude/risk-domain hosts entry(s) and ${apiOverrides.length} non-official API base override(s) found.`,
+        suggestion: '请清理 hosts 中手动添加或第三方工具残留的 Claude/Anthropic 映射，并移除指向第三方中转站的 ANTHROPIC_BASE_URL 环境变量。',
+        suggestionEn: 'Remove third-party Claude/Anthropic entries from hosts and unset any non-official ANTHROPIC_BASE_URL overrides.',
+        evidenceList: evidenceLines,
+      });
+    }
+
+    if (osLocale.osRegionMismatch) {
+      exposureHasRisk = true;
+      const signals = Array.isArray(osLocale.regionSignals) ? osLocale.regionSignals : [];
+      localFindings.push({
+        id: 'desktop_os_region_locale',
+        severity: 'medium',
+        ...categoryFields('desktop'),
+        title: '操作系统级地区/语言设置与海外出口不一致（影响桌面客户端）',
+        titleEn: 'OS-level region/language settings conflict with non-CN exit (affects Desktop client)',
+        evidence: `检测到 OS 级地区/语言包含中国大陆特征（${signals.slice(0, 3).join('；') || 'CN / zh-CN'}）。受管浏览器可通过沙箱隔离，但 Claude Desktop 等原生桌面客户端可直接读取系统级 GeoID 与首选语言列表。`,
+        evidenceEn: `OS-level region or preferred language list still carries CN/zh-CN signals (${signals.slice(0, 3).join('; ') || 'CN / zh-CN'}). Native desktop clients can query OS locale directly outside browser sandbox.`,
+        suggestion: '若需使用 Claude Desktop，可在系统「时间与语言 → 国家或地区」调整区域设置并移除中文首选语言；若不想修改整机系统语言，建议优先使用 EnvGuardCC 受管浏览器访问网页版 Claude。',
+        suggestionEn: 'Align OS region/preferred languages if using Claude Desktop, or prefer accessing Claude Web via the EnvGuardCC managed browser.',
+        evidenceList: signals.length > 0 ? signals : ['OS 地区/首选语言与当前海外出口地区不一致。'],
+      });
+    }
+
+    if (cnNtpHosts.length > 0) {
+      exposureHasRisk = true;
+      localFindings.push({
+        id: 'desktop_cn_ntp',
+        severity: 'medium',
+        ...categoryFields('network'),
+        title: `系统 NTP 时间服务器指向中国大陆源（${cnNtpHosts[0]}）`,
+        titleEn: `System NTP time server points to a China mainland host (${cnNtpHosts[0]})`,
+        evidence: `检测到系统时间同步源包含国内 NTP 服务器：${cnNtpHosts.join('、')}。桌面客户端的环境检查可能读取 NTP 配置以交叉核验地区一致性。`,
+        evidenceEn: `System NTP configuration includes mainland China server(s): ${cnNtpHosts.join(', ')}.`,
+        suggestion: '建议在系统时间设置中将 NTP 服务器切换为 time.windows.com、time.cloudflare.com 或 pool.ntp.org。',
+        suggestionEn: 'Switch the system NTP server to time.windows.com, time.cloudflare.com, or pool.ntp.org.',
+        evidenceList: [`当前系统 NTP 配置：${(ntpHosts.length > 0 ? ntpHosts : cnNtpHosts).join('、')}`],
+      });
+    }
+
+    if (exposedProxyPorts.length > 0) {
+      exposureHasRisk = true;
+      const tunRedundant = Boolean(proxyExposure.redundantSystemProxy);
+      localFindings.push({
+        id: 'desktop_default_proxy_port',
+        severity: 'medium',
+        ...categoryFields('network'),
+        title: tunRedundant
+          ? `TUN 已就绪但本机仍监听常见代理端口（${exposedProxyPorts.join('、')}）且开启了系统代理`
+          : `本机 127.0.0.1 正在监听常见默认代理端口（${exposedProxyPorts.join('、')}）`,
+        titleEn: tunRedundant
+          ? `Default proxy port(s) (${exposedProxyPorts.join(', ')}) and system proxy remain active while TUN is ready`
+          : `Common default proxy port(s) listening on 127.0.0.1 (${exposedProxyPorts.join(', ')})`,
+        evidence: `扫描到回环常见默认代理端口：${(exposedProxyAddresses.length > 0 ? exposedProxyAddresses : exposedProxyPorts).join('、')}${tunRedundant ? `，且系统代理 (${proxyExposure.systemProxyServer || 'enabled'}) 仍处于开启状态` : ''}。桌面端可能扫描 7890 等默认端口以识别 Clash / Sing-box 等代理特征。`,
+        evidenceEn: `Loopback default proxy port(s) active: ${(exposedProxyAddresses.length > 0 ? exposedProxyAddresses : exposedProxyPorts).join(', ')}${tunRedundant ? ' alongside an active system proxy' : ''}. Desktop checks may inspect ports like 7890 for proxy signatures.`,
+        suggestion: tunRedundant
+          ? '当前已走 TUN 透明路由，建议关闭代理客户端的「系统代理」开关，并将混合监听端口改离 7890/7897/10808 等常见默认端口（如改为 27890）；网页版受管浏览器不受本地端口扫描影响。'
+          : '可在代理客户端中将混合监听端口改为非默认端口（如 27890），EnvGuardCC 会自动跟随系统代理或虚拟网卡路由；或优先使用网页版受管浏览器。',
+        suggestionEn: tunRedundant
+          ? 'With TUN active, disable the redundant system proxy toggle and change the mixed listen port away from defaults like 7890 (e.g. 27890).'
+          : 'Change your proxy client port away from common defaults like 7890 (e.g. 27890); EnvGuardCC follows system proxy/TUN automatically.',
+        evidenceList: [
+          ...exposedProxyAddresses.map((addr) => `监听地址：${addr}`),
+          ...(proxyExposure.systemProxyEnabled ? [`系统代理已开启：${proxyExposure.systemProxyServer || 'ProxyEnable=1'}`] : []),
+        ],
+      });
+    }
+
+    if (posture.rdpDetected || posture.vmDetected) {
+      exposureHasRisk = true;
+      const flags = [];
+      if (posture.rdpDetected) flags.push('当前处于 RDP 远程桌面会话');
+      if (posture.vmDetected) flags.push(`检测到虚拟化硬件特征（${posture.vmHint}）`);
+      if (posture.sshdRunning) flags.push('本机 OpenSSH 服务 (sshd) 运行中');
+      localFindings.push({
+        id: 'desktop_remote_or_vm',
+        severity: 'medium',
+        ...categoryFields('desktop'),
+        title: posture.rdpDetected && posture.vmDetected
+          ? '当前处于远程桌面 (RDP) 且运行在虚拟机环境中'
+          : posture.rdpDetected
+            ? '当前正通过远程桌面 (RDP) 会话运行'
+            : '当前运行在虚拟机/云主机硬件环境中',
+        titleEn: posture.rdpDetected && posture.vmDetected
+          ? 'Running inside a virtual machine over a Remote Desktop (RDP) session'
+          : posture.rdpDetected
+            ? 'Running inside a Remote Desktop (RDP) session'
+            : 'Running inside a virtual machine / virtualized hardware environment',
+        evidence: `${flags.join('；')}。桌面端反欺诈模块会采集 RDP/远程会话与虚拟化硬件标记，在云桌面/批量虚拟机环境中风控权重明显偏高。`,
+        evidenceEn: `${flags.join('; ')}. Desktop anti-fraud checks inspect remote session and virtualization indicators.`,
+        suggestion: '如非必要，尽量避免在云主机 RDP 或共享虚拟机中直接登录 Claude Desktop；优先在物理机本地会话或受管浏览器中使用。',
+        suggestionEn: 'Avoid logging into Claude Desktop inside cloud RDP or shared VMs when possible; prefer a local physical session or managed web browser.',
+        evidenceList: flags,
+      });
+    }
+
+    if (posture.testSigning || posture.kernelDebug) {
+      exposureHasRisk = true;
+      const flags = [];
+      if (posture.testSigning) flags.push('Windows 内核测试签名模式 (TESTSIGNING) 已开启');
+      if (posture.kernelDebug) flags.push('Windows 内核调试模式 (DEBUG) 已开启');
+      localFindings.push({
+        id: 'desktop_security_posture',
+        severity: 'medium',
+        ...categoryFields('desktop'),
+        title: '系统处于测试签名或内核调试模式（易触发桌面端防篡改信号）',
+        titleEn: 'OS test-signing or kernel debugging mode is enabled (anti-tamper signal)',
+        evidence: `在系统启动参数中检测到：${flags.join('；')}。桌面端完整性/防篡改检查会将其归类为高风险调试或非受信任环境。`,
+        evidenceEn: `Detected in OS boot options: ${flags.join('; ')}, which desktop integrity/anti-tamper checks flag.`,
+        suggestion: '如非驱动开发需要，建议恢复正常签名启动模式（bcdedit /set testsigning off 并重启）；切勿使用注入/Hook Claude 客户端的第三方修改器。',
+        suggestionEn: 'Disable test-signing/kernel debugging if not needed for driver development, and avoid client-injection mods.',
+        evidenceList: [
+          ...flags,
+          ...(posture.secureBootEnabled === false ? ['参考：UEFI Secure Boot 当前未开启'] : []),
+        ],
+      });
+    }
+
+    const verifiedScopeZh = [
+      checkedFlags.mitmCerts ? '系统根证书' : null,
+      checkedFlags.hosts ? '非受管 hosts' : null,
+      checkedFlags.apiBase ? 'ANTHROPIC_BASE_URL' : null,
+      checkedFlags.osLocale ? 'OS 地区/语言' : null,
+      checkedFlags.ntp ? 'NTP 源' : null,
+      checkedFlags.proxyPorts ? '常见默认代理端口' : null,
+      checkedFlags.posture ? 'RDP/VM/内核启动基线' : null,
+    ].filter(Boolean);
+    const verifiedScopeEn = [
+      checkedFlags.mitmCerts ? 'trusted root CAs' : null,
+      checkedFlags.hosts ? 'unmanaged hosts' : null,
+      checkedFlags.apiBase ? 'ANTHROPIC_BASE_URL' : null,
+      checkedFlags.osLocale ? 'OS locale' : null,
+      checkedFlags.ntp ? 'NTP' : null,
+      checkedFlags.proxyPorts ? 'default proxy ports' : null,
+      checkedFlags.posture ? 'RDP/VM/boot flags' : null,
+    ].filter(Boolean);
+
+    if (!exposureHasRisk && verifiedScopeZh.length > 0) {
+      const cleanEvidence = [
+        `${checkedFlags.mitmCerts ? '抓包/MITM 根证书：0' : '抓包/MITM 根证书：当前平台未检测'} · ${checkedFlags.hosts ? '非受管 Claude hosts：0' : 'hosts：未读取'} · 非官方 API 端点覆盖：0`,
+        `${checkedFlags.ntp ? `系统 NTP 源：${ntpHosts.join('、') || '默认'}` : '系统 NTP 源：当前平台未检测'} · 常见默认代理端口监听：0`,
+        checkedFlags.posture
+          ? 'RDP 会话：否 · 虚拟机硬件：否 · 内核测试签名/调试：否'
+          : 'RDP / 虚拟机 / 内核启动基线：当前平台未检测（不作通过宣称）',
+      ];
+      passedChecks.push({
+        id: 'desktop_exposure_clean',
+        ...categoryFields('desktop'),
+        title: checkedFlags.mitmCerts && checkedFlags.posture
+          ? '桌面端暴露面自查通过（无抓包根证书、异常 hosts、默认代理端口或调试基线冲突）'
+          : '桌面端暴露面已检项通过（未检项不作通过宣称）',
+        titleEn: checkedFlags.mitmCerts && checkedFlags.posture
+          ? 'Desktop exposure audit clean (no MITM CA, custom hosts, default proxy ports, or tamper flags)'
+          : 'Desktop exposure checked items clean (uninspected platform items omitted)',
+        detail: `已只读核验 ${verifiedScopeZh.join('、')}，未发现明显桌面端暴露信号。`,
+        detailEn: `Read-only audit of ${verifiedScopeEn.join(', ')} found no exposure risks.`,
+        evidenceList: cleanEvidence,
+      });
+    }
+  }
+
+  // 13. Hardware Fingerprint Persistence Boundary Advisory (Informational only, never inflates verdict)
+  const hasHardwareLinkageTrigger = accountsSeen > 1
+    || localFindings.some((f) => [
+      'multi_account_fingerprint',
+      'history_multi_account',
+      'history_risk_events',
+      'account_restricted_or_hold',
+      'account_web_local_mismatch',
+    ].includes(f.id));
+  if (hasHardwareLinkageTrigger) {
+    localFindings.push({
+      id: 'desktop_hardware_fingerprint_boundary',
+      severity: 'info',
+      ...categoryFields('fingerprint'),
+      title: '硬件指纹边界提醒：封号或多号隔离场景建议优先使用受管 Web 浏览器',
+      titleEn: 'Hardware fingerprint boundary: prefer managed Web browser after bans or for multi-account isolation',
+      evidence: '本报告已检测到多账号切换、跨端账号不一致或历史风控/封禁记录。Claude Desktop 可读取操作系统级硬件标识（如 Windows MachineGuid、TPM 公钥、主板/BIOS 与磁盘特征），此类标识不会随「重置本地 Claude 数据」而改变。',
+      evidenceEn: 'Multi-account or historical risk/ban signals are present. Claude Desktop can read OS-level hardware IDs (MachineGuid, TPM keys, BIOS/disk) that cannot be cleared by wiping app directories.',
+      suggestion: '清理本地数据并更换独立出口 IP 后，建议优先通过 EnvGuardCC「受管浏览器」使用网页版 Claude（浏览器沙箱天然隔离本地硬件标识、7890 端口与 hosts 扫描）；不建议使用修改/注入 Claude Desktop 的第三方插件强行伪造硬件指纹，以免触发防篡改反制或带来主进程安全风险。',
+      suggestionEn: 'After resetting local data and switching to a clean exit IP, prefer Claude Web inside the EnvGuardCC managed browser (sandboxed from hardware IDs, local ports, and hosts). Avoid client-injection mods that spoof hardware fingerprints.',
+      evidenceList: [
+        '浏览器沙箱（Web 版）：无法读取 MachineGuid、TPM、磁盘型号、本地监听端口及 hosts 文件。',
+        '桌面客户端（Desktop）：具备宿主级原生查询权限；仅在确需本地 MCP/Cowork 时启用受管启动。',
+      ],
+    });
+  }
+
   const highCount = localFindings.filter((item) => item.severity === 'high').length;
   const mediumCount = localFindings.filter((item) => item.severity === 'medium').length;
   const verdict = highCount > 0 ? 'high_risk' : mediumCount > 0 ? 'attention' : 'clean';
@@ -2949,6 +3203,29 @@ export function buildHealthReport(snapshot, events = []) {
     );
   }
 
+  if (desktopExposure) {
+    const mitmCount = Array.isArray(desktopExposure.mitmCerts?.matches) ? desktopExposure.mitmCerts.matches.length : 0;
+    const hostCount = Array.isArray(desktopExposure.customHosts?.suspiciousEntries) ? desktopExposure.customHosts.suspiciousEntries.length : 0;
+    const apiCount = Array.isArray(desktopExposure.apiBase?.overrides) ? desktopExposure.apiBase.overrides.length : 0;
+    const portsList = Array.isArray(desktopExposure.proxyExposure?.ports) ? desktopExposure.proxyExposure.ports : [];
+    const ntpList = Array.isArray(desktopExposure.osLocale?.ntpHosts) ? desktopExposure.osLocale.ntpHosts : [];
+    const cnNtpList = Array.isArray(desktopExposure.osLocale?.cnNtpHosts) ? desktopExposure.osLocale.cnNtpHosts : [];
+    const postureObj = desktopExposure.posture && typeof desktopExposure.posture === 'object' ? desktopExposure.posture : {};
+    const checkedObj = desktopExposure.checked && typeof desktopExposure.checked === 'object'
+      ? desktopExposure.checked
+      : { mitmCerts: desktopExposure.platform === 'win32', posture: desktopExposure.platform === 'win32' };
+    mdLines.push(
+      '',
+      '## 桌面端暴露面核验（纯只读）',
+      '',
+      `- **系统地区 / 语言**: ${desktopExposure.osLocale?.geoName || desktopExposure.osLocale?.geoCountry || '—'} · Locale ${desktopExposure.osLocale?.systemLocale || '—'}${desktopExposure.osLocale?.osRegionMismatch ? '（与海外出口不一致）' : ''}`,
+      `- **系统 NTP 服务器**: ${ntpList.length > 0 ? ntpList.join('、') : '默认'}${cnNtpList.length > 0 ? '（含中国大陆 NTP 源）' : ''}`,
+      `- **抓包/MITM 根证书**: ${checkedObj.mitmCerts ? `${mitmCount} 项` : '当前平台未检测'} · **非受管 Claude hosts**: ${hostCount} 条 · **非官方 API 端点覆盖**: ${apiCount} 处`,
+      `- **本地默认代理端口监听**: ${portsList.length > 0 ? portsList.join('、') : '无'}${desktopExposure.proxyExposure?.redundantSystemProxy ? '（TUN 就绪且系统代理同时开启）' : ''}`,
+      `- **远程 / 虚拟化 / 启动基线**: ${checkedObj.posture ? `RDP=${postureObj.rdpDetected ? '是' : '否'} · VM=${postureObj.vmDetected ? `是 (${postureObj.vmHint || ''})` : '否'} · 测试签名/内核调试=${(postureObj.testSigning || postureObj.kernelDebug) ? '是' : '否'}` : '当前平台未检测'}`,
+    );
+  }
+
   mdLines.push(
     '',
     '## 本地已确认发现',
@@ -2996,6 +3273,7 @@ export function buildHealthReport(snapshot, events = []) {
     ...(claudeHistory ? { claudeHistory } : {}),
     ...(bootWake ? { bootWake } : {}),
     ...(accountCheck ? { accountCheck } : {}),
+    ...(desktopExposure ? { desktopExposure } : {}),
     localFindings,
     passedChecks,
     externalFactorsNote,
@@ -3010,6 +3288,7 @@ export function createSessionMonitor({
   inspectIdentities,
   inspectHistory,
   inspectBootWake,
+  inspectDesktopExposure,
   now = () => Date.now(),
   intervalMs = DEFAULT_INTERVAL_MS,
   maxEvents = DEFAULT_MAX_EVENTS,
@@ -3030,6 +3309,7 @@ export function createSessionMonitor({
   let latestHistory = null;
   let latestBootWake = null;
   let latestAccountCheck = null;
+  let latestDesktopExposure = null;
   let latestConflicts = [];
   let tunPausedByPower = false;
   const seenInterceptionIds = new Set();
@@ -3389,20 +3669,23 @@ export function createSessionMonitor({
 
     // 5. Unmanaged Claude Desktop
     if (ctx.unmanagedDesktop && typeof ctx.unmanagedDesktop === 'object') {
-      const detected = Boolean(ctx.unmanagedDesktop.detected);
-      const hasZhCn = Boolean(ctx.unmanagedDesktop.hasZhCnLang);
-      const wasActive = state.unmanagedDesktopActive;
-      state.unmanagedDesktopActive = detected;
-      if (detected) state.unmanagedDesktopHasZhCn = state.unmanagedDesktopHasZhCn || hasZhCn;
-      if (detected && (!wasActive || isBaseline)) {
-        state.unmanagedDesktopCount += 1;
-        await recordEvent({
-          at: timestamp,
-          level: 'warning',
-          kind: 'unmanaged_desktop_detected',
-          title: hasZhCn ? '检测到含 --lang=zh-CN 的非受管 Claude 桌面端' : '检测到非受管 Claude 桌面端',
-          detail: safeString(ctx.unmanagedDesktop.message, 320) || (hasZhCn ? '非受管进程携带 --lang=zh-CN 参数。' : '发现未使用受管数据目录的 Claude Desktop。'),
-        });
+      // Transient tasklist/PowerShell timeouts mark probeFailed=true; keep previous state instead of flapping.
+      if (!ctx.unmanagedDesktop.probeFailed) {
+        const detected = Boolean(ctx.unmanagedDesktop.detected);
+        const hasZhCn = Boolean(ctx.unmanagedDesktop.hasZhCnLang);
+        const wasActive = state.unmanagedDesktopActive;
+        state.unmanagedDesktopActive = detected;
+        if (detected) state.unmanagedDesktopHasZhCn = state.unmanagedDesktopHasZhCn || hasZhCn;
+        if (detected && (!wasActive || isBaseline)) {
+          state.unmanagedDesktopCount += 1;
+          await recordEvent({
+            at: timestamp,
+            level: 'warning',
+            kind: 'unmanaged_desktop_detected',
+            title: hasZhCn ? '检测到含 --lang=zh-CN 的非受管 Claude 桌面端' : '检测到非受管 Claude 桌面端',
+            detail: safeString(ctx.unmanagedDesktop.message, 320) || (hasZhCn ? '非受管进程携带 --lang=zh-CN 参数。' : '发现未使用受管数据目录的 Claude Desktop。'),
+          });
+        }
       }
     } else if (typeof ctx.unmanagedDesktopActive === 'boolean') {
       const wasActive = state.unmanagedDesktopActive;
@@ -3727,6 +4010,7 @@ export function createSessionMonitor({
     latestAccountCheck = null;
     latestHistory = null;
     latestBootWake = null;
+    latestDesktopExposure = null;
     latestConflicts = [];
     tunPausedByPower = false;
 
@@ -3810,6 +4094,7 @@ export function createSessionMonitor({
       ...(latestHistory ? { claudeHistory: latestHistory } : {}),
       ...(latestBootWake ? { bootWake: latestBootWake } : {}),
       ...(latestAccountCheck ? { accountCheck: latestAccountCheck } : {}),
+      ...(latestDesktopExposure ? { desktopExposure: latestDesktopExposure } : {}),
       recentEvents: events.slice(-RECENT_EVENT_LIMIT).reverse(),
     };
   }
@@ -3854,6 +4139,22 @@ export function createSessionMonitor({
     return latestBootWake;
   }
 
+  async function refreshDesktopExposure() {
+    if (typeof inspectDesktopExposure !== 'function') return latestDesktopExposure;
+    try {
+      const next = await inspectDesktopExposure({
+        tunState: state.tunState,
+        exitCountryCode: state.currentExit?.countryCode ?? null,
+      });
+      if (next && typeof next === 'object') {
+        latestDesktopExposure = next;
+      }
+    } catch {
+      // Ignore transient desktop exposure inspection errors
+    }
+    return latestDesktopExposure;
+  }
+
   function setAccountCheck(next) {
     latestAccountCheck = next && typeof next === 'object' ? { ...next } : null;
     return latestAccountCheck;
@@ -3862,15 +4163,12 @@ export function createSessionMonitor({
   async function generateReport({ refresh = true } = {}) {
     if (refresh) {
       await sampleNow();
-      if (typeof inspectIdentities === 'function') {
-        await refreshIdentities();
-      }
-      if (typeof inspectHistory === 'function') {
-        await refreshHistory();
-      }
-      if (typeof inspectBootWake === 'function') {
-        await refreshBootWake();
-      }
+      await Promise.all([
+        typeof inspectIdentities === 'function' ? refreshIdentities() : Promise.resolve(),
+        typeof inspectHistory === 'function' ? refreshHistory() : Promise.resolve(),
+        typeof inspectBootWake === 'function' ? refreshBootWake() : Promise.resolve(),
+        typeof inspectDesktopExposure === 'function' ? refreshDesktopExposure() : Promise.resolve(),
+      ]);
     }
     const snap = snapshot();
     const report = buildHealthReport(snap, getEvents());

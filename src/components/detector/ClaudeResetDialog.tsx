@@ -430,6 +430,17 @@ export function ClaudeResetDialog({ locale, onClose, onComplete, previewReset, e
                   )}
                 </p>
               )}
+              <div className="claude-reset-dialog__reminders" style={{ marginTop: 10 }}>
+                <strong>
+                  {text('硬件指纹边界提示（Web 浏览器 vs 桌面客户端）：', 'Hardware Fingerprint Boundary (Web Browser vs Desktop App):')}
+                </strong>
+                <p className="workspace-meta" style={{ margin: '4px 0 0' }}>
+                  {text(
+                    '清理本地目录与凭据不会改变操作系统级硬件标识（如 Windows MachineGuid、TPM 公钥、主板/BIOS 信息）。若本机此前发生过封号或需严格隔离新旧账号，建议优先使用「启动保护浏览器」访问网页版 Claude（浏览器沙箱天然隔离本地硬件标识、7890 端口与 hosts 扫描），避免直接在同一宿主机重登 Claude Desktop，也切勿使用注入篡改客户端的第三方插件。',
+                    'Resetting app directories and credentials does not change OS-level hardware IDs (Windows MachineGuid, TPM keys, BIOS/board). If this machine experienced a ban or needs strict account isolation, prefer Claude Web inside the EnvGuardCC managed browser (sandboxed from hardware IDs, local proxy ports, and hosts) instead of relogging directly into Claude Desktop, and avoid third-party client-injection mods.'
+                  )}
+                </p>
+              </div>
               {postResetError && <p className="claude-reset-dialog__alert" role="alert">{postResetError}</p>}
             </section>
             {renderManualReminders(completedResult.manualReminders ?? [], true)}
