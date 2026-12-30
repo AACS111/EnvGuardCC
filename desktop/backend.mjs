@@ -9,6 +9,7 @@ import { startDesktopServices } from './start-services.mjs';
 import { smokeHelperOptions } from './verification.mjs';
 import { createDesktopSettings } from '../scripts/desktop-settings.mjs';
 import { createClaudeReset } from '../scripts/claude-reset.mjs';
+import { consumeUpdateResumeToken, createAppUpdater } from '../scripts/app-updater.mjs';
 
 // Windows GUI launches can inherit a closed stderr pipe. Logging failure must
 // leave the control service and its network recovery loop running.
@@ -73,6 +74,7 @@ if (!process.env.CHECKCC_DESKTOP_USER_DATA) throw new Error('缺少桌面用户�
 process.env.CHECKCC_STATE_DIR ||= path.join(process.env.CHECKCC_DESKTOP_USER_DATA, 'state');
 process.env.CHECKCC_NODE_EXECUTABLE = process.execPath;
 let helper, gateway, site, settings, powerTimer, stopping, servicesReady, resetPending = false, lastResetPreview = null;
+let updateResumeToken = null, updater = null;
 let queue = Promise.resolve(), powerQueue = Promise.resolve(), shutdownPromise = null, shutdownRestored = false, startupServicesCompleted = false, servicesRunning = false, exiting = false;
 const activeWrites = new Set();
 let finishStartup;
@@ -80,7 +82,7 @@ const startupFinished = new Promise(resolve => { finishStartup = resolve; });
 let login = { openAtLogin: false, status: null };
 const protocol = createProtocol({ input: process.stdin, output: process.stdout,
   dispatch: (method, params) => {
-    if (method === 'shutdown') {
+    if (method === 'shutdown' || method === 'getUpdateStatus' || method === 'startAppUpdate' || method === 'cancelAppUpdate' || method === 'dismissUpdateOutcome') {
       return startupFinished.then(() => dispatch(method, params));
     }
     if (method === 'powerSuspend' || method === 'powerWake' || method === 'powerDisplayOff' || method === 'powerDisplayOn') {
@@ -172,6 +174,22 @@ async function dispatch(method, params) {
       })().finally(() => { shutdownPromise = null; });
     }
     return shutdownPromise;
+  }
+  if (method === 'getUpdateStatus') {
+    return updater ? updater.getStatus() : { phase: 'idle', busy: false, canCancel: false, lastOutcome: null };
+  }
+  if (method === 'startAppUpdate') {
+    if (!updater) throw new Error('更新服务尚未就绪。');
+    if (stopping) throw new Error('应用正在退出。');
+    return updater.startUpdate({ confirmed: Boolean(params && typeof params === 'object' && params.confirmed === true) });
+  }
+  if (method === 'cancelAppUpdate') {
+    if (!updater) return { cancelled: false };
+    return updater.cancelUpdate();
+  }
+  if (method === 'dismissUpdateOutcome') {
+    if (!updater) return { dismissed: true };
+    return await updater.dismissOutcome();
   }
   if (stopping) throw new Error('应用正在退出。');
   if (method === 'powerSuspend' || method === 'powerWake' || method === 'powerDisplayOff' || method === 'powerDisplayOn') {
@@ -315,6 +333,15 @@ async function dispatch(method, params) {
 try {
   if (!devURL) login = await safeReadLogin();
   settings = await store.load();
+  updateResumeToken = await consumeUpdateResumeToken(process.env.CHECKCC_STATE_DIR).catch(() => null);
+  const currentPkg = (() => {
+    try { return JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')); }
+    catch { return {}; }
+  })();
+  const runtimeMeta = (() => {
+    try { return JSON.parse(fs.readFileSync(path.join(root, 'runtime-manifest.json'), 'utf8')); }
+    catch { return {}; }
+  })();
   const { createGateway } = await import('../scripts/claude-gateway.mjs');
   let tunReadyFn = () => false;
   let canForwardDirectFn = () => false;
@@ -350,6 +377,38 @@ try {
     origin = `http://127.0.0.1:${site.address().port}`;
     headers.Origin = origin;
   }
+  updater = createAppUpdater({
+    userData: process.env.CHECKCC_DESKTOP_USER_DATA,
+    stateDir: process.env.CHECKCC_STATE_DIR,
+    bundledBackendDir: process.env.CHECKCC_BUNDLED_BACKEND_DIR || root,
+    currentVersion: currentPkg.version ?? null,
+    nativeFingerprint: process.env.CHECKCC_NATIVE_FINGERPRINT || runtimeMeta.nativeFingerprint || null,
+    installMode: process.env.CHECKCC_INSTALL_MODE || (devURL ? 'dev' : (process.platform === 'darwin' ? 'macos-app' : 'windows-portable')),
+    platform: process.platform,
+    checkUpdates: async ({ force = true } = {}) => {
+      const response = await fetch(`${process.env.CHECKCC_GATEWAY_URL}/__checkcc/updates${force ? '?force=1' : ''}`, {
+        headers: { Origin: origin, 'X-CheckCC-Client': 'gateway-ui', 'X-CheckCC-Token': authToken },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!response.ok) throw new Error('更新检查服务暂不可用。');
+      return response.json();
+    },
+    getProtectionState: () => report(true),
+    prepareRuntimeForUpdate: async () => {
+      const response = await fetch(`${helper.url}/prepare-update`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: '{}',
+        signal: AbortSignal.timeout(30000),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || '关闭本机 Claude 或暂停防护失败。');
+      return payload;
+    },
+    shutdownBackend: () => dispatch('shutdown'),
+    requestHostApply: (plan) => native('apply_update', plan),
+  });
+  await updater.init();
   // 页面能访问就先出窗口：应用启动保护可能需要等待出口验证，
   // 不能把它们挡在窗口前面，否则用户看到托盘图标却半分钟没有界面。
   protocol.send({ type: 'ready', url: origin, ports, token: authToken });
@@ -384,7 +443,10 @@ async function startServices() {
       .finally(() => { powerInFlight = false; });
   };
   try {
-    await startDesktopServices({ autoStartProtection: settings.autoStartProtection,
+    const effectiveAutoStartProtection = Boolean(
+      settings.autoStartProtection || updateResumeToken?.resumeProtection === true
+    );
+    await startDesktopServices({ autoStartProtection: effectiveAutoStartProtection,
       stopping: () => stopping, configureProtection: applyStartupProtection });
   } finally {
     servicesRunning = false;

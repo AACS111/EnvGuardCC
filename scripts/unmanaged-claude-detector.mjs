@@ -9,7 +9,7 @@ export const CLAUDE_CLI_PATH_PATTERN = /(?:^|[\\/])(?:\.claude|\.local[\\/]bin|c
 const ELECTRON_SUBPROCESS_PATTERN = /(?:^|\s)--type=/i;
 const ZH_CN_LANG_PATTERN = /(?:^|\s)--lang(?:=|\s+)["']?zh(?:[-_]cn|[-_]hans)?\b/i;
 
-function emptyResult() {
+function emptyResult(extra = {}) {
   return {
     detected: false,
     desktopRunning: false,
@@ -17,6 +17,8 @@ function emptyResult() {
     count: 0,
     pids: [],
     message: null,
+    probeFailed: false,
+    ...extra,
   };
 }
 
@@ -146,7 +148,7 @@ export function inspectClaudeProcesses(rows, { stateDir = '', managedPids = [] }
 async function defaultRun(command, args) {
   return execFileAsync(command, args, {
     windowsHide: true,
-    timeout: 1800,
+    timeout: 5000,
     maxBuffer: 1024 * 1024,
   });
 }
@@ -177,7 +179,7 @@ export async function detectUnmanagedClaudeDesktop({
       return emptyResult();
     }
   } catch {
-    return emptyResult();
+    return emptyResult({ probeFailed: true });
   }
 
   try {
@@ -203,9 +205,9 @@ ConvertTo-Json -InputObject $items -Compress`;
       script,
     ]);
     const rows = parseCimJson(result?.stdout ?? result);
-    return inspectClaudeProcesses(rows, { stateDir, managedPids });
+    return { ...inspectClaudeProcesses(rows, { stateDir, managedPids }), probeFailed: false };
   } catch {
-    return emptyResult();
+    return emptyResult({ probeFailed: true });
   }
 }
 
@@ -236,8 +238,16 @@ export function createUnmanagedClaudeStatusReader(read, { now = () => Date.now()
       pending = (async () => {
         try {
           const next = await read();
-          const result = next && typeof next === 'object' ? next : emptyResult();
-          if (currentRevision === revision) { cached = result; cachedAt = now(); }
+          const result = next && typeof next === 'object' ? next : emptyResult({ probeFailed: true });
+          if (currentRevision === revision) {
+            if (result.probeFailed === true) {
+              // Preserve the last confirmed state on transient PowerShell/CIM timeouts so monitoring never flaps.
+              cachedAt = now();
+              return cachedAt > 0 && cached.detected ? cached : result;
+            }
+            cached = result;
+            cachedAt = now();
+          }
           return result;
         } catch {
           return cached;

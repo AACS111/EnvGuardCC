@@ -42,7 +42,16 @@ pnpm desktop:installer
 
 打包先在隔离源目录导出 Next 页面并核验 CSS 与源码哈希，再构建 Tauri。完整前端只作为后台资源复制一次。后台携带官方 Node v22.23.2，版本与官方 SHASUMS256 校验值固定在 `scripts/node-runtime-manifest.json`；已缓存的压缩包每次仍须通过 SHA-256 校验，缓存存在时不再联网获取校验文件。更新 Node 版本时须从清单中的官方来源同步校验值。保留 TypeScript、运行时源码和对应平台的 classic-level 原生依赖，支持内置模拟测试。
 
-产物位于 `node_modules/.checkcc-dist`：Windows 为 `EnvGuardCC-Windows-x64.zip` 和 `EnvGuardCC-Setup-<版本>.exe`；macOS 为 `EnvGuardCC-macOS-arm64.zip` 和 `EnvGuardCC-<版本>-arm64.dmg`。
+产物位于 `node_modules/.checkcc-dist`：Windows 为 `EnvGuardCC-Windows-x64.zip`、`EnvGuardCC-Setup-<版本>.exe` 与 L1 核心热更包 `EnvGuardCC-core-<版本>-Windows-x64.tar.gz`；macOS 为 `EnvGuardCC-macOS-arm64.zip`、`EnvGuardCC-<版本>-arm64.dmg` 与 L1 核心热更包 `EnvGuardCC-core-<版本>-macOS-arm64.tar.gz`。
+
+## 应用内双层自更新与开源自托管签名
+
+桌面客户端内置双层自更新引擎（支持 Windows 安装版、Windows 便携 ZIP 版与 macOS App）：
+
+- **L1 极速核心热更新**：构建期根据 Rust 宿主源码、Node 运行时清单、原生依赖与平台防误连/时区服务计算 32 位 `nativeFingerprint`。若新版本指纹与当前宿主一致，自动只下载约 2–3 MiB 的 `EnvGuardCC-core-*.tar.gz`（不含 `node`、Rust 宿主与原生依赖），校验后写入 `<user_data>/updates/core/releases/<version>` 槽位并重启切换；启动前两轮未就绪时宿主自动回滚至上一稳定版本。
+- **L2 整包原生原子更新**：当底层宿主或运行时指纹变化时，自动按运行形态选择 NSIS 静默安装包、Windows 便携 ZIP 或 macOS App ZIP，由临时目录中的原生 Rust 接力进程等待旧 PID 完全退出后执行原地覆盖或原子目录替换（失败自动回滚）并重启。
+- **安全交接默认流程**：更新包在后台复用已配置代理完成下载、Ed25519 验签与 SHA-256 校验（期间保持防护不断线）；就绪后依次执行：暂停当前防护 → 关闭本机 Claude 桌面进程与受管浏览器 → 恢复系统网络/代理/时区原始配置 → 应用更新并重启 → 若更新前开启了防护则重启后自动重新开启。
+- **开源自托管与 Ed25519 签名**：运行 `node scripts/generate-update-key.mjs --write-public-key` 生成发布密钥对，将公钥写入 `scripts/update-public-key.json`（或构建期注入 `CHECKCC_UPDATE_PUBLIC_KEY`），私钥仅保存在 CI Secret `ENVGUARD_UPDATE_PRIVATE_KEY`。可选通过 `CHECKCC_UPDATE_ENDPOINT`（元数据中转）与 `CHECKCC_UPDATE_MIRROR`（下载加速镜像）自托管分发；所有镜像均强制受 Ed25519 签名与 SHA-256 约束。
 
 Windows 安装器在系统缺少 WebView2 时联网安装。便携 ZIP 不携带 WebView2，需先在系统安装。安装器识别旧版 electron-builder NSIS 的注册记录，在旧目录替换客户端；发现旧版仍运行则停止，用户数据不随卸载删除。仅清理已识别旧安装中的 Electron 运行文件。
 

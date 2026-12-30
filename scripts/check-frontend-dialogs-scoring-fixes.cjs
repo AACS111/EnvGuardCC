@@ -1179,6 +1179,11 @@ test('AppUpdateNotice preserves error code on failed recheck, ExitPolicySettings
     const { AppUpdateNotice } = loadWithMocks('src/components/detector/AppUpdateNotice.tsx', {
       '../../../package.json': { version: '0.3.6' },
       '@/detection/app-updates': {
+        hasDesktopUpdater: () => false,
+        readDesktopUpdateStatus: async () => null,
+        startDesktopAppUpdate: async () => null,
+        cancelDesktopAppUpdate: async () => ({ cancelled: false }),
+        dismissDesktopUpdateOutcome: async () => ({ dismissed: true }),
         readAppUpdate: async () => {
           updateCall += 1;
           if (updateCall === 1) {

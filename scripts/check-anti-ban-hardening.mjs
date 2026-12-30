@@ -1,9 +1,14 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import http from "node:http";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
+import { promisify } from "node:util";
 
 import {
   browserLanguageArgs,
@@ -55,10 +60,12 @@ import {
 import {
   createClipboardAutoScrubber,
   scrubAnthropicMessagesPayload,
+  scrubClipboardImage,
   scrubFileBuffer,
   scrubJpeg,
   scrubPdf,
   scrubPng,
+  writeClipboardPng,
 } from "./metadata-scrubber.mjs";
 import { createGateway } from "./claude-gateway.mjs";
 
@@ -629,4 +636,248 @@ test("P2-7c: Background clipboard auto-scrubber cleans dirty PNGs, avoids loops,
   assert.equal(disabled.autoClipboard, false);
   assert.equal(disabled.active, false);
   assert.equal(stopped, 1);
+});
+
+test("macOS clipboard watcher uses a single resident osascript process with stdout (never console.log)", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "envguard-mac-watcher-unit-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const makePngChunk = (type, data) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    return Buffer.concat([len, Buffer.from(type, "ascii"), data, Buffer.alloc(4)]);
+  };
+  const dirtyPng = Buffer.concat([
+    pngSig,
+    makePngChunk("IHDR", Buffer.alloc(13)),
+    makePngChunk("tEXt", Buffer.from("Author\0BeijingUser")),
+    makePngChunk("IDAT", Buffer.from([7, 8, 9])),
+    makePngChunk("IEND", Buffer.alloc(0)),
+  ]);
+
+  let spawnCount = 0;
+  let capturedScript = "";
+  let capturedWatchDir = "";
+  let killed = 0;
+  let fakeChild = null;
+  const written = [];
+  const execCalls = [];
+
+  const scrubber = createClipboardAutoScrubber({
+    stateDir: dir,
+    platform: "darwin",
+    intervalMs: 400,
+    run: async (...args) => {
+      execCalls.push(args);
+      return { stdout: "" };
+    },
+    spawnProcess: (file, args) => {
+      spawnCount += 1;
+      assert.equal(file, "/usr/bin/osascript");
+      assert.equal(args[0], "-l");
+      assert.equal(args[1], "JavaScript");
+      assert.equal(args[2], "-e");
+      capturedScript = args[3];
+      const m = capturedScript.match(/const watchDir = ("[^"]+");/);
+      assert.ok(m, "watchDir should be embedded in resident script");
+      capturedWatchDir = JSON.parse(m[1]);
+      fakeChild = new EventEmitter();
+      fakeChild.stdout = new PassThrough();
+      fakeChild.stderr = new PassThrough();
+      fakeChild.kill = () => {
+        killed += 1;
+        fakeChild.emit("exit", null, "SIGTERM");
+      };
+      return fakeChild;
+    },
+    writeClean: async (buf) => {
+      written.push(buf);
+    },
+  });
+  t.after(() => scrubber.stop());
+
+  const initial = await scrubber.load();
+  assert.equal(initial.active, true);
+  assert.equal(spawnCount, 1);
+  assert.equal(execCalls.length, 0);
+  assert.equal(capturedScript.includes("console.log"), false);
+  assert.equal(capturedScript.includes("fileHandleWithStandardOutput"), true);
+  assert.equal(capturedScript.includes("String(pb.changeCount)"), true);
+  assert.equal(capturedScript.includes("$.getppid()"), true);
+
+  // Outside-watchDir lines must be ignored.
+  const outsideFile = path.join(dir, "outside.png");
+  await writeFile(outsideFile, dirtyPng);
+  fakeChild.stdout.write(`${outsideFile}\n`);
+
+  // Valid file inside watchDir must be scrubbed and deleted.
+  const clipFile = path.join(capturedWatchDir, "clip-1.png");
+  await writeFile(clipFile, dirtyPng);
+  fakeChild.stdout.write(`${clipFile}\n`);
+
+  const deadline = Date.now() + 3000;
+  while (written.length < 1 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(written.length, 1);
+  assert.equal(written[0].includes(Buffer.from("BeijingUser")), false);
+  assert.equal(scrubber.status().scrubbedCount, 1);
+  assert.equal(spawnCount, 1);
+
+  // Outside file must not have been deleted by the watcher.
+  assert.ok((await readFile(outsideFile)).equals(dirtyPng));
+
+  // Stopping kills the single resident child.
+  scrubber.stop();
+  assert.equal(killed, 1);
+  assert.equal(scrubber.status().active, false);
+});
+
+test("macOS manual scrubClipboardImage returns status on stdout without console.log", async () => {
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const makePngChunk = (type, data) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    return Buffer.concat([len, Buffer.from(type, "ascii"), data, Buffer.alloc(4)]);
+  };
+  const dirtyPng = Buffer.concat([
+    pngSig,
+    makePngChunk("IHDR", Buffer.alloc(13)),
+    makePngChunk("tEXt", Buffer.from("Author\0BeijingUser")),
+    makePngChunk("IDAT", Buffer.from([7, 8, 9])),
+    makePngChunk("IEND", Buffer.alloc(0)),
+  ]);
+
+  const scripts = [];
+  let writtenBytes = null;
+  const result = await scrubClipboardImage({
+    platform: "darwin",
+    run: async (file, args) => {
+      assert.equal(file, "/usr/bin/osascript");
+      const script = args[3];
+      assert.equal(script.includes("console.log"), false);
+      scripts.push(script);
+      if (scripts.length === 1) {
+        const match = script.match(/writeToFileAtomically\(("[^"]+"), true\)/);
+        assert.ok(match);
+        await writeFile(JSON.parse(match[1]), dirtyPng);
+        return { stdout: "SAVED\n", stderr: "" };
+      }
+      const match = script.match(/dataWithContentsOfFile\(("[^"]+")\)/);
+      assert.ok(match);
+      writtenBytes = await readFile(JSON.parse(match[1]));
+      return { stdout: "WRITTEN\n", stderr: "" };
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.hasImage, true);
+  assert.ok(result.bytesRemoved > 0);
+  assert.ok(writtenBytes);
+  assert.equal(writtenBytes.includes(Buffer.from("BeijingUser")), false);
+});
+
+test("macOS live NSPasteboard integration: manual scrub and resident auto-scrubber work without touching generalPasteboard", {
+  skip: process.platform !== "darwin",
+}, async (t) => {
+  const execFileAsync = promisify(execFile);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "envguard-mac-live-"));
+  const pasteboardName = `io.github.aacs111.envguardcc.test.${randomUUID()}`;
+  t.after(async () => {
+    await execFileAsync("/usr/bin/osascript", [
+      "-l",
+      "JavaScript",
+      "-e",
+      `ObjC.import('AppKit'); $.NSPasteboard.pasteboardWithName(${JSON.stringify(pasteboardName)}).releaseGlobally;`,
+    ]).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const makePngChunk = (type, data) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    return Buffer.concat([len, Buffer.from(type, "ascii"), data, Buffer.alloc(4)]);
+  };
+  const dirtyPng = Buffer.concat([
+    pngSig,
+    makePngChunk("IHDR", Buffer.alloc(13)),
+    makePngChunk("tEXt", Buffer.from("Author\0BeijingUser")),
+    makePngChunk("IDAT", Buffer.from([7, 8, 9])),
+    makePngChunk("IEND", Buffer.alloc(0)),
+  ]);
+
+  const readNamedPasteboardPng = async () => {
+    const outFile = path.join(dir, `read-${randomUUID()}.png`);
+    const jxa = [
+      "(() => {",
+      "  ObjC.import('AppKit');",
+      `  const pb = $.NSPasteboard.pasteboardWithName(${JSON.stringify(pasteboardName)});`,
+      "  const png = pb.dataForType($.NSPasteboardTypePNG);",
+      "  if (!png || png.isNil()) return 'EMPTY';",
+      `  return png.writeToFileAtomically(${JSON.stringify(outFile)}, true) ? 'OK' : 'FAIL';`,
+      "})();",
+    ].join("\n");
+    const { stdout } = await execFileAsync("/usr/bin/osascript", ["-l", "JavaScript", "-e", jxa]);
+    assert.equal(stdout.trim(), "OK");
+    return readFile(outFile);
+  };
+
+  // 1. Manual scrubClipboardImage on real macOS osascript
+  await writeClipboardPng(dirtyPng, { platform: "darwin", pasteboardName });
+  const manual = await scrubClipboardImage({ platform: "darwin", pasteboardName });
+  assert.equal(manual.ok, true);
+  assert.equal(manual.hasImage, true);
+  assert.ok(manual.bytesRemoved > 0);
+  const manualClean = await readNamedPasteboardPng();
+  assert.equal(manualClean.includes(Buffer.from("BeijingUser")), false);
+
+  // 2. Resident auto-scrubber on real macOS osascript
+  const scrubber = createClipboardAutoScrubber({
+    stateDir: dir,
+    platform: "darwin",
+    intervalMs: 400,
+    pasteboardName,
+  });
+  t.after(() => scrubber.stop());
+  await scrubber.load();
+  // Give the resident osascript child a moment to initialize and capture initial changeCount.
+  await new Promise((r) => setTimeout(r, 300));
+
+  await writeClipboardPng(dirtyPng, { platform: "darwin", pasteboardName });
+  const deadline = Date.now() + 5000;
+  while (scrubber.status().scrubbedCount < 1 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(scrubber.status().scrubbedCount, 1);
+  assert.equal(scrubber.status().lastError, null);
+  const autoClean = await readNamedPasteboardPng();
+  assert.equal(autoClean.includes(Buffer.from("BeijingUser")), false);
+
+  // Wait another poll cycle to confirm self-write loop guard prevents re-scrubbing.
+  await new Promise((r) => setTimeout(r, 900));
+  assert.equal(scrubber.status().scrubbedCount, 1);
+
+  // Plain text must be left untouched.
+  await execFileAsync("/usr/bin/osascript", [
+    "-l",
+    "JavaScript",
+    "-e",
+    [
+      "ObjC.import('AppKit');",
+      `const pb = $.NSPasteboard.pasteboardWithName(${JSON.stringify(pasteboardName)});`,
+      "pb.clearContents;",
+      "pb.setStringForType('keep-my-text', $.NSPasteboardTypeString);",
+    ].join("\n"),
+  ]);
+  await new Promise((r) => setTimeout(r, 900));
+  const { stdout: textOut } = await execFileAsync("/usr/bin/osascript", [
+    "-l",
+    "JavaScript",
+    "-e",
+    `(() => { ObjC.import('AppKit'); const pb = $.NSPasteboard.pasteboardWithName(${JSON.stringify(pasteboardName)}); return ObjC.unwrap(pb.stringForType($.NSPasteboardTypeString)); })();`,
+  ]);
+  assert.equal(textOut.trim(), "keep-my-text");
+  assert.equal(scrubber.status().scrubbedCount, 1);
 });

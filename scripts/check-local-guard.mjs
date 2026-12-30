@@ -1296,6 +1296,16 @@ test('windowsClaudeTargets 覆盖独立版 Claude Code 路径与运行中进程�
   await guard.engage({ preferCachedTargets: false });
   assert.equal(findCalls, 2, '显式禁用缓存时应重新枚举目标');
 
+  // 退出时即使目标缓存超过 2 分钟 TTL，也应直接复用已有缓存避免退出卡在 PowerShell Appx 扫描
+  const realDateNow = Date.now;
+  Date.now = () => realDateNow() + 60 * 60 * 1000;
+  try {
+    await guard.shutdown({ keepEngaged: true });
+    assert.equal(findCalls, 2, 'shutdown 应复用已过期的非空目标缓存，加速退出恢复');
+  } finally {
+    Date.now = realDateNow;
+  }
+
   // 回归：hosts 被锁定但防火墙规则已生效时，后续 release({ force: false }) 仍须执行防火墙清理
   const lockedHostsFile = path.join(dir, 'hosts-locked');
   await writeFile(lockedHostsFile, '127.0.0.1 localhost\n', 'utf8');

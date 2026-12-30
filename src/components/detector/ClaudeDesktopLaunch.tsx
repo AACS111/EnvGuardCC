@@ -130,7 +130,7 @@ export function ClaudeDesktopLaunch({ locale, connected, protectionEnabled }: { 
   const failure = error || readError || status?.error || (running && last?.state === 'failed' ? text('最近一次连接失败：', 'Last connection failed: ') + last.error : '');
   const hint = running ? text('关闭所有 Claude 桌面客户端实例。', 'Close all Claude Desktop instances.')
     : standard ? text('普通打开使用系统网络。需要防止隧道断线后直连时，请在系统防火墙或 TUN 客户端启用断线阻断。', 'Normal launch uses system networking. To block direct connections after tunnel loss, enable fail-closed egress in the firewall or TUN client.')
-    : text('通过 EnvGuardCC 代理启动，对齐出口语言与环境。', 'Starts through the EnvGuardCC managed launcher aligned with exit locale.');
+    : text('通过 EnvGuardCC 代理启动，对齐出口语言与环境。注意：桌面端可读取系统硬件与本地端口，若本机曾封号或需多号严格隔离，建议优先使用受管 Web 浏览器。', 'Starts through the EnvGuardCC managed launcher aligned with exit locale. Note: Desktop apps can read OS hardware/local ports; prefer the managed Web browser for post-ban or strict multi-account isolation.');
   const title = [detail, failure, hint].filter(Boolean).join('\n');
   const label = stopping ? text('关闭中…', 'Closing…') : starting ? text('启动中…', 'Starting…')
     : running ? text('关闭 Claude', 'Close Claude') : standard ? text('普通打开 Claude', 'Open Claude normally') : text('Claude 启动', 'Launch Claude');

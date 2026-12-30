@@ -235,6 +235,59 @@ export type RiskDomainCheckResult = {
   items: RiskDomainCheckItem[];
 };
 
+export type DesktopExposureAudit = {
+  scannedAt: string;
+  platform: string;
+  checked?: {
+    hosts: boolean;
+    apiBase: boolean;
+    osLocale: boolean;
+    ntp: boolean;
+    proxyPorts: boolean;
+    mitmCerts: boolean;
+    posture: boolean;
+  };
+  customHosts: {
+    suspiciousEntries: Array<{ line: number; ip: string; host: string }>;
+    totalNonCommentEntries: number;
+  };
+  apiBase: {
+    overrides: Array<{ key: string; source: string; host: string; maskedValue: string }>;
+  };
+  osLocale: {
+    geoId: number | null;
+    geoCountry: string | null;
+    geoName: string | null;
+    systemLocale: string | null;
+    currentCulture: string | null;
+    userLanguages: string[];
+    osRegionMismatch: boolean;
+    regionSignals: string[];
+    ntpHosts: string[];
+    cnNtpHosts: string[];
+  };
+  mitmCerts: {
+    matches: Array<{ tool: string; subject: string; store: string }>;
+  };
+  posture: {
+    rdpDetected: boolean;
+    sshdRunning: boolean;
+    vmDetected: boolean;
+    vmHint: string | null;
+    testSigning: boolean;
+    kernelDebug: boolean;
+    secureBootEnabled: boolean | null;
+  };
+  proxyExposure: {
+    addresses: string[];
+    ports: string[];
+    hasDefaultPorts: boolean;
+    systemProxyEnabled: boolean;
+    systemProxyServer: string | null;
+    redundantSystemProxy: boolean;
+  };
+};
+
 export type SessionMonitorSnapshot = {
   active: boolean;
   startedAt: string | null;
@@ -265,6 +318,7 @@ export type SessionMonitorSnapshot = {
   claudeHistory?: ClaudeHistoryAudit;
   bootWake?: BootWakeAudit;
   accountCheck?: ClaudeAccountCheckResult;
+  desktopExposure?: DesktopExposureAudit;
   recentEvents: SessionMonitorEvent[];
 };
 
@@ -307,6 +361,7 @@ export type HealthReport = {
   claudeHistory?: ClaudeHistoryAudit;
   bootWake?: BootWakeAudit;
   accountCheck?: ClaudeAccountCheckResult;
+  desktopExposure?: DesktopExposureAudit;
   localFindings: HealthReportFinding[];
   passedChecks: HealthReportPassedCheck[];
   externalFactorsNote: string;

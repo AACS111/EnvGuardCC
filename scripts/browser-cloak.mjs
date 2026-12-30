@@ -34,7 +34,11 @@ export class BrowserCloakController {
   async run(origin, { launch, force, opEpoch }) {
     const state = await this.gatewayState(origin);
     if (opEpoch !== this.epoch) return this.report;
-    const fingerprint = this.key(state);
+    const browserProxyHref = (launch || this.runtime.clients.size > 0) && typeof this.runtime.resolveNetworkProxy === "function"
+      ? ((await this.runtime.resolveNetworkProxy().catch(() => null))?.url?.href ?? "")
+      : "";
+    if (opEpoch !== this.epoch) return this.report;
+    const fingerprint = this.key(state) + "|" + browserProxyHref;
     const connected = [...this.runtime.clients.keys()].sort().join(",") + this.runtime.enabled;
     const cached = !force && this.fingerprint === fingerprint + connected && this.report;
     if (cached && (!state.cloak.enabled || (!launch && this.runtime.clients.size === 0))) return this.report;
@@ -62,9 +66,20 @@ export class BrowserCloakController {
     if (opEpoch !== this.epoch) return this.report;
     const after = await this.gatewayState(origin);
     if (opEpoch !== this.epoch) return this.report;
-    if (this.key(after) !== fingerprint) throw new Error("网关配置在接入期间发生变化，浏览器已撤销覆盖，请重试。");
+    if (this.key(after) !== this.key(state)) throw new Error("网关配置在接入期间发生变化，浏览器已撤销覆盖，请重试。");
+    const webInstance = this.runtime.clients.get("web");
+    const actualWebNetworkKey = webInstance ? (webInstance.networkKey ?? "") : browserProxyHref;
+    const afterProxyHref = this.runtime.clients.size > 0 && typeof this.runtime.resolveNetworkProxy === "function"
+      ? ((await this.runtime.resolveNetworkProxy().catch(() => null))?.url?.href ?? "")
+      : actualWebNetworkKey;
     this.report = { ...execution, enabled: state.cloak.enabled, gatewayUpdatedAt: state.cloak.updatedAt, requestProbe };
-    this.fingerprint = fingerprint + [...this.runtime.clients.keys()].sort().join(",") + this.runtime.enabled;
+    // Never cache a drifted proxy fingerprint: if the browser launched with an older proxy
+    // (or pure TUN) while proxy availability changed mid-launch, clear fingerprint so the next
+    // sync immediately reconciles and relaunches on the new proxy.
+    const proxyDrifted = Boolean(webInstance) && (afterProxyHref !== actualWebNetworkKey || browserProxyHref !== actualWebNetworkKey);
+    this.fingerprint = proxyDrifted
+      ? null
+      : this.key(after) + "|" + actualWebNetworkKey + [...this.runtime.clients.keys()].sort().join(",") + this.runtime.enabled;
     this.origin = origin;
     if (!this.timer && opEpoch === this.epoch) {
       this.timer = setInterval(() => {

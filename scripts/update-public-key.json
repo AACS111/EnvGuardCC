@@ -1,0 +1,5 @@
+{
+  "algorithm": "Ed25519",
+  "publicKey": "",
+  "note": "运行 node scripts/generate-update-key.mjs --write-public-key 生成发布公钥，并将私钥配置到 GitHub Actions Secret: ENVGUARD_UPDATE_PRIVATE_KEY。自托管或社区分支可替换为自己的公钥。"
+}

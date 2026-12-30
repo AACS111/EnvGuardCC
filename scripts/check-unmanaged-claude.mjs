@@ -188,3 +188,37 @@ test('createUnmanagedClaudeStatusReader caches within TTL and supports invalidat
   assert.equal(reads, 2);
   assert.equal(r3.detected, true);
 });
+
+test('detectUnmanagedClaudeDesktop marks probeFailed on PowerShell timeout and status reader preserves confirmed state', async () => {
+  const timedOut = await detectUnmanagedClaudeDesktop({
+    platform: 'win32',
+    stateDir: STATE_DIR,
+    run: async (cmd) => {
+      if (cmd === 'tasklist.exe') {
+        return { stdout: '"Claude.exe","4100","Console","1","80,000 K"\r\n' };
+      }
+      throw Object.assign(new Error('ETIMEDOUT'), { killed: true });
+    },
+  });
+  assert.equal(timedOut.detected, false);
+  assert.equal(timedOut.probeFailed, true);
+
+  let call = 0;
+  let fakeNow = 1000;
+  const reader = createUnmanagedClaudeStatusReader(
+    async () => {
+      call++;
+      if (call === 1) {
+        return { detected: true, desktopRunning: true, hasZhCnLang: true, count: 1, pids: [4100], message: 'warn', probeFailed: false };
+      }
+      return { detected: false, desktopRunning: false, hasZhCnLang: false, count: 0, pids: [], message: null, probeFailed: true };
+    },
+    { now: () => fakeNow, intervalMs: 4000 },
+  );
+  const first = await reader.read();
+  assert.equal(first.detected, true);
+  fakeNow = 10_000;
+  const second = await reader.read();
+  assert.equal(second.detected, true, '瞬时探测超时不应覆盖已确认的 detected=true 状态');
+  assert.equal(reader.peek().detected, true);
+});

@@ -11,7 +11,7 @@ import { detectInstalledBrowsers, loadBrowserPreference, pickBrowser, saveBrowse
 import { readSystemTimezone, readAutomaticTimezone, setSystemTimezone, validIanaTimezone, sameTimezone, timezoneSupported } from "./system-timezone.mjs";
 import { resetTimezoneServiceAuthorization } from "./timezone-service.mjs";
 import { findBrowser, findDesktop } from "./application-paths.mjs";
-import { proxyStatus, selectedProxy } from './gateway-proxy.mjs';
+import { proxyStatus, selectBrowserProxy, selectedProxy } from './gateway-proxy.mjs';
 import { proxyAddress, saveProxySettings } from './proxy-settings.mjs';
 import { listClashProxyGroups, selectClashProxyNode } from './clash-controller.mjs';
 import { collectNetworkDiagnostics, collectNegativeProbes, stabilizeExitPrimary } from './gateway-diagnostics.mjs';
@@ -42,6 +42,7 @@ import { GUARD_SITE_PRESETS, readGuardSitesSync, saveGuardSites } from "./guard-
 import { detectUnmanagedClaudeDesktop, createUnmanagedClaudeStatusReader } from "./unmanaged-claude-detector.mjs";
 import { listMacClaudeDesktopPids, stopClaudeDesktopProcesses } from "./claude-desktop-processes.mjs";
 import { createSessionMonitor, countClaudeInstances, detectBypassSockets, detectEnvironmentConflicts, checkRiskDomainRouting, inspectClaudeIdentities, inspectClaudeHistory, inspectBootWakeRisks } from "./session-monitor.mjs";
+import { inspectDesktopExposure } from "./desktop-exposure-audit.mjs";
 import { isHostingExit } from "../src/detection/exit-quality.mjs";
 import { evaluateExitPolicy } from "../src/detection/exit-policy.mjs";
 
@@ -75,6 +76,7 @@ const backupFile = path.join(stateDir, "timezone-backup.json");
 const profileFile = path.join(stateDir, "region-profile.json");
 const isTunReady = () => Boolean(tun && tun.status().state === "ready");
 const selectProxy = () => selectedProxy({ stateDir, tunReady: isTunReady() });
+const selectManagedBrowserProxy = () => selectBrowserProxy({ stateDir, tunReady: isTunReady() });
 async function verifyProfileBoundExit(profile, { existingExit = null } = {}) {
   if (profile?.proxyError) resolveProfileProxy(profile);
   if (!profile?.boundExitIp) return existingExit;
@@ -155,7 +157,7 @@ const sampleExit = async () => {
 };
 // 受管浏览器按偏好挑选：列表里被排除的浏览器不会被拉起。
 const browserChoice = async () => pickBrowser(await detectInstalledBrowsers(), await loadBrowserPreference(stateDir));
-const environmentRuntime = new EnvironmentRuntime({ stateDir, resolveProxy: selectProxy, canLaunch: () => !protection?.isCircuitBreakActive?.(), browserPathProvider: async () => {
+const environmentRuntime = new EnvironmentRuntime({ stateDir, resolveProxy: selectManagedBrowserProxy, canLaunch: () => !protection?.isCircuitBreakActive?.(), browserPathProvider: async () => {
   const choice = await browserChoice();
   if (!choice?.path) throw new Error("没有可接入的浏览器：请至少在列表里保留一个 Chromium 内核浏览器（Chrome / Edge / Brave / Vivaldi / Chromium）。");
   return { id: choice.id, path: choice.path };
@@ -293,15 +295,23 @@ async function closeRuntime({ reusable = false } = {}) {
     while (changing || protectionChanging || desktopChanging) await new Promise(resolve => setTimeout(resolve, 100));
     const issues = [];
     const attempt = async operation => { try { return await operation(); } catch (error) { issues.push(error.message); } };
-    await attempt(() => browserCloak.close());
-    await attempt(() => desktopLauncher.close());
+    await Promise.all([
+      attempt(() => browserCloak.close()),
+      attempt(() => desktopLauncher.close()),
+    ]);
     clipboardScrubber.stop();
     protection.stopTunWatch?.();
-    const protectionReport = await attempt(() => protection.stop({ shutdown: true, skipGuardShutdown: true }));
+    // protection.stop(skipGuardShutdown: true) handles gateway/browser/timezone/locale/session archival,
+    // while localGuard.shutdown() handles hosts/firewall/gatekeeper/guard-service detach on disjoint resources.
+    const [protectionReport] = await Promise.all([
+      attempt(() => protection.stop({ shutdown: true, skipGuardShutdown: true })),
+      attempt(() => localGuard.shutdown()),
+    ]);
     await attempt(() => sessionMonitor?.stopSession?.({ reason: "shutdown" }));
-    await attempt(() => localGuard.shutdown());
-    await attempt(() => legacyClaudeProxy.restore());
-    await attempt(() => claudeLocaleSettings.restore());
+    await Promise.all([
+      attempt(() => legacyClaudeProxy.restore()),
+      attempt(() => claudeLocaleSettings.restore()),
+    ]);
     if (protectionReport?.phase === "restore_failed") issues.push(...protectionReport.issues);
     const runtimeReport = await attempt(() => environmentRuntime.close());
     for (const result of runtimeReport?.results ?? []) if (result.state !== "restored") issues.push(result.detail);
@@ -345,6 +355,28 @@ async function handleRequest(req, res) {
   if (req.headers["x-checkcc-client"] !== "repair-ui") return send(403, { error: "缺少客户端标识。" });
   if (initializing) return send(503, { error: "正在恢复上次配置，请稍候。" });
   if (closing && req.method === "POST" && req.url !== "/shutdown") return send(503, { error: "应用正在恢复配置并退出，请稍候。" });
+  if (req.url === "/prepare-update") {
+    if (req.method !== "POST") return send(405, { error: "仅支持 POST。" });
+    if (!authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效。" });
+    try {
+      while (changing || protectionChanging || desktopChanging) await new Promise(resolve => setTimeout(resolve, 100));
+      const report = protection.report();
+      const wasProtected = Boolean(report.enabled || report.desiredEnabled);
+      protection.cancelActiveWork?.();
+      await browserCloak.close();
+      desktopChanging = true;
+      try {
+        await stopDesktop();
+      } finally {
+        await desktopLauncher.stop().catch(() => {});
+        claudeProcessStatus.invalidate();
+        desktopChanging = false;
+      }
+      return send(200, { ok: true, claudeClosed: true, wasProtected });
+    } catch (error) {
+      return send(409, { error: error.message || "更新前准备失败。" });
+    }
+  }
   if (req.url === "/shutdown") {
     if (req.method !== "POST") return send(405, { error: "仅支持 POST。" });
     if (!authenticated(req.headers["x-checkcc-token"])) return send(403, { error: "会话已失效。" });
@@ -773,7 +805,7 @@ async function handleRequest(req, res) {
           }
           const store = await loadAccountProfiles(stateDir);
           const targetProfile = store.profiles.find((p) => p.id === body.id) || store.profiles.find((p) => p.id === store.activeId) || store.profiles[0];
-          const proxy = resolveProfileProxy(targetProfile, selectProxy());
+          const proxy = resolveProfileProxy(targetProfile, await selectManagedBrowserProxy());
           const requestedUrl = typeof body.url === 'string' && /^https:\/\/(claude\.ai|accounts\.google\.com|console\.anthropic\.com)\//i.test(body.url)
             ? body.url
             : 'https://claude.ai/login';
@@ -1358,6 +1390,11 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
     platform: process.platform,
     protectionStartedAt,
   });
+  const readDesktopExposure = ({ tunState, exitCountryCode } = {}) => inspectDesktopExposure({
+    platform: process.platform,
+    tunState,
+    exitCountryCode,
+  });
   let cachedSampleIdentities = { at: 0, value: null };
   let cachedSampleConflicts = { at: 0, tunState: null, value: [] };
   sessionMonitor = createSessionMonitor({
@@ -1365,6 +1402,7 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
     inspectIdentities: readLocalIdentities,
     inspectHistory: readLocalHistory,
     inspectBootWake: readBootWake,
+    inspectDesktopExposure: readDesktopExposure,
     startupGraceMs: 25_000,
     sampleSnapshot: async () => {
       const now = Date.now();
@@ -1481,8 +1519,31 @@ export async function startRepairHelper(listenPort = port, { readTimezone = read
         finally { protectionChanging--; }
       };
       protection.setTunRecoveryRunner?.(runRecovery);
+      const TUN_CHECK_ERROR_REPEAT_MS = 5 * 60 * 1000;
+      let lastTunCheckError = null;
+      let lastTunCheckErrorLoggedAt = 0;
+      let suppressedTunCheckErrors = 0;
       const checkTun = () => {
-        if (!closing) void protection.checkTun(runRecovery).catch(error => console.error('虚拟网卡检测：', error.message));
+        if (closing) return;
+        void protection.checkTun(runRecovery).then(() => {
+          lastTunCheckError = null;
+          lastTunCheckErrorLoggedAt = 0;
+          suppressedTunCheckErrors = 0;
+        }, error => {
+          const message = String(error?.message || error || '未知错误');
+          const now = Date.now();
+          if (message === lastTunCheckError && now - lastTunCheckErrorLoggedAt < TUN_CHECK_ERROR_REPEAT_MS) {
+            suppressedTunCheckErrors += 1;
+            return;
+          }
+          const suffix = message === lastTunCheckError && suppressedTunCheckErrors > 0
+            ? `（已合并 ${suppressedTunCheckErrors} 次相同提示）`
+            : '';
+          lastTunCheckError = message;
+          lastTunCheckErrorLoggedAt = now;
+          suppressedTunCheckErrors = 0;
+          console.error('虚拟网卡检测：', message + suffix);
+        });
       };
       checkTun();
       const stopTunWatch = tun.startWatch?.({ intervalMs: 250 });

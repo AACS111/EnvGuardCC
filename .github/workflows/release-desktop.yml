@@ -69,7 +69,7 @@ jobs:
           pnpm test:tauri
           mkdir -p node_modules/.checkcc-tauri-backend
           cargo test --manifest-path src-tauri/Cargo.toml --locked
-          node --test --test-timeout=60000 scripts/check-dev.mjs scripts/check-desktop-launcher.mjs scripts/check-shutdown-restore.mjs scripts/check-protection-session.mjs scripts/check-protection-controls.cjs scripts/check-protection-reconnect.mjs scripts/check-application-paths.mjs scripts/check-macos-adapters.mjs scripts/check-windows-timezone.mjs scripts/check-timezone-service.mjs scripts/check-desktop-settings.mjs scripts/check-claude-reset.mjs scripts/check-gateway.mjs scripts/check-gateway-proxy.mjs scripts/check-external-proxy.mjs scripts/check-local-guard.mjs scripts/check-windows-tun.mjs scripts/check-macos-tun.mjs scripts/check-app-updates.mjs scripts/check-gateway-model.cjs scripts/check-network-type.cjs
+          node --test --test-timeout=60000 scripts/check-dev.mjs scripts/check-desktop-launcher.mjs scripts/check-shutdown-restore.mjs scripts/check-protection-session.mjs scripts/check-protection-controls.cjs scripts/check-protection-reconnect.mjs scripts/check-application-paths.mjs scripts/check-macos-adapters.mjs scripts/check-windows-timezone.mjs scripts/check-timezone-service.mjs scripts/check-desktop-settings.mjs scripts/check-claude-reset.mjs scripts/check-gateway.mjs scripts/check-gateway-proxy.mjs scripts/check-external-proxy.mjs scripts/check-local-guard.mjs scripts/check-windows-tun.mjs scripts/check-macos-tun.mjs scripts/check-app-updates.mjs scripts/check-app-updater.mjs scripts/check-gateway-model.cjs scripts/check-network-type.cjs
       - name: Build app and installer
         run: pnpm desktop:installer
       - name: Verify Windows installer process guard
@@ -89,8 +89,11 @@ jobs:
           path: |
             node_modules/.checkcc-dist/EnvGuardCC-Setup-*.exe
             node_modules/.checkcc-dist/EnvGuardCC-Windows-x64.zip
+            node_modules/.checkcc-dist/EnvGuardCC-core-*-Windows-x64.tar.gz
             node_modules/.checkcc-dist/EnvGuardCC-*-arm64.dmg
             node_modules/.checkcc-dist/EnvGuardCC-macOS-arm64.zip
+            node_modules/.checkcc-dist/EnvGuardCC-core-*-macOS-arm64.tar.gz
+            node_modules/.checkcc-dist/tauri-build-*.json
             node_modules/.checkcc-dist/tauri-size-*.json
 
   publish:
@@ -110,6 +113,8 @@ jobs:
       - name: Verify complete release and write checksums
         env:
           RELEASE_TAG: ${{ github.ref_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          ENVGUARD_UPDATE_PRIVATE_KEY: ${{ secrets.ENVGUARD_UPDATE_PRIVATE_KEY }}
         run: node scripts/verify-release.mjs release-assets
       - name: Publish complete release
         env:

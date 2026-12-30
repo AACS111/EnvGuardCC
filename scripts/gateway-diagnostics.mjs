@@ -505,7 +505,9 @@ export async function collectNegativeProbes({
         status: "exposed",
         ports: uniqueAddresses,
         count: uniqueAddresses.length,
-        detail: `检测到本机 127.0.0.1 正在监听 ${uniquePorts.length} 个常见默认代理端口（${uniquePorts.join("、")}）。部分桌面客户端可能探测常见默认端口识别代理特征；如需降低暴露，可在代理客户端中将其改为非默认端口（如 27890），EnvGuardCC 会自动跟随系统代理或虚拟网卡路由，无需手动配置。`,
+        detail: tunReady
+          ? `检测到本机 127.0.0.1 正在监听 ${uniquePorts.length} 个常见默认代理端口（${uniquePorts.join("、")}）。当前虚拟网卡 (TUN) 已就绪，桌面客户端可能扫描 7890 等默认端口识别 Clash/Sing-box 特征；建议关闭代理软件的冗余系统代理开关，并将监听端口改离默认端口（如 27890），网页版受管浏览器不受本地端口扫描影响。`
+          : `检测到本机 127.0.0.1 正在监听 ${uniquePorts.length} 个常见默认代理端口（${uniquePorts.join("、")}）。部分桌面客户端可能探测常见默认端口识别代理特征；如需降低暴露，可在代理客户端中将其改为非默认端口（如 27890），EnvGuardCC 会自动跟随系统代理或虚拟网卡路由，无需手动配置。`,
       };
     } else {
       localProxyPortExposure = {

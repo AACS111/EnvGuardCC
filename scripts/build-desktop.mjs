@@ -3,6 +3,9 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { projectRoot as root, run, tauriCli } from './tauri-tools.mjs';
+import { computeNativeFingerprint, HOST_ABI_VERSION } from './native-fingerprint.mjs';
+import { createTarGz } from './update-archive.mjs';
+import { normalizePemKey } from './update-crypto.mjs';
 
 // Finder can recreate .DS_Store in an emptied directory while rm() walks it, which
 // surfaces as ENOTEMPTY. Retry instead of failing the whole package build.
@@ -94,14 +97,42 @@ if (updateEndpoint) {
     throw new Error('打包注入的 CHECKCC_UPDATE_ENDPOINT 必须是无凭证的 HTTPS 地址。');
   }
 }
+const updatePublicKey = normalizePemKey(process.env.CHECKCC_UPDATE_PUBLIC_KEY);
 const stagePackage = {
   name: 'envguardcc-backend',
   version: manifest.version,
   type: 'module',
   license: 'MIT',
-  ...(updateEndpoint ? { envguardcc: { updateEndpoint } } : {}),
+  ...((updateEndpoint || updatePublicKey) ? {
+    envguardcc: {
+      ...(updateEndpoint ? { updateEndpoint } : {}),
+      ...(updatePublicKey ? { updatePublicKey } : {}),
+    },
+  } : {}),
 };
 await writeFile(path.join(stage, 'package.json'), JSON.stringify(stagePackage));
+const nativeFingerprint = await computeNativeFingerprint({ root, platform: process.platform, arch: process.arch });
+const runtimeManifest = {
+  schemaVersion: 1,
+  version: manifest.version,
+  platform: process.platform,
+  arch: process.arch,
+  hostAbi: HOST_ABI_VERSION,
+  nativeFingerprint,
+  builtAt: new Date().toISOString(),
+};
+await writeFile(path.join(stage, 'runtime-manifest.json'), JSON.stringify(runtimeManifest, null, 2));
+const coreArchiveName = `EnvGuardCC-core-${manifest.version}-${platformName}.tar.gz`;
+const coreArchive = path.join(output, coreArchiveName);
+const pendingCoreArchive = coreArchive + '.pending';
+await rm(pendingCoreArchive, { force: true });
+const coreBundle = await createTarGz(stage, pendingCoreArchive, {
+  filter: (relPath) => {
+    const top = relPath.split('/')[0];
+    return !['runtime', 'node_modules', '使用说明.txt'].includes(top);
+  },
+});
+await rename(pendingCoreArchive, coreArchive);
 await mkdir(path.join(stage, 'runtime'), { recursive: true });
 
 async function download(url, destination) {
@@ -192,8 +223,18 @@ else await rename(application, appRoot);
 await rename(pendingArchive, archive);
 const installedBytes = await bytes(isMac ? path.join(appRoot, 'EnvGuardCC.app') : appRoot);
 const zipBytes = await bytes(archive);
-await writeFile(reportFile, JSON.stringify({ ...previous, version: manifest.version, nodeVersion, platform: platformName, tauri: { installedBytes, zipBytes }, referenceIsSameVersion: previous.electron?.version === manifest.version,
+await writeFile(reportFile, JSON.stringify({ ...previous, version: manifest.version, nodeVersion, platform: platformName, nativeFingerprint, tauri: { installedBytes, zipBytes, coreBytes: coreBundle.size, coreSha256: coreBundle.sha256 }, referenceIsSameVersion: previous.electron?.version === manifest.version,
   ...(previous.electron ? { reduction: { zipPercent: 100 * (1 - zipBytes / previous.electron.zipBytes), installedPercent: 100 * (1 - installedBytes / previous.electron.installedBytes) } } : {}), builtAt: new Date().toISOString() }, null, 2));
-await writeFile(path.join(output, `tauri-build-${platformName}.json`), JSON.stringify({ version: manifest.version, sources: provenance.sources }));
-console.log(`Tauri ${platformName}: ZIP ${(zipBytes / 1048576).toFixed(1)} MiB / 安装体积 ${(installedBytes / 1048576).toFixed(1)} MiB`);
-console.log('应用：' + appRoot + '\n压缩包：' + archive);
+await writeFile(path.join(output, `tauri-build-${platformName}.json`), JSON.stringify({
+  version: manifest.version,
+  platform: process.platform,
+  arch: process.arch,
+  platformName,
+  hostAbi: HOST_ABI_VERSION,
+  nativeFingerprint,
+  core: { file: coreArchiveName, size: coreBundle.size, sha256: coreBundle.sha256, fileCount: coreBundle.fileCount },
+  sources: provenance.sources,
+}, null, 2));
+const coreRatio = coreBundle.size > 0 ? (zipBytes / coreBundle.size).toFixed(1) : 'n/a';
+console.log(`Tauri ${platformName}: ZIP ${(zipBytes / 1048576).toFixed(1)} MiB / 安装体积 ${(installedBytes / 1048576).toFixed(1)} MiB / 核心热更包 ${(coreBundle.size / 1048576).toFixed(2)} MiB (缩小 ${coreRatio}x)`);
+console.log('应用：' + appRoot + '\n压缩包：' + archive + '\n核心热更包：' + coreArchive);

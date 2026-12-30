@@ -15,6 +15,7 @@ type CopyFormat = 'yaml' | 'script';
 export function ClashOverrideSettings({ locale }: { locale: LocaleCode }) {
   const text = (zh: string, en: string) => (locale.startsWith('zh') ? zh : en);
   const [targetGroup, setTargetGroup] = useState(DEFAULT_CLASH_TARGET_GROUP);
+  const [hardenDns, setHardenDns] = useState(true);
   const [copiedFormat, setCopiedFormat] = useState<CopyFormat | null>(null);
   const [copyError, setCopyError] = useState('');
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -25,7 +26,7 @@ export function ClashOverrideSettings({ locale }: { locale: LocaleCode }) {
 
   const validation = validateClashTargetGroup(targetGroup, { locale });
   const generated = validation.valid
-    ? buildClashOverrideRules({ targetGroup: validation.targetGroup })
+    ? buildClashOverrideRules({ targetGroup: validation.targetGroup, hardenDns })
     : null;
 
   async function handleCopy(format: CopyFormat) {
@@ -74,6 +75,24 @@ export function ClashOverrideSettings({ locale }: { locale: LocaleCode }) {
               setCopyError('');
             }}
           />
+        </label>
+
+        <label className="workspace-checkbox" style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 10 }}>
+          <input
+            type="checkbox"
+            checked={hardenDns}
+            onChange={(event) => {
+              setHardenDns(event.target.checked);
+              setCopiedFormat(null);
+              setCopyError('');
+            }}
+          />
+          <span>
+            {text(
+              '附带 TUN 防 DNS 泄露配置（fake-ip + respect-rules + 劫持 UDP/TCP 53，避免国内 DNS 并发查询泄露）',
+              'Include TUN DNS leak hardening (fake-ip + respect-rules + UDP/TCP 53 hijack)',
+            )}
+          </span>
         </label>
 
         <div className="workspace-proxy-actions">

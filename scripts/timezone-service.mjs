@@ -18,7 +18,12 @@ let installation;
 export function resetTimezoneServiceAuthorization() { authorizationAttempted = false; }
 
 async function directory() {
-  for (const dir of [path.join(root, 'runtime/timezone-service'), path.join(root, 'node_modules/.checkcc-timezone-service')]) {
+  const candidates = [
+    ...(process.env.CHECKCC_RUNTIME_DIR ? [path.join(process.env.CHECKCC_RUNTIME_DIR, 'timezone-service')] : []),
+    path.join(root, 'runtime/timezone-service'),
+    path.join(root, 'node_modules/.checkcc-timezone-service'),
+  ];
+  for (const dir of candidates) {
     try { await access(path.join(dir, 'bridge')); await access(path.join(dir, 'daemon')); return dir; } catch { /* Try development build. */ }
   }
   return null;

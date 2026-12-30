@@ -1,10 +1,13 @@
+import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readWindowsFirewallDrops } from './windows-firewall-drops.mjs';
 
-const serviceTool = fileURLToPath(new URL('../runtime/EnvGuardCCGuardService.exe', import.meta.url));
+const serviceTool = process.env.CHECKCC_RUNTIME_DIR
+  ? path.join(process.env.CHECKCC_RUNTIME_DIR, 'EnvGuardCCGuardService.exe')
+  : fileURLToPath(new URL('../runtime/EnvGuardCCGuardService.exe', import.meta.url));
 const serviceUnavailable = 'Windows 防误连系统服务未就绪';
 export const SERVICE_UNAVAILABLE = `${serviceUnavailable}，请安装或修复服务。`;
 
